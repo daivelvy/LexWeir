@@ -1,3 +1,4 @@
+#include "cli/plugin_manager.hpp"
 #include "cli/wrap_command.hpp"
 #include "net/gateway_server.hpp"
 #include "net/upstream_tier.hpp"
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -79,12 +81,17 @@ void handle_daemon_sighup(int /*sig*/) noexcept { g_reload_policy = 1; }
 [[nodiscard]] std::string make_default_gemini_web_policy_yaml(
     std::string_view sidecar_host,
     std::uint16_t sidecar_port,
-    std::uint16_t listen_port) {
+    std::uint16_t listen_port,
+    bool use_managed_plugin) {
   std::string y;
-  y.reserve(512);
+  y.reserve(600);
   y.append("listen:\n  host: 127.0.0.1\n  port: ");
   y.append(std::to_string(listen_port == 0 ? 3425 : listen_port));
-  y.append("\n  workers: 2\n\nupstreams:\n  - id: local_gemini_web\n    host: ");
+  y.append("\n  workers: 2\n\nupstreams:\n  - id: local_gemini_web\n");
+  if (use_managed_plugin) {
+    y.append("    plugin: gemini-web\n");
+  }
+  y.append("    host: ");
   y.append(sidecar_host);
   y.append("\n    port: ");
   y.append(std::to_string(sidecar_port));
@@ -94,7 +101,9 @@ void handle_daemon_sighup(int /*sig*/) noexcept { g_reload_policy = 1; }
       "    protocol: openai_chat\n"
       "    tool_mode: xml_shim\n"
       "    trust_tier: web_session_sidecar\n"
-      "    auth_mode: none\n\n"
+      "    auth_mode: ");
+  y.append(use_managed_plugin ? "replace\n\n" : "none\n\n");
+  y.append(
       "routes:\n"
       "  - agent: zcode\n"
       "    default_upstream: local_gemini_web\n"
@@ -110,13 +119,19 @@ void handle_daemon_sighup(int /*sig*/) noexcept { g_reload_policy = 1; }
 }  // namespace
 
 int main(int argc, char** argv) {
-  // Process-wide SIGPIPE defense in depth on POSIX
   (void)std::signal(SIGPIPE, SIG_IGN);
 
   if (argc >= 2 && (std::string_view(argv[1]) == "--version" ||
                     std::string_view(argv[1]) == "version")) {
     std::puts("lexweir 0.1.0 (C++20 Shared-Nothing Multi-Agent Data-Plane)");
     return 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mode 0: `lexweir plugin <install|login|status> ...`
+  // ---------------------------------------------------------------------------
+  if (argc >= 2 && std::string_view(argv[1]) == "plugin") {
+    return lexweir::cli::run_plugin_cli_command(argc, argv);
   }
 
   // ---------------------------------------------------------------------------
@@ -127,6 +142,7 @@ int main(int argc, char** argv) {
     std::uint16_t port_override = 0;
     std::string sidecar_host = "127.0.0.1";
     std::uint16_t sidecar_port = 4982;
+    bool explicit_external_sidecar = false;
 
     for (int i = 2; i < argc; ++i) {
       const std::string_view arg(argv[i]);
@@ -142,6 +158,7 @@ int main(int argc, char** argv) {
           std::fputs("[lexweir serve] Error: invalid --sidecar <host:port>\n", stderr);
           return 2;
         }
+        explicit_external_sidecar = true;
       }
     }
 
@@ -154,7 +171,10 @@ int main(int argc, char** argv) {
       }
     } else {
       yaml_content = make_default_gemini_web_policy_yaml(
-          sidecar_host, sidecar_port, port_override == 0 ? 3425 : port_override);
+          sidecar_host,
+          sidecar_port,
+          port_override == 0 ? 3425 : port_override,
+          !explicit_external_sidecar);
     }
 
     const auto loaded = lexweir::policy::parse_gateway_policy_yaml(yaml_content, 1);
@@ -166,17 +186,35 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    lexweir::policy::RcuGatewayPolicyManager policy_mgr(loaded.policy);
+    const std::string plugin_dir = lexweir::cli::resolve_gemini_web_plugin_dir();
+    auto mutable_initial =
+        std::make_shared<lexweir::policy::RuntimeGatewayPolicy>(*loaded.policy);
+    std::string plugin_err;
+    if (!lexweir::cli::bind_managed_plugin_tokens_to_policy(
+            plugin_dir, sidecar_port, *mutable_initial, plugin_err)) {
+      std::fprintf(stderr, "[lexweir serve] Plugin policy error: %s\n",
+                   plugin_err.c_str());
+      return 1;
+    }
+
+    lexweir::cli::ManagedSidecarSupervisor sidecar_sup;
+    if (!sidecar_sup.start_for_policy(*mutable_initial, plugin_dir, true, plugin_err)) {
+      std::fprintf(stderr, "[lexweir serve] Managed plugin startup failed: %s\n",
+                   plugin_err.c_str());
+      return 1;
+    }
+
+    lexweir::policy::RcuGatewayPolicyManager policy_mgr(mutable_initial);
     lexweir::net::GatewayServer server(policy_mgr);
 
     const std::uint16_t listen_port =
-        (port_override != 0) ? port_override : loaded.policy->listen_port;
+        (port_override != 0) ? port_override : mutable_initial->listen_port;
 
     if (!server.start_tcp_listener(
-            loaded.policy->listen_host, listen_port, loaded.policy->workers)) {
+            mutable_initial->listen_host, listen_port, mutable_initial->workers)) {
       std::fprintf(stderr,
                    "[lexweir serve] Error: failed to bind %s:%u\n",
-                   loaded.policy->listen_host.c_str(),
+                   mutable_initial->listen_host.c_str(),
                    static_cast<unsigned>(listen_port));
       return 1;
     }
@@ -197,23 +235,38 @@ int main(int argc, char** argv) {
         "[lexweir serve] listening on %s:%u (workers=%u, generation=%llu)\n"
         "  ZCode base URL:       %s:%u/agent/zcode/v1\n"
         "  Claude Code base URL: %s:%u/agent/claude\n",
-        loaded.policy->listen_host.c_str(),
+        mutable_initial->listen_host.c_str(),
         static_cast<unsigned>(server.bound_port()),
-        loaded.policy->workers,
-        static_cast<unsigned long long>(loaded.policy->generation),
-        loaded.policy->listen_host.c_str(),
+        mutable_initial->workers,
+        static_cast<unsigned long long>(mutable_initial->generation),
+        mutable_initial->listen_host.c_str(),
         static_cast<unsigned>(server.bound_port()),
-        loaded.policy->listen_host.c_str(),
+        mutable_initial->listen_host.c_str(),
         static_cast<unsigned>(server.bound_port()));
 
+    const auto binder = [&](lexweir::policy::RuntimeGatewayPolicy& next_pol,
+                            std::string& err_out) {
+      return lexweir::cli::bind_managed_plugin_tokens_to_policy(
+          plugin_dir, sidecar_port, next_pol, err_out);
+    };
+
     while (!g_stop_daemon) {
+      sidecar_sup.check_and_heal();
       if (g_reload_policy) {
         g_reload_policy = 0;
         if (!config_path.empty()) {
           std::string next_yaml;
           if (read_file_to_string(config_path, next_yaml)) {
-            const auto rel = policy_mgr.reload_from_yaml(next_yaml);
+            const auto rel = policy_mgr.reload_from_yaml(next_yaml, binder);
             if (rel.ok) {
+              std::string sup_err;
+              if (!sidecar_sup.reconcile_after_policy_reload(
+                      *rel.policy, plugin_dir, sup_err)) {
+                std::fprintf(
+                    stderr,
+                    "[lexweir serve] SIGHUP plugin reconcile warning: %s\n",
+                    sup_err.c_str());
+              }
               std::fprintf(stderr,
                            "[lexweir serve] SIGHUP hot-reloaded policy generation=%llu\n",
                            static_cast<unsigned long long>(rel.policy->generation));
@@ -232,6 +285,7 @@ int main(int argc, char** argv) {
     }
 
     server.stop();
+    sidecar_sup.stop();
     const auto m = server.metrics_snapshot();
     std::fprintf(
         stderr,
@@ -251,6 +305,7 @@ int main(int argc, char** argv) {
     std::uint16_t requested_port = 0;
     std::string sidecar_host = "127.0.0.1";
     std::uint16_t sidecar_port = 4982;
+    bool explicit_external_sidecar = false;
     std::string explicit_agent;
     int cmd_start = -1;
 
@@ -272,6 +327,7 @@ int main(int argc, char** argv) {
           std::fputs("[lexweir wrap] Error: invalid --sidecar <host:port>\n", stderr);
           return 2;
         }
+        explicit_external_sidecar = true;
       } else if (arg == "--agent" && i + 1 < argc) {
         explicit_agent = argv[++i];
       } else if (!arg.empty() && arg.front() != '-') {
@@ -295,7 +351,7 @@ int main(int argc, char** argv) {
       }
     } else {
       yaml_content = make_default_gemini_web_policy_yaml(
-          sidecar_host, sidecar_port, 3425);
+          sidecar_host, sidecar_port, 3425, !explicit_external_sidecar);
     }
 
     const auto loaded = lexweir::policy::parse_gateway_policy_yaml(yaml_content, 1);
@@ -307,7 +363,25 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    lexweir::policy::RcuGatewayPolicyManager policy_mgr(loaded.policy);
+    const std::string plugin_dir = lexweir::cli::resolve_gemini_web_plugin_dir();
+    auto mutable_initial =
+        std::make_shared<lexweir::policy::RuntimeGatewayPolicy>(*loaded.policy);
+    std::string plugin_err;
+    if (!lexweir::cli::bind_managed_plugin_tokens_to_policy(
+            plugin_dir, sidecar_port, *mutable_initial, plugin_err)) {
+      std::fprintf(stderr, "[lexweir wrap] Plugin policy error: %s\n",
+                   plugin_err.c_str());
+      return 1;
+    }
+
+    lexweir::cli::ManagedSidecarSupervisor sidecar_sup;
+    if (!sidecar_sup.start_for_policy(*mutable_initial, plugin_dir, true, plugin_err)) {
+      std::fprintf(stderr, "[lexweir wrap] Managed plugin startup failed: %s\n",
+                   plugin_err.c_str());
+      return 1;
+    }
+
+    lexweir::policy::RcuGatewayPolicyManager policy_mgr(mutable_initial);
     lexweir::net::GatewayServer server(policy_mgr);
     if (!server.start_tcp_listener("127.0.0.1", requested_port, 1)) {
       std::fputs("[lexweir wrap] Error: failed to bind local loopback listener\n",
@@ -331,6 +405,7 @@ int main(int argc, char** argv) {
         lexweir::cli::spawn_wrapped_agent_process(child_args, overrides);
 
     server.stop();
+    sidecar_sup.stop();
 
     const auto m = server.metrics_snapshot();
     lexweir::cli::WrapSessionSummary summary{};
@@ -349,6 +424,9 @@ int main(int argc, char** argv) {
 
   std::puts(
       "Usage:\n"
+      "  lexweir plugin install gemini-web [--proxy <proxy_url>] [--from-file <bin>]\n"
+      "  lexweir plugin login   gemini-web [--cookie <cookie_or_file>] [--authuser 0..9]\n"
+      "  lexweir plugin status  [gemini-web]\n"
       "  lexweir serve [-c <policy.yaml>] [--port 3425] [--sidecar 127.0.0.1:4982]\n"
       "  lexweir wrap  [-c <policy.yaml>] [--sidecar 127.0.0.1:4982] -- <agent-cmd> [args...]\n"
       "  lexweir --version");

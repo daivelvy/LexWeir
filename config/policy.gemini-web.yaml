@@ -1,4 +1,6 @@
-# LexWeir Multi-Agent Local Gateway Policy (ZCode & Claude Code -> Gemini Web Sidecar)
+# LexWeir Multi-Agent Local Gateway Policy (Managed Gemini Web Plugin)
+# `plugin: gemini-web` instructs LexWeir to auto-install (SHA-256 verified),
+# spawn, and supervise gemini-web2api-go v4.37.0 on 127.0.0.1:4982/v1.
 listen:
   host: 127.0.0.1
   port: 3425
@@ -6,6 +8,7 @@ listen:
 
 upstreams:
   - id: local_gemini_web
+    plugin: gemini-web
     host: 127.0.0.1
     port: 4982
     tls: false
@@ -13,7 +16,7 @@ upstreams:
     protocol: openai_chat
     tool_mode: xml_shim
     trust_tier: web_session_sidecar
-    auth_mode: none
+    auth_mode: replace
 
 routes:
   - agent: zcode

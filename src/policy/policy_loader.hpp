@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -49,17 +50,22 @@ struct PolicyLoadResult {
     std::uint64_t next_generation = 1);
 
 // Lock-free RCU runtime policy holder supporting atomic SIGHUP hot-reload.
-// Enforces Magpie's TestBrokenFileIsKept rule: any invalid YAML or broken route
-// reference leaves the active immutable snapshot completely intact while
-// in-flight SSE sessions finish holding their existing shared_ptr.
+// Enforces Magpie's TestBrokenFileIsKept rule: any invalid YAML, broken route
+// reference, or failed post-parse plugin binder leaves the active immutable
+// snapshot completely intact while in-flight SSE sessions finish cleanly.
 class RcuGatewayPolicyManager {
  public:
+  using PostParseBinder =
+      std::function<bool(RuntimeGatewayPolicy&, std::string& error_out)>;
+
   explicit RcuGatewayPolicyManager(
       std::shared_ptr<const RuntimeGatewayPolicy> initial) noexcept;
 
   [[nodiscard]] std::shared_ptr<const RuntimeGatewayPolicy> active() const noexcept;
 
-  [[nodiscard]] PolicyLoadResult reload_from_yaml(std::string_view yaml_text);
+  [[nodiscard]] PolicyLoadResult reload_from_yaml(
+      std::string_view yaml_text,
+      const PostParseBinder& binder = {});
 
  private:
   void store_snapshot(std::shared_ptr<const RuntimeGatewayPolicy> next) noexcept;

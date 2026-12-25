@@ -6,12 +6,14 @@
 #include <openssl/rand.h>
 
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <new>
+#include <optional>
 #include <poll.h>
 #include <random>
 #include <sys/socket.h>
@@ -450,7 +452,7 @@ void GatewayServer::serve_client_connection(
 
     if (route_dec.strip_client_credentials) {
       std::vector<HttpHeader> filtered;
-      filtered.reserve(req.headers.size());
+      filtered.reserve(req.headers.size() + 1);
       for (auto& h : req.headers) {
         if (!policy::should_strip_downstream_auth_header(h.name, route_dec)) {
           filtered.push_back(std::move(h));
@@ -459,11 +461,40 @@ void GatewayServer::serve_client_connection(
       req.headers = std::move(filtered);
     }
 
+    if (!target_up->upstream_bearer_token.empty()) {
+      auto ascii_iequals = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) {
+          return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+          if (std::tolower(static_cast<unsigned char>(a[i])) !=
+              std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      std::vector<HttpHeader> filtered;
+      filtered.reserve(req.headers.size() + 1);
+      for (auto& h : req.headers) {
+        if (!ascii_iequals(h.name, "authorization")) {
+          filtered.push_back(std::move(h));
+        }
+      }
+      filtered.push_back(
+          HttpHeader{"Authorization", "Bearer " + target_up->upstream_bearer_token});
+      req.headers = std::move(filtered);
+    }
+
     const pipeline::IngressProto ingress = to_ingress_proto(route_dec.ingress_proto);
     const pipeline::EgressProto egress = to_egress_proto(route_dec.egress_proto);
+    const bool is_json_post = (req.method == "POST" && !req.body.empty());
     const bool needs_proto_bridge =
+        is_json_post &&
         (static_cast<std::uint8_t>(ingress) != static_cast<std::uint8_t>(egress));
     const bool needs_xml_shim =
+        is_json_post &&
         (route_dec.tool_mode == policy::UpstreamToolMode::kXmlShim);
 
     UpstreamTargetSpec up_spec;
@@ -472,20 +503,28 @@ void GatewayServer::serve_client_connection(
     up_spec.use_tls = target_up->tls;
     up_spec.verify_peer_cert = target_up->tls;
 
+    const std::size_t dynamic_doc_cap =
+        std::max<std::size_t>(256 * 1024, req.body.size() * 2 + 64 * 1024);
+
     pipeline::PassThroughHook passthrough_hook;
-    pipeline::ProtocolBridgeHook bridge_hook(ingress, egress, override_model);
-    pipeline::PromptToolShimHook shim_hook(generate_random_hex_nonce());
-    ChainedBridgeAndShimHook chained_hook(bridge_hook, shim_hook);
+    std::optional<pipeline::ProtocolBridgeHook> bridge_hook;
+    std::optional<pipeline::PromptToolShimHook> shim_hook;
+    std::optional<ChainedBridgeAndShimHook> chained_hook;
 
     pipeline::PipelineHook* active_hook = &passthrough_hook;
     if (needs_proto_bridge && needs_xml_shim) {
-      active_hook = &chained_hook;
+      bridge_hook.emplace(ingress, egress, override_model, dynamic_doc_cap);
+      shim_hook.emplace(generate_random_hex_nonce(), dynamic_doc_cap, /*emit_non_stream_as_sse=*/true);
+      chained_hook.emplace(*bridge_hook, *shim_hook);
+      active_hook = &(*chained_hook);
       bridged_requests_.fetch_add(1, std::memory_order_relaxed);
     } else if (needs_proto_bridge) {
-      active_hook = &bridge_hook;
+      bridge_hook.emplace(ingress, egress, override_model, dynamic_doc_cap);
+      active_hook = &(*bridge_hook);
       bridged_requests_.fetch_add(1, std::memory_order_relaxed);
     } else if (needs_xml_shim) {
-      active_hook = &shim_hook;
+      shim_hook.emplace(generate_random_hex_nonce(), dynamic_doc_cap, /*emit_non_stream_as_sse=*/false);
+      active_hook = &(*shim_hook);
     }
 
     const ProxyTransactionStats tx = forward_parsed_http_transaction(
@@ -503,9 +542,9 @@ void GatewayServer::serve_client_connection(
     if (tx.fail_closed_502_emitted) {
       upstream_502_errors_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (needs_xml_shim && shim_hook.shimmed_tool_call_count() > 0) {
+    if (tx.ok && shim_hook.has_value() && shim_hook->shimmed_tool_call_count() > 0) {
       shimmed_tool_calls_.fetch_add(
-          shim_hook.shimmed_tool_call_count(), std::memory_order_relaxed);
+          shim_hook->shimmed_tool_call_count(), std::memory_order_relaxed);
     }
     total_ttft_us_.fetch_add(tx.ttft_us, std::memory_order_relaxed);
     total_streamed_bytes_.fetch_add(tx.downstream_body_bytes, std::memory_order_relaxed);

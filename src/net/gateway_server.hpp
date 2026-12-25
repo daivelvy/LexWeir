@@ -33,7 +33,7 @@ class GatewayServer {
  public:
   explicit GatewayServer(policy::RcuGatewayPolicyManager& policy_mgr,
                          UpstreamPool::DialCallback custom_dialer = {},
-                         int io_timeout_ms = 30000);
+                         int io_timeout_ms = 180000);
 
   GatewayServer(const GatewayServer&) = delete;
   GatewayServer& operator=(const GatewayServer&) = delete;

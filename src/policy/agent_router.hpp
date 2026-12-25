@@ -50,6 +50,8 @@ struct UpstreamEndpointPolicy {
   std::uint16_t port{443};
   bool tls{true};
   std::string base_path_prefix;
+  std::string managed_plugin;
+  std::string upstream_bearer_token;
   WireProto protocol{WireProto::kOpenAiChat};
   UpstreamToolMode tool_mode{UpstreamToolMode::kNative};
   UpstreamTrustTier trust_tier{UpstreamTrustTier::kPublicCloud};
