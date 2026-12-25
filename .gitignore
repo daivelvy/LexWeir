@@ -1,0 +1,35 @@
+# Build directories
+build/
+build-*/
+out/
+cmake-build-*/
+Testing/
+
+# Dependency managers & toolchains
+vcpkg_installed/
+.vcpkg/
+compile_commands.json
+.cache/
+.clangd/
+
+# Binaries, archives & sanitizers
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.dSYM/
+*.profraw
+*.profdata
+core
+vgcore.*
+
+# OS & Editor artifacts
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~
