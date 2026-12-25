@@ -1,0 +1,22 @@
+add_library(lexweir_policy_router STATIC
+  "${CMAKE_SOURCE_DIR}/src/policy/policy_snapshot.cpp"
+  "${CMAKE_SOURCE_DIR}/src/policy/agent_router.cpp"
+)
+target_link_libraries(lexweir_policy_router PUBLIC lexweir_core)
+
+add_executable(lexweir_agent_router_test
+  agent_router_test.cpp
+)
+target_include_directories(lexweir_agent_router_test PRIVATE
+  "${CMAKE_SOURCE_DIR}/src"
+  "${CMAKE_SOURCE_DIR}/tests/guards"
+)
+target_link_libraries(lexweir_agent_router_test PRIVATE
+  lexweir_policy_router
+  lexweir_build_flags
+)
+
+add_test(
+  NAME lexweir.policy.agent_router_and_fences
+  COMMAND lexweir_agent_router_test
+)
