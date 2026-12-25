@@ -4,8 +4,9 @@
 #   bash scripts/seed_github_issues.sh
 #
 # Notes:
-#   - Safe to re-run for labels (--force).
-#   - Checks existing issue titles before creating so duplicate cards are skipped.
+#   - Safe to re-run for labels (--force) and issues (skips existing titles).
+#   - Uses `--body-file -` stdin heredocs (never `"$(cat <<'EOF'...)"`) so macOS
+#     /bin/bash 3.2 never chokes on apostrophes inside Markdown bodies.
 set -euo pipefail
 
 GH_BIN="${GH_BIN:-$(command -v gh || echo /opt/homebrew/bin/gh)}"
@@ -38,13 +39,14 @@ ensure_label "area:web-sidecar" "E99695" "External local Gemini Web sidecar & Pr
 EXISTING_TITLES="$("${GH_BIN}" issue list --state all --limit 200 --json title --jq '.[].title')"
 
 create_issue() {
-  local title="$1" labels="$2" body="$3"
+  local title="$1" labels="$2"
   if printf '%s\n' "${EXISTING_TITLES}" | grep -Fxq "${title}"; then
+    cat >/dev/null
     echo "  [SKIP] Already exists: ${title}"
     return 0
   fi
   local url
-  url="$("${GH_BIN}" issue create --title "${title}" --label "${labels}" --body "${body}")"
+  url="$("${GH_BIN}" issue create --title "${title}" --label "${labels}" --body-file -)"
   echo "  [CREATED] ${title} -> ${url}"
 }
 
@@ -52,8 +54,7 @@ echo "[2/3] Seeding Phase 1 ready task cards (6 cards)..."
 
 create_issue \
   "[Phase 1 / Card 1] Dual-Mode HTTP/TLS Streaming Proxy Core & Backpressure Pool" \
-  "ready,phase:1,layer:L3-net" \
-  "$(cat <<'EOF'
+  "ready,phase:1,layer:L3-net" <<'EOF'
 ## Scope & Layer
 - **Physical Layer**: `L3 src/net/` (`http_message`, `upstream_pool`, `proxy_session`, `gateway_server`)
 - **Decoupled Contract**: Depends on locked [`src/pipeline/pipeline_hook.hpp`](src/pipeline/pipeline_hook.hpp) (`PassThroughHook` fast-path)
@@ -75,12 +76,10 @@ create_issue \
 - [ ] Red #1 (Anti-Poisoning): Comment out mid-stream socket discard; abort after 2 frames and confirm next request fails RED by seeing residual bytes.
 - [ ] Red #2 (`Host` Rewrite): Skip `Host` rewrite and confirm mock upstream assertion fails RED.
 EOF
-)"
 
 create_issue \
   "[Phase 1 / Card 2] Multi-Agent Prefix Router, Auth Stripping & Sidecar Fence" \
-  "ready,phase:1,layer:L1B-policy,layer:L2-audit,layer:L3-net,area:security" \
-  "$(cat <<'EOF'
+  "ready,phase:1,layer:L1B-policy,layer:L2-audit,layer:L3-net,area:security" <<'EOF'
 ## Scope & Layer
 - **Physical Layers**: `L1B src/policy/`, `L2 src/audit/`, `L3 src/net/` (routing & auth fence)
 - **Target Runtime Doc**: Create/update `docs/subsystems/agent-wiring-and-routing.md` in the same PR
@@ -102,12 +101,10 @@ create_issue \
 - [ ] Red #2 (DNS Rebinding): Disable `Host`/`Origin` check and confirm cross-origin rebind test fails RED.
 - [ ] Red #3 (Confidential Fence): Allow `@confidential` through `kWebSessionSidecar` and confirm fence test fails RED.
 EOF
-)"
 
 create_issue \
   "[Phase 1 / Card 3] Pure I/O-Free ProtocolBridge FSM (Anthropic <-> OpenAI)" \
-  "ready,phase:1,layer:L1A-pipeline,area:protocol-bridge" \
-  "$(cat <<'EOF'
+  "ready,phase:1,layer:L1A-pipeline,area:protocol-bridge" <<'EOF'
 ## Scope & Layer
 - **Physical Layer**: `L1A src/pipeline/protocol_bridge.{hpp,cpp}` (**100% pure I/O-free**, implements `PipelineHook`)
 - **Depends On**: Locked [`src/pipeline/pipeline_hook.hpp`](src/pipeline/pipeline_hook.hpp) (can run in parallel with Card 1!)
@@ -128,7 +125,7 @@ create_issue \
    - Map `tool_calls[k]` -> `tool_use` + streaming `input_json_delta`; auto-emit `"{}"` if closing a tool call with zero args.
    - **Red-line mapping**: `finish_reason: "tool_calls"` -> `stop_reason: "tool_use"`. Emit clean `message_delta` + `message_stop` on `[DONE]`/EOF.
 4. **Symmetric Reverse Bridge**: Support OpenAI request/stream <-> Anthropic upstream.
-5. **Arena Allocation**: Build output JSON using `yyjson_mut_doc` backed by `core::ChunkArena` (`yyjson_alc`) — 0 steady-state global heap allocations.
+5. **Arena Allocation**: Build output JSON inside `core::ChunkArena` — 0 steady-state global heap allocations.
 
 ## Break-It-On-Purpose (Red-Green Ablation) Checklist
 - [ ] Chunk-split equivalence: Feed mixed `reasoning_content` + `content` + 2 parallel `tool_calls` (with `\"` & UTF-8) + 1 empty-arg `tool_call` in 1, 7, 13, 17 byte chunks.
@@ -136,12 +133,10 @@ create_issue \
 - [ ] Red #2: Remove empty-arg `"{}"` fallback and confirm test fails RED.
 - [ ] Red #3: Disable `1-to-N` `tool_result` splitting or historical `thinking` stripping and confirm test fails RED.
 EOF
-)"
 
 create_issue \
   "[Phase 1 / Card 4] Gemini Web PromptToolShim & XmlToolTagInterceptFsm" \
-  "ready,phase:1,layer:L1A-pipeline,area:web-sidecar,area:security" \
-  "$(cat <<'EOF'
+  "ready,phase:1,layer:L1A-pipeline,area:web-sidecar,area:security" <<'EOF'
 ## Scope & Layer
 - **Physical Layer**: `L1A src/pipeline/tool_prompt_shim.{hpp,cpp}` (**100% pure I/O-free**, no cookie/browser code in C++)
 - **Target Runtime Doc**: Create `docs/subsystems/web-llm-tool-shim.md` in the same PR
@@ -156,7 +151,7 @@ create_issue \
 3. **4-State `XmlToolTagInterceptFsm`**:
    - `kStreamingText`: fast-path when no `<`; on mismatch (e.g. C++ `#include <iostream>`, `std::vector<std::pair<int, std::string>>`), flush prefix verbatim with zero dropped characters.
    - `kMatchingOpenTag`: 24-byte `hold_buf_` for split `<lexw_ca` + `ll_xxxx>` boundaries.
-   - `kCapturingToolPayload`: 64KB cap; on `</lexw_call_xxxx>`, validate `"name"` and `"arguments"` via `simdjson::ondemand` and emit `delta.tool_calls` (chains directly into Card 3 for Claude Code). Fall back to plain text on malformed JSON or >64KB overflow.
+   - `kCapturingToolPayload`: 64KB cap; on `</lexw_call_xxxx>`, validate `"name"` and `"arguments"` via `simdjson` and emit `delta.tool_calls` (chains directly into Card 3 for Claude Code). Fall back to plain text on malformed JSON or >64KB overflow.
    - `on_stream_end()`: flush any dangling `hold_buf_` or unclosed payload; **red-line rewrite**: if `emitted_any_tool_call`, rewrite `"finish_reason": "stop"` -> `"tool_calls"`.
 
 ## Break-It-On-Purpose (Red-Green Ablation) Checklist
@@ -165,12 +160,10 @@ create_issue \
 - [ ] Red #2: Comment out `on_stream_end()` EOF flush on truncated `<lexw_ca` stream and confirm test fails RED.
 - [ ] Red #3: Skip `simdjson` validation on broken JSON payload and confirm fallback test fails RED.
 EOF
-)"
 
 create_issue \
   "[Phase 1 / Card 5] lexweir wrap Zero-Invasion Subprocess Proxy" \
-  "ready,phase:1,layer:L4-cli" \
-  "$(cat <<'EOF'
+  "ready,phase:1,layer:L4-cli" <<'EOF'
 ## Scope & Layer
 - **Physical Layer**: `L4 src/cli/`
 - **Target Runtime Doc**: Update `docs/subsystems/agent-wiring-and-routing.md` in the same PR
@@ -185,14 +178,12 @@ create_issue \
 3. **Native TTY & Signal Forwarding**: Launch via `posix_spawn` preserving full TTY (`SIGWINCH`, colors, keybindings), forward `SIGINT`/`SIGTERM`, flush session summary (requests, bridged count, avg TTFT, bytes) to `stderr` on exit, and propagate child exit code.
 
 ## Break-It-On-Purpose (Red-Green Ablation) Checklist
-- [ ] Red #1: Add trailing `/v1` to `claude`'s `ANTHROPIC_BASE_URL` and confirm end-to-end test catches `/v1/v1/messages` and fails RED.
+- [ ] Red #1: Add trailing `/v1` to `ANTHROPIC_BASE_URL` for `claude` and confirm end-to-end test catches `/v1/v1/messages` and fails RED.
 EOF
-)"
 
 create_issue \
   "[Phase 1 / Card 6] lexweir serve Daemon, rapidyaml Policy & SIGHUP RCU Hot-Reload" \
-  "ready,phase:1,layer:L1B-policy,layer:L3-net,layer:L4-cli" \
-  "$(cat <<'EOF'
+  "ready,phase:1,layer:L1B-policy,layer:L3-net,layer:L4-cli" <<'EOF'
 ## Scope & Layer
 - **Physical Layers**: `L1B src/policy/`, `L3 src/net/`, `L4 src/cli/`
 - **Target Runtime Doc**: Update `docs/subsystems/agent-wiring-and-routing.md` in the same PR
@@ -207,14 +198,12 @@ create_issue \
 ## Break-It-On-Purpose (Red-Green Ablation) Checklist
 - [ ] Red #1: Write a broken `policy.yaml` referencing a non-existent upstream ID, disable reference integrity check, and confirm reload guard fails RED.
 EOF
-)"
 
 echo "[3/3] Seeding Phase 2+ backlog issues (2 epic issues)..."
 
 create_issue \
   "[Phase 2] L1A Security Vault, Two-Layer SSE HoldBackRestorer & Context Slimming" \
-  "phase:2,layer:L1A-pipeline,area:security" \
-  "$(cat <<'EOF'
+  "phase:2,layer:L1A-pipeline,area:security" <<'EOF'
 ## Scope (Backlog — activates after Phase 1 dogfooding closes)
 Implement the 5 pure I/O-free data-plane algorithms on top of `PipelineHook`:
 1. **`simdjson::ondemand` single-pass zero-copy inspector (`json_inspector.hpp`)** with Copy-on-Write fast-path when no rewrite/compaction/secret is triggered.
@@ -225,12 +214,10 @@ Implement the 5 pure I/O-free data-plane algorithms on top of `PipelineHook`:
 
 Target runtime docs on merge: `docs/subsystems/secret-vault-sse.md`, `docs/subsystems/context-slimming.md`.
 EOF
-)"
 
 create_issue \
   "[Phase 2/3] Four-Tier Compliance Routing, HMAC Hash-Chained Audit & 4 Verification Gates" \
-  "phase:2,layer:L1B-policy,layer:L2-audit,area:security" \
-  "$(cat <<'EOF'
+  "phase:2,layer:L1B-policy,layer:L2-audit,area:security" <<'EOF'
 ## Scope (Backlog — activates after Phase 2 core operators)
 1. **Four-Tier Compliance Routing Matrix**: `kPublicCloud` (Tier 1), `kInternalTrusted` (Tier 2 `vLLM` fail-closed), `kEnterpriseZdr` (Tier 3), `kWebSessionSidecar` (strictly blocked for `@confidential` / protected paths / `.env*` / `.pem`), plus `audit_only: true` rollout mode.
 2. **SPSC Metadata-Only HMAC-SHA256 Hash-Chained JSONL Audit**: Log metadata only (never source/prompt bodies), chained via `HMAC_SHA256(K_audit, prev_hmac || canonical(record))` + `lexweir audit-verify <audit.jsonl>`.
@@ -238,7 +225,6 @@ create_issue \
 
 Target runtime docs on merge: `docs/subsystems/compliance-routing-and-audit.md`, `docs/subsystems/verification-gates.md`.
 EOF
-)"
 
 echo "Done! Current open issues:"
 "${GH_BIN}" issue list --state open --limit 20
