@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -18,7 +19,7 @@ namespace lexweir::pipeline {
 
 // 4-state deterministic streaming automaton intercepting randomized nonce XML
 // tool blocks (<lexw_call_xxxx>...</lexw_call_xxxx>) from plain-text Web LLM
-// sidecars (e.g. Gemini Web sidecar) without swallowing C++ template brackets.
+// sidecars (e.g. gemini-web2api-go) without swallowing C++ template brackets.
 struct XmlToolTagInterceptFsm {
   enum class State : std::uint8_t {
     kStreamingText = 0,
@@ -26,11 +27,18 @@ struct XmlToolTagInterceptFsm {
     kCapturingToolPayload = 2,
   };
 
+  enum class ResponseFormat : std::uint8_t {
+    kUndecided = 0,
+    kSse = 1,
+    kNonStreamJson = 2,
+  };
+
   static constexpr std::size_t kMaxSseLineBytes = 12 * 1024;
   static constexpr std::size_t kHoldBufCapacity = 24;
   static constexpr std::size_t kMaxToolPayloadBytes = 64 * 1024;
 
   State state{State::kStreamingText};
+  ResponseFormat resp_format{ResponseFormat::kUndecided};
 
   // Fixed 16-byte "<lexw_call_xxxx>" and 17-byte "</lexw_call_xxxx>"
   std::array<char, 16> open_tag{};
@@ -51,13 +59,15 @@ struct XmlToolTagInterceptFsm {
 };
 
 // Pure I/O-free L1A PipelineHook adding native OpenAI tool_calls capability to
-// text-only Web LLM sidecars (tool_mode: xml_shim). Can chain directly ahead of
-// ProtocolBridgeHook when downstream is Claude Code (Anthropic Messages).
+// text-only Web LLM sidecars (tool_mode: xml_shim). Supports both SSE streaming
+// (`stream: true`) and non-streaming JSON (`stream: false`, e.g. ZCode "Test model")
+// and chains directly ahead of ProtocolBridgeHook for Claude Code.
 class PromptToolShimHook final : public PipelineHook {
  public:
   explicit PromptToolShimHook(
       std::array<char, 4> session_hex_nonce = {'a', '7', 'f', '2'},
-      std::size_t max_json_document_bytes = 256 * 1024);
+      std::size_t max_json_document_bytes = 256 * 1024,
+      bool emit_non_stream_as_sse = false);
 
   [[nodiscard]] TransformResult on_request_body(
       std::span<const std::byte> request_body,
@@ -114,11 +124,28 @@ class PromptToolShimHook final : public PipelineHook {
                                    std::string_view arguments_json,
                                    ArenaJsonWriter& out) noexcept;
 
+  [[nodiscard]] TransformResult finalize_non_stream_json_response(
+      core::ChunkArena& chunk_arena) noexcept;
+
   std::array<char, 4> nonce_;
+  std::size_t max_json_doc_bytes_{256 * 1024};
+  bool emit_non_stream_as_sse_{false};
   XmlToolTagInterceptFsm fsm_{};
   // Pre-allocated 64KB tool JSON capture storage so steady-state chunk calls do 0 heap allocs
   std::vector<char> payload_capture_buf_{};
   std::size_t payload_len_{0};
+
+  // Lazy spillover used ONLY when a single SSE line exceeds 12KB inline sse_line_buf
+  std::string sse_spillover_line_{};
+
+  // Lazy accumulator used ONLY when upstream replies with non-SSE JSON (`stream: false`)
+  std::vector<char> non_stream_json_buf_{};
+  bool non_stream_overflowed_{false};
+
+  std::array<char, 64> last_chunk_id_buf_{"chatcmpl_lexw_shim"};
+  std::size_t last_chunk_id_len_{18};
+  std::array<char, 64> last_model_buf_{"gemini-web"};
+  std::size_t last_model_len_{10};
 
   simdjson::dom::parser sse_parser_{};
   simdjson::dom::document sse_doc_{};

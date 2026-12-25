@@ -393,6 +393,303 @@ TEST(GatewayE2ETest, ChainsClaudeCodeAnthropicProtocolIntoGeminiWebSidecarAndFen
   }
 }
 
+TEST(GatewayE2ETest,
+     SupportsManagedPluginTokenInjectionZCodeTestModelGetModelsAndErrorPassthrough) {
+  using namespace lexweir::net;
+  using namespace lexweir::policy;
+
+  auto loaded = parse_gateway_policy_yaml(kGeminiWebPolicyYaml, 1);
+  ASSERT_TRUE(loaded.ok);
+  auto pol = std::make_shared<RuntimeGatewayPolicy>(*loaded.policy);
+  pol->upstreams[0].managed_plugin = "gemini-web";
+  pol->upstreams[0].upstream_bearer_token = "sk-lexw-sidecar-locked-token";
+  RcuGatewayPolicyManager policy_mgr(pol);
+
+  // 1. GET /agent/zcode/v1/models strips ZCode token, injects internal sidecar Bearer token,
+  //    and passes non-POST request straight through!
+  {
+    int sidecar_pair[2]{-1, -1};
+    int zcode_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sidecar_pair), 0);
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, zcode_pair), 0);
+
+    std::string sidecar_auth;
+    std::string sidecar_path;
+    std::thread sidecar([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(sidecar_pair[1]);
+      HttpRequestParser rp;
+      std::array<std::byte, 4096> buf{};
+      while (!rp.message_complete()) {
+        const auto r = read_some_raw_fd(sidecar_pair[1], buf, 5000);
+        if (r.status != StreamIoStatus::kOk) {
+          break;
+        }
+        (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+      }
+      sidecar_path = rp.request().target;
+      for (const auto& h : rp.request().headers) {
+        if (h.name == "Authorization" || h.name == "authorization") {
+          sidecar_auth = h.value;
+        }
+      }
+      static constexpr std::string_view kModelsJson =
+          "{\"object\":\"list\",\"data\":[{\"id\":\"gemini-4-hydrogen\"},{\"id\":\"gemini-4-carbon\"}]}";
+      const std::string resp =
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+          "Content-Length: " +
+          std::to_string(kModelsJson.size()) + "\r\n\r\n" + std::string(kModelsJson);
+      (void)send_all(sidecar_pair[1], resp);
+      ::close(sidecar_pair[1]);
+    });
+
+    std::uint16_t st = 0;
+    std::string body;
+    std::thread client([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(zcode_pair[0]);
+      const std::string req =
+          "GET /agent/zcode/v1/models HTTP/1.1\r\n"
+          "Host: 127.0.0.1:3425\r\n"
+          "Authorization: Bearer sk-zcode-commercial-key\r\n"
+          "Connection: close\r\n\r\n";
+      (void)send_all(zcode_pair[0], req);
+      body = read_full_http_response_body(zcode_pair[0], &st);
+      ::close(zcode_pair[0]);
+    });
+
+    GatewayServer gateway(policy_mgr);
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return sidecar_pair[0]; });
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(zcode_pair[1], pool, sa, ca);
+    ::close(zcode_pair[1]);
+
+    client.join();
+    sidecar.join();
+
+    EXPECT_EQ(st, 200);
+    EXPECT_EQ(sidecar_path, "/v1/models");
+    EXPECT_EQ(sidecar_auth, "Bearer sk-lexw-sidecar-locked-token");
+    EXPECT_TRUE(body.find("gemini-4-hydrogen") != std::string::npos);
+  }
+
+  // 2. ZCode "Test model" / non-streaming (`stream: false`) + multi-part system content array
+  //    + non-streaming XML tool call rewriting!
+  {
+    int sidecar_pair[2]{-1, -1};
+    int zcode_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sidecar_pair), 0);
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, zcode_pair), 0);
+
+    bool preserved_array_sys_prompt = false;
+    std::thread sidecar([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(sidecar_pair[1]);
+      HttpRequestParser rp;
+      std::array<std::byte, 4096> buf{};
+      while (!rp.message_complete()) {
+        const auto r = read_some_raw_fd(sidecar_pair[1], buf, 5000);
+        if (r.status != StreamIoStatus::kOk) {
+          break;
+        }
+        (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+      }
+      preserved_array_sys_prompt =
+          (rp.request().body.find("ZCODE_ARRAY_SYSTEM_PROMPT") != std::string::npos);
+      const std::string nonce = extract_nonce_tag_from_system_prompt(rp.request().body);
+      const std::string json_reply =
+          "{\"id\":\"cmpl-nonstream\",\"object\":\"chat.completion\",\"model\":\"gemini-4-hydrogen\","
+          "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Ready!\\n<lexw_call_" +
+          nonce +
+          ">{\\\"name\\\":\\\"list_dir\\\",\\\"arguments\\\":{\\\"dir\\\":\\\"src\\\"}}</lexw_call_" +
+          nonce + ">\"},\"finish_reason\":\"stop\"}]}";
+      const std::string resp =
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+          "Content-Length: " +
+          std::to_string(json_reply.size()) + "\r\n\r\n" + json_reply;
+      (void)send_all(sidecar_pair[1], resp);
+      ::close(sidecar_pair[1]);
+    });
+
+    std::uint16_t st = 0;
+    std::string body;
+    std::thread client([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(zcode_pair[0]);
+      static constexpr std::string_view kNonStreamReq = R"({
+        "model": "gemini-4-hydrogen",
+        "stream": false,
+        "messages": [
+          {"role": "system", "content": [{"type": "text", "text": "ZCODE_ARRAY_SYSTEM_PROMPT"}]},
+          {"role": "user", "content": "Inspect src"}
+        ],
+        "tools": [{"type": "function", "function": {"name": "list_dir", "parameters": {"type": "object"}}}]
+      })";
+      const std::string req =
+          "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+          "Host: 127.0.0.1:3425\r\n"
+          "Connection: close\r\n"
+          "Content-Length: " +
+          std::to_string(kNonStreamReq.size()) + "\r\n\r\n" + std::string(kNonStreamReq);
+      (void)send_all(zcode_pair[0], req);
+      body = read_full_http_response_body(zcode_pair[0], &st);
+      ::close(zcode_pair[0]);
+    });
+
+    GatewayServer gateway(policy_mgr);
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return sidecar_pair[0]; });
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(zcode_pair[1], pool, sa, ca);
+    ::close(zcode_pair[1]);
+
+    client.join();
+    sidecar.join();
+
+    EXPECT_EQ(st, 200);
+    EXPECT_TRUE(preserved_array_sys_prompt);
+    EXPECT_TRUE(body.find("\"tool_calls\"") != std::string::npos);
+    EXPECT_TRUE(body.find("\"list_dir\"") != std::string::npos);
+    EXPECT_TRUE(body.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+    EXPECT_EQ(gateway.metrics_snapshot().xml_shimmed_tool_calls, 1u);
+  }
+
+  // 3. Upstream 429 JSON error passes straight through verbatim without SSE dropping!
+  {
+    int sidecar_pair[2]{-1, -1};
+    int zcode_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sidecar_pair), 0);
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, zcode_pair), 0);
+
+    std::thread sidecar([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(sidecar_pair[1]);
+      HttpRequestParser rp;
+      std::array<std::byte, 4096> buf{};
+      while (!rp.message_complete()) {
+        const auto r = read_some_raw_fd(sidecar_pair[1], buf, 5000);
+        if (r.status != StreamIoStatus::kOk) {
+          break;
+        }
+        (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+      }
+      static constexpr std::string_view kErr =
+          "{\"error\":{\"code\":\"model_downgraded\",\"message\":\"cooldown\"}}";
+      const std::string resp =
+          "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n"
+          "Connection: close\r\nContent-Length: " +
+          std::to_string(kErr.size()) + "\r\n\r\n" + std::string(kErr);
+      (void)send_all(sidecar_pair[1], resp);
+      ::close(sidecar_pair[1]);
+    });
+
+    std::uint16_t st = 0;
+    std::string body;
+    std::thread client([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(zcode_pair[0]);
+      static constexpr std::string_view kReq =
+          R"({"model":"gemini-4-carbon","stream":true,"messages":[{"role":"user","content":"hi"}]})";
+      const std::string req =
+          "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+          "Host: 127.0.0.1:3425\r\nConnection: close\r\nContent-Length: " +
+          std::to_string(kReq.size()) + "\r\n\r\n" + std::string(kReq);
+      (void)send_all(zcode_pair[0], req);
+      body = read_full_http_response_body(zcode_pair[0], &st);
+      ::close(zcode_pair[0]);
+    });
+
+    GatewayServer gateway(policy_mgr);
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return sidecar_pair[0]; });
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(zcode_pair[1], pool, sa, ca);
+    ::close(zcode_pair[1]);
+
+    client.join();
+    sidecar.join();
+
+    EXPECT_EQ(st, 429);
+    EXPECT_TRUE(body.find("model_downgraded") != std::string::npos);
+  }
+
+  // 4. Uppercase AUTHORIZATION header replacement + Chained Claude Code non-streaming JSON -> tool_use!
+  {
+    int sidecar_pair[2]{-1, -1};
+    int claude_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sidecar_pair), 0);
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, claude_pair), 0);
+
+    int auth_header_count = 0;
+    std::string observed_auth;
+    std::thread sidecar([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(sidecar_pair[1]);
+      HttpRequestParser rp;
+      std::array<std::byte, 4096> buf{};
+      while (!rp.message_complete()) {
+        const auto r = read_some_raw_fd(sidecar_pair[1], buf, 5000);
+        if (r.status != StreamIoStatus::kOk) {
+          break;
+        }
+        (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+      }
+      for (const auto& h : rp.request().headers) {
+        if (h.name == "Authorization" || h.name == "AUTHORIZATION" ||
+            h.name == "authorization") {
+          ++auth_header_count;
+          observed_auth = h.value;
+        }
+      }
+      const std::string nonce = extract_nonce_tag_from_system_prompt(rp.request().body);
+      const std::string json_reply =
+          "{\"id\":\"cmpl-claude-ns\",\"object\":\"chat.completion\",\"model\":\"gemini-4-carbon\","
+          "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Done\\n<lexw_call_" +
+          nonce +
+          ">{\\\"name\\\":\\\"bash\\\",\\\"arguments\\\":{\\\"cmd\\\":\\\"ls\\\"}}</lexw_call_" +
+          nonce + ">\"},\"finish_reason\":\"stop\"}]}";
+      const std::string resp =
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+          "Content-Length: " +
+          std::to_string(json_reply.size()) + "\r\n\r\n" + json_reply;
+      (void)send_all(sidecar_pair[1], resp);
+      ::close(sidecar_pair[1]);
+    });
+
+    std::uint16_t st = 0;
+    std::string body;
+    std::thread client([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(claude_pair[0]);
+      static constexpr std::string_view kClaudeReq = R"({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 512,
+        "stream": false,
+        "messages": [{"role": "user", "content": "Run ls"}],
+        "tools": [{"name": "bash", "input_schema": {"type": "object"}}]
+      })";
+      const std::string req =
+          "POST /agent/claude/v1/messages HTTP/1.1\r\n"
+          "Host: 127.0.0.1:3425\r\n"
+          "AUTHORIZATION: Bearer sk-uppercase-must-not-leak\r\n"
+          "Connection: close\r\nContent-Length: " +
+          std::to_string(kClaudeReq.size()) + "\r\n\r\n" + std::string(kClaudeReq);
+      (void)send_all(claude_pair[0], req);
+      body = read_full_http_response_body(claude_pair[0], &st);
+      ::close(claude_pair[0]);
+    });
+
+    GatewayServer gateway(policy_mgr);
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return sidecar_pair[0]; });
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(claude_pair[1], pool, sa, ca);
+    ::close(claude_pair[1]);
+
+    client.join();
+    sidecar.join();
+
+    EXPECT_EQ(st, 200);
+    EXPECT_EQ(auth_header_count, 1);
+    EXPECT_EQ(observed_auth, "Bearer sk-lexw-sidecar-locked-token");
+    EXPECT_TRUE(body.find("\"type\":\"tool_use\"") != std::string::npos);
+    EXPECT_TRUE(body.find("\"stop_reason\":\"tool_use\"") != std::string::npos);
+  }
+}
+
 int main() {
   return lexweir::guards::harness::run_all_tests();
 }

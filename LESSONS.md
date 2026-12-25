@@ -59,6 +59,17 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Assert `(fcntl(fd, F_GETFD, 0) & FD_CLOEXEC) != 0` after `configure_stream_fd_nonblocking_nosigpipe`, assert `/healthz` returns `403 dns_rebinding_blocked` on non-loopback `Host`, and teardown listeners strictly via `shutdown(fd, SHUT_RDWR)` -> worker `join()` -> `close(fd)`.
 - `Seen 1×` (2026-12-25)
 
+### Pass sidecar credentials via sanitized `envp` (never `argv`), open temp/secret files with `O_CREAT | O_EXCL | O_NOFOLLOW`, and normalize non-streaming JSON to synthetic SSE inside chained `PipelineHook`s
+
+- **Why & Evidence**: Independent zero-context review of `feat/plugin-gemini-web` caught four high-impact issues across `L4`, `L3`, and `L1A`:
+  1. Passing `--api-key` and `--admin-token` on `posix_spawnp` `argv` exposed internal sidecar secrets in `ps aux` / `/proc/<pid>/cmdline`, whereas `gemini-web2api-go` `v4.37.0` supports `API_KEY` and `ADMIN_TOKEN` via `envp`.
+  2. Opening predictable `<file>.tmp.<pid>` without `O_EXCL | O_NOFOLLOW` or `lstat` `!S_ISLNK` verification left `0600` secret writes vulnerable to local symlink races, and `--proxy` needed a leading-`'-'` check before invoking `/usr/bin/curl`.
+  3. Constructing `ProtocolBridgeHook` and `PromptToolShimHook` eagerly on every request allocated `>512KB` `simdjson` buffers even on `GET /v1/models` passthroughs; lazy `std::optional` emplacement avoids all allocations on non-transformed routes.
+  4. When `ChainedBridgeAndShimHook` chained `PromptToolShimHook` into `ProtocolBridgeHook` (`Claude Code -> Gemini Web`), a non-streaming JSON response from upstream failed because `ProtocolBridgeHook` expects OpenAI SSE frames (`emit_non_stream_as_sse` converts non-streaming JSON into synthetic SSE frames).
+- **How to Test**:
+  - Assert leading-`'-'` `--proxy` and symlink plugin directories fail closed in `plugin_manager_test.cpp`; assert uppercase `AUTHORIZATION` header replacement and chained Claude Code non-streaming JSON -> `tool_use` conversion in `gateway_e2e_test.cpp`.
+- `Seen 1×` (2026-12-25)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*

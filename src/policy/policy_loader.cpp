@@ -344,6 +344,14 @@ PolicyLoadResult parse_gateway_policy_yaml(std::string_view yaml_text,
         }
       } else if (k == "base_path_prefix") {
         cur.base_path_prefix.assign(v);
+      } else if (k == "plugin" || k == "managed_plugin") {
+        if (v.empty()) {
+          return make_err(line_no, "upstream plugin name cannot be empty");
+        }
+        if (v != "gemini-web") {
+          return make_err(line_no, "unsupported managed plugin: " + std::string(v));
+        }
+        cur.managed_plugin.assign(v);
       } else if (k == "protocol") {
         if (!parse_wire_proto(v, cur.protocol)) {
           return make_err(line_no, "invalid upstream.protocol: " + std::string(v));
@@ -457,13 +465,22 @@ void RcuGatewayPolicyManager::store_snapshot(
 }
 
 PolicyLoadResult RcuGatewayPolicyManager::reload_from_yaml(
-    std::string_view yaml_text) {
+    std::string_view yaml_text,
+    const PostParseBinder& binder) {
   const std::uint64_t next_gen =
       generation_.load(std::memory_order_relaxed) + 1;
   auto res = parse_gateway_policy_yaml(yaml_text, next_gen);
   if (!res.ok) {
     // TestBrokenFileIsKept: do NOT overwrite current_ or increment generation_!
     return res;
+  }
+  if (binder && res.policy) {
+    auto mutable_copy = std::make_shared<RuntimeGatewayPolicy>(*res.policy);
+    std::string bind_err;
+    if (!binder(*mutable_copy, bind_err)) {
+      return PolicyLoadResult{false, 0, std::move(bind_err), nullptr};
+    }
+    res.policy = std::move(mutable_copy);
   }
   generation_.store(next_gen, std::memory_order_release);
   store_snapshot(res.policy);

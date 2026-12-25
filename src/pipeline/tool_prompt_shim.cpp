@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory_resource>
+#include <new>
 
 namespace lexweir::pipeline {
 namespace {
@@ -28,6 +29,30 @@ namespace {
   }
   std::memset(mem + json_sv.size(), 0, simdjson::SIMDJSON_PADDING);
   return mem;
+}
+
+void append_xml_attr_sanitized(ArenaJsonWriter& out, std::string_view sv) noexcept {
+  for (char ch : sv) {
+    switch (ch) {
+      case '"':
+        out.append_raw("&quot;");
+        break;
+      case '&':
+        out.append_raw("&amp;");
+        break;
+      case '<':
+        out.append_raw("&lt;");
+        break;
+      case '>':
+        out.append_raw("&gt;");
+        break;
+      default:
+        if (static_cast<unsigned char>(ch) >= 0x20) {
+          out.append_char(ch);
+        }
+        break;
+    }
+  }
 }
 
 void write_dom_element(simdjson::dom::element elem, ArenaJsonWriter& out) {
@@ -100,10 +125,31 @@ void write_dom_element(simdjson::dom::element elem, ArenaJsonWriter& out) {
   }
 }
 
+void append_message_content_text(simdjson::dom::element content_elem,
+                                 std::pmr::vector<char>& dst) {
+  std::string_view sv{};
+  if (content_elem.get_string().get(sv) == simdjson::SUCCESS) {
+    dst.insert(dst.end(), sv.begin(), sv.end());
+    return;
+  }
+  simdjson::dom::array parts;
+  if (content_elem.get_array().get(parts) == simdjson::SUCCESS) {
+    for (simdjson::dom::element part : parts) {
+      std::string_view ptext{};
+      if (part.get_string().get(ptext) == simdjson::SUCCESS ||
+          part["text"].get_string().get(ptext) == simdjson::SUCCESS) {
+        if (!dst.empty() && !ptext.empty() && dst.back() != '\n') {
+          dst.push_back('\n');
+        }
+        dst.insert(dst.end(), ptext.begin(), ptext.end());
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void XmlToolTagInterceptFsm::configure_nonce(std::array<char, 4> hex_nonce) noexcept {
-  // "<lexw_call_xxxx>" (16 bytes) and "</lexw_call_xxxx>" (17 bytes)
   static constexpr std::string_view kOpenPre = "<lexw_call_";
   static constexpr std::string_view kClosePre = "</lexw_call_";
   std::memcpy(open_tag.data(), kOpenPre.data(), kOpenPre.size());
@@ -116,8 +162,11 @@ void XmlToolTagInterceptFsm::configure_nonce(std::array<char, 4> hex_nonce) noex
 }
 
 PromptToolShimHook::PromptToolShimHook(std::array<char, 4> session_hex_nonce,
-                                       std::size_t max_json_document_bytes)
+                                       std::size_t max_json_document_bytes,
+                                       bool emit_non_stream_as_sse)
     : nonce_(session_hex_nonce),
+      max_json_doc_bytes_(max_json_document_bytes),
+      emit_non_stream_as_sse_(emit_non_stream_as_sse),
       payload_capture_buf_(XmlToolTagInterceptFsm::kMaxToolPayloadBytes, '\0') {
   fsm_.configure_nonce(nonce_);
 
@@ -147,222 +196,230 @@ void PromptToolShimHook::reset_stream_state() noexcept {
   fsm_ = XmlToolTagInterceptFsm{};
   fsm_.configure_nonce(nonce_);
   payload_len_ = 0;
+  sse_spillover_line_.clear();
+  non_stream_json_buf_.clear();
+  non_stream_overflowed_ = false;
 }
 
 TransformResult PromptToolShimHook::on_request_body(
     std::span<const std::byte> request_body,
     core::SessionArena& /*session_arena*/,
     core::ChunkArena& chunk_arena) noexcept {
-  reset_stream_state();
-  if (!parsers_ready_) {
-    return TransformResult{{}, false, false, "simdjson_parser_uninitialized"};
-  }
+  try {
+    reset_stream_state();
+    if (!parsers_ready_) {
+      return TransformResult{{}, false, false, "simdjson_parser_uninitialized"};
+    }
 
-  const std::string_view raw_sv(
-      reinterpret_cast<const char*>(request_body.data()), request_body.size());
-  const std::uint8_t* padded = stage_padded_in_arena(raw_sv, chunk_arena);
+    const std::string_view raw_sv(
+        reinterpret_cast<const char*>(request_body.data()), request_body.size());
+    const std::uint8_t* padded = stage_padded_in_arena(raw_sv, chunk_arena);
 
-  simdjson::dom::element root;
-  if (sse_parser_.parse_into_document(sse_doc_, padded, raw_sv.size(), false)
-              .get(root) != simdjson::SUCCESS ||
-      root.type() != simdjson::dom::element_type::OBJECT) {
-    return TransformResult{{}, false, false, "invalid_request_json"};
-  }
+    simdjson::dom::element root;
+    if (sse_parser_.parse_into_document(sse_doc_, padded, raw_sv.size(), false)
+                .get(root) != simdjson::SUCCESS ||
+        root.type() != simdjson::dom::element_type::OBJECT) {
+      return TransformResult{{}, false, false, "invalid_request_json"};
+    }
 
-  // Compile tools array into a compact nonce-guarded system prompt suffix
-  ArenaJsonWriter tool_prompt(chunk_arena, 2048);
-  simdjson::dom::array tools_arr;
-  const bool has_tools =
-      (root["tools"].get_array().get(tools_arr) == simdjson::SUCCESS &&
-       tools_arr.size() > 0);
+    ArenaJsonWriter tool_prompt(chunk_arena, 2048);
+    simdjson::dom::array tools_arr;
+    const bool has_tools =
+        (root["tools"].get_array().get(tools_arr) == simdjson::SUCCESS &&
+         tools_arr.size() > 0);
 
-  if (has_tools) {
-    tool_prompt.append_raw("\n\n[LexWeir Tool Execution Protocol]\n");
-    tool_prompt.append_raw("To invoke a tool, wrap strict JSON {\"name\":\"<tool_name>\",\"arguments\":{...}} inside ");
-    tool_prompt.append_raw(open_tag_view());
-    tool_prompt.append_raw("...");
-    tool_prompt.append_raw(close_tag_view());
-    tool_prompt.append_raw(". Write normal prose outside these tags. Available tools:\n");
+    if (has_tools) {
+      tool_prompt.append_raw("\n\n[LexWeir Tool Execution Protocol]\n");
+      tool_prompt.append_raw(
+          "To invoke a tool, wrap strict JSON {\"name\":\"<tool_name>\",\"arguments\":{...}} inside ");
+      tool_prompt.append_raw(open_tag_view());
+      tool_prompt.append_raw("...");
+      tool_prompt.append_raw(close_tag_view());
+      tool_prompt.append_raw(". Write normal prose outside these tags. Available tools:\n");
 
-    for (simdjson::dom::element t : tools_arr) {
-      simdjson::dom::element fn;
-      if (t["function"].get(fn) != simdjson::SUCCESS) {
-        fn = t;
+      for (simdjson::dom::element t : tools_arr) {
+        simdjson::dom::element fn;
+        if (t["function"].get(fn) != simdjson::SUCCESS) {
+          fn = t;
+        }
+        std::string_view tname{};
+        if (fn["name"].get_string().get(tname) != simdjson::SUCCESS) {
+          continue;
+        }
+        tool_prompt.append_raw("- ");
+        tool_prompt.append_raw(tname);
+        std::string_view tdesc{};
+        if (fn["description"].get_string().get(tdesc) == simdjson::SUCCESS &&
+            !tdesc.empty()) {
+          tool_prompt.append_raw(": ");
+          tool_prompt.append_raw(tdesc);
+        }
+        tool_prompt.append_raw(" | params=");
+        simdjson::dom::element params;
+        if (fn["parameters"].get(params) == simdjson::SUCCESS ||
+            fn["input_schema"].get(params) == simdjson::SUCCESS) {
+          write_dom_element(params, tool_prompt);
+        } else {
+          tool_prompt.append_raw("{}");
+        }
+        tool_prompt.append_char('\n');
       }
-      std::string_view tname{};
-      if (fn["name"].get_string().get(tname) != simdjson::SUCCESS) {
+    }
+
+    ArenaJsonWriter out(chunk_arena, std::max<std::size_t>(4096, raw_sv.size() + 1024));
+    out.append_char('{');
+    bool first_top = true;
+
+    for (auto field : simdjson::dom::object(root)) {
+      if (field.key == "tools" || field.key == "tool_choice" ||
+          field.key == "parallel_tool_calls" || field.key == "messages") {
         continue;
       }
-      tool_prompt.append_raw("- ");
-      tool_prompt.append_raw(tname);
-      std::string_view tdesc{};
-      if (fn["description"].get_string().get(tdesc) == simdjson::SUCCESS && !tdesc.empty()) {
-        tool_prompt.append_raw(": ");
-        tool_prompt.append_raw(tdesc);
+      if (!first_top) {
+        out.append_char(',');
       }
-      tool_prompt.append_raw(" | params=");
-      simdjson::dom::element params;
-      if (fn["parameters"].get(params) == simdjson::SUCCESS ||
-          fn["input_schema"].get(params) == simdjson::SUCCESS) {
-        write_dom_element(params, tool_prompt);
-      } else {
-        tool_prompt.append_raw("{}");
-      }
-      tool_prompt.append_char('\n');
+      first_top = false;
+      out.append_escaped_string(field.key);
+      out.append_char(':');
+      write_dom_element(field.value, out);
     }
-  }
 
-  ArenaJsonWriter out(chunk_arena, std::max<std::size_t>(4096, raw_sv.size() + 1024));
-  out.append_char('{');
-  bool first_top = true;
-
-  // Copy all safe top-level fields EXCEPT tools, tool_choice, parallel_tool_calls, and messages
-  for (auto field : simdjson::dom::object(root)) {
-    if (field.key == "tools" || field.key == "tool_choice" ||
-        field.key == "parallel_tool_calls" || field.key == "messages") {
-      continue;
-    }
     if (!first_top) {
       out.append_char(',');
     }
-    first_top = false;
-    out.append_escaped_string(field.key);
-    out.append_char(':');
-    write_dom_element(field.value, out);
-  }
+    out.append_raw("\"messages\":[");
 
-  if (!first_top) {
-    out.append_char(',');
-  }
-  out.append_raw("\"messages\":[");
-
-  bool first_msg = true;
-  bool injected_into_system = false;
-  auto emit_comma = [&]() {
-    if (!first_msg) {
-      out.append_char(',');
-    }
-    first_msg = false;
-  };
-
-  simdjson::dom::array msgs;
-  if (root["messages"].get_array().get(msgs) == simdjson::SUCCESS) {
-    // Check if any message has role == "system"
-    bool has_sys_msg = false;
-    for (simdjson::dom::element m : msgs) {
-      std::string_view r{};
-      if (m["role"].get_string().get(r) == simdjson::SUCCESS && r == "system") {
-        has_sys_msg = true;
-        break;
+    bool first_msg = true;
+    bool injected_into_system = false;
+    auto emit_comma = [&]() {
+      if (!first_msg) {
+        out.append_char(',');
       }
-    }
+      first_msg = false;
+    };
 
-    if (has_tools && !has_sys_msg) {
-      emit_comma();
-      out.append_raw("{\"role\":\"system\",\"content\":");
-      out.append_escaped_string(tool_prompt.as_string_view());
-      out.append_char('}');
-      injected_into_system = true;
-    }
-
-    const std::string_view nonce_sv(nonce_.data(), nonce_.size());
-
-    for (simdjson::dom::element m : msgs) {
-      std::string_view role{};
-      if (m["role"].get_string().get(role) != simdjson::SUCCESS) {
-        continue;
-      }
-
-      if (role == "system") {
-        std::string_view sc{};
-        (void)m["content"].get_string().get(sc);
-        std::pmr::vector<char> combined(chunk_arena.resource());
-        combined.reserve(sc.size() + tool_prompt.size());
-        combined.insert(combined.end(), sc.begin(), sc.end());
-        if (has_tools && !injected_into_system) {
-          const std::string_view tp = tool_prompt.as_string_view();
-          combined.insert(combined.end(), tp.begin(), tp.end());
-          injected_into_system = true;
+    simdjson::dom::array msgs;
+    if (root["messages"].get_array().get(msgs) == simdjson::SUCCESS) {
+      bool has_sys_msg = false;
+      for (simdjson::dom::element m : msgs) {
+        std::string_view r{};
+        if (m["role"].get_string().get(r) == simdjson::SUCCESS && r == "system") {
+          has_sys_msg = true;
+          break;
         }
+      }
+
+      if (has_tools && !has_sys_msg) {
         emit_comma();
         out.append_raw("{\"role\":\"system\",\"content\":");
-        out.append_escaped_string(std::string_view(combined.data(), combined.size()));
+        out.append_escaped_string(tool_prompt.as_string_view());
         out.append_char('}');
-        continue;
+        injected_into_system = true;
       }
 
-      if (role == "assistant") {
-        // Fold historical tool_calls into <lexw_call_xxxx> blocks in plain-text content
-        std::pmr::vector<char> folded(chunk_arena.resource());
-        folded.reserve(512);
-        std::string_view ac{};
-        if (m["content"].get_string().get(ac) == simdjson::SUCCESS && !ac.empty()) {
-          folded.insert(folded.end(), ac.begin(), ac.end());
+      const std::string_view nonce_sv(nonce_.data(), nonce_.size());
+
+      for (simdjson::dom::element m : msgs) {
+        std::string_view role{};
+        if (m["role"].get_string().get(role) != simdjson::SUCCESS) {
+          continue;
         }
-        simdjson::dom::array tcs;
-        if (m["tool_calls"].get_array().get(tcs) == simdjson::SUCCESS) {
-          for (simdjson::dom::element tc : tcs) {
-            std::string_view fn_name{"tool"};
-            std::string_view fn_args{"{}"};
-            (void)tc["function"]["name"].get_string().get(fn_name);
-            (void)tc["function"]["arguments"].get_string().get(fn_args);
 
-            ArenaJsonWriter call_blk(chunk_arena, 256);
-            if (!folded.empty()) {
-              call_blk.append_char('\n');
-            }
-            call_blk.append_raw(open_tag_view());
-            call_blk.append_raw("{\"name\":");
-            call_blk.append_escaped_string(fn_name);
-            call_blk.append_raw(",\"arguments\":");
-            call_blk.append_raw(fn_args.empty() ? "{}" : fn_args);
-            call_blk.append_char('}');
-            call_blk.append_raw(close_tag_view());
-
-            const std::string_view sv = call_blk.as_string_view();
-            folded.insert(folded.end(), sv.begin(), sv.end());
+        if (role == "system") {
+          std::pmr::vector<char> combined(chunk_arena.resource());
+          combined.reserve(tool_prompt.size() + 256);
+          simdjson::dom::element ce;
+          if (m["content"].get(ce) == simdjson::SUCCESS) {
+            append_message_content_text(ce, combined);
           }
+          if (has_tools && !injected_into_system) {
+            const std::string_view tp = tool_prompt.as_string_view();
+            combined.insert(combined.end(), tp.begin(), tp.end());
+            injected_into_system = true;
+          }
+          emit_comma();
+          out.append_raw("{\"role\":\"system\",\"content\":");
+          out.append_escaped_string(std::string_view(combined.data(), combined.size()));
+          out.append_char('}');
+          continue;
         }
+
+        if (role == "assistant") {
+          std::pmr::vector<char> folded(chunk_arena.resource());
+          folded.reserve(512);
+          simdjson::dom::element ce;
+          if (m["content"].get(ce) == simdjson::SUCCESS) {
+            append_message_content_text(ce, folded);
+          }
+          simdjson::dom::array tcs;
+          if (m["tool_calls"].get_array().get(tcs) == simdjson::SUCCESS) {
+            for (simdjson::dom::element tc : tcs) {
+              std::string_view fn_name{"tool"};
+              std::string_view fn_args{"{}"};
+              (void)tc["function"]["name"].get_string().get(fn_name);
+              (void)tc["function"]["arguments"].get_string().get(fn_args);
+
+              ArenaJsonWriter call_blk(chunk_arena, 256);
+              if (!folded.empty()) {
+                call_blk.append_char('\n');
+              }
+              call_blk.append_raw(open_tag_view());
+              call_blk.append_raw("{\"name\":");
+              call_blk.append_escaped_string(fn_name);
+              call_blk.append_raw(",\"arguments\":");
+              call_blk.append_raw(fn_args.empty() ? "{}" : fn_args);
+              call_blk.append_char('}');
+              call_blk.append_raw(close_tag_view());
+
+              const std::string_view sv = call_blk.as_string_view();
+              folded.insert(folded.end(), sv.begin(), sv.end());
+            }
+          }
+          emit_comma();
+          out.append_raw("{\"role\":\"assistant\",\"content\":");
+          out.append_escaped_string(std::string_view(folded.data(), folded.size()));
+          out.append_char('}');
+          continue;
+        }
+
+        if (role == "tool") {
+          std::string_view tc_id{"call_0"};
+          (void)m["tool_call_id"].get_string().get(tc_id);
+          std::pmr::vector<char> tc_text(chunk_arena.resource());
+          simdjson::dom::element ce;
+          if (m["content"].get(ce) == simdjson::SUCCESS) {
+            append_message_content_text(ce, tc_text);
+          }
+          const std::string_view tc_out(tc_text.data(), tc_text.size());
+
+          ArenaJsonWriter res_blk(chunk_arena, tc_out.size() + 64);
+          res_blk.append_raw("<lexw_result_");
+          res_blk.append_raw(nonce_sv);
+          res_blk.append_raw(" id=\"");
+          append_xml_attr_sanitized(res_blk, tc_id);
+          res_blk.append_raw("\">");
+          res_blk.append_raw(tc_out);
+          res_blk.append_raw("</lexw_result_");
+          res_blk.append_raw(nonce_sv);
+          res_blk.append_char('>');
+
+          emit_comma();
+          out.append_raw("{\"role\":\"user\",\"content\":");
+          out.append_escaped_string(res_blk.as_string_view());
+          out.append_char('}');
+          continue;
+        }
+
         emit_comma();
-        out.append_raw("{\"role\":\"assistant\",\"content\":");
-        out.append_escaped_string(std::string_view(folded.data(), folded.size()));
-        out.append_char('}');
-        continue;
+        write_dom_element(m, out);
       }
-
-      if (role == "tool") {
-        // Fold role:"tool" into plain-text user message <lexw_result_xxxx id="...">...</lexw_result_xxxx>
-        std::string_view tc_id{"call_0"};
-        std::string_view tc_out{};
-        (void)m["tool_call_id"].get_string().get(tc_id);
-        (void)m["content"].get_string().get(tc_out);
-
-        ArenaJsonWriter res_blk(chunk_arena, tc_out.size() + 64);
-        res_blk.append_raw("<lexw_result_");
-        res_blk.append_raw(nonce_sv);
-        res_blk.append_raw(" id=\"");
-        res_blk.append_raw(tc_id);
-        res_blk.append_raw("\">");
-        res_blk.append_raw(tc_out);
-        res_blk.append_raw("</lexw_result_");
-        res_blk.append_raw(nonce_sv);
-        res_blk.append_char('>');
-
-        emit_comma();
-        out.append_raw("{\"role\":\"user\",\"content\":");
-        out.append_escaped_string(res_blk.as_string_view());
-        out.append_char('}');
-        continue;
-      }
-
-      // Preserve standard user messages
-      emit_comma();
-      write_dom_element(m, out);
     }
-  }
 
-  out.append_raw("]}");
-  return TransformResult{out.as_byte_span(), true, true, {}};
+    out.append_raw("]}");
+    return TransformResult{out.as_byte_span(), true, true, {}};
+  } catch (const std::bad_alloc&) {
+    return TransformResult{{}, false, false, "chunk_arena_bad_alloc"};
+  }
 }
 
 void PromptToolShimHook::emit_openai_text_chunk(
@@ -421,9 +478,6 @@ void PromptToolShimHook::flush_residual_buffers_as_text(
     fsm_.hold_len = 0;
     fsm_.state = XmlToolTagInterceptFsm::State::kStreamingText;
   } else if (fsm_.state == XmlToolTagInterceptFsm::State::kCapturingToolPayload) {
-    // Unclosed <lexw_call_xxxx> at stream EOF: fail-safe flush verbatim so zero bytes vanish!
-    ArenaJsonWriter fallback(out);
-    (void)fallback;
     emit_openai_text_chunk(chunk_id, model_name, open_tag_view(), out);
     if (payload_len_ > 0) {
       emit_openai_text_chunk(
@@ -469,8 +523,6 @@ void PromptToolShimHook::feed_content_text(
       if (c == open_sv[fsm_.hold_len]) {
         fsm_.hold_buf[fsm_.hold_len++] = c;
         if (fsm_.hold_len == open_sv.size()) {
-          // Matched complete 16-byte <lexw_call_xxxx>!
-          // Flush preceding safe prose before entering tool JSON capture state.
           if (!safe_text.empty()) {
             emit_openai_text_chunk(
                 chunk_id,
@@ -484,8 +536,6 @@ void PromptToolShimHook::feed_content_text(
           fsm_.state = XmlToolTagInterceptFsm::State::kCapturingToolPayload;
         }
       } else {
-        // Mismatch (e.g. `#include <iostream>` or `std::vector<std::pair<int, ...>>`):
-        // Flush held prefix verbatim, reset to kStreamingText, and re-evaluate `c`!
         safe_text.insert(
             safe_text.end(), fsm_.hold_buf.data(), fsm_.hold_buf.data() + fsm_.hold_len);
         fsm_.hold_len = 0;
@@ -497,7 +547,6 @@ void PromptToolShimHook::feed_content_text(
 
     if (fsm_.state == XmlToolTagInterceptFsm::State::kCapturingToolPayload) {
       if (payload_len_ >= XmlToolTagInterceptFsm::kMaxToolPayloadBytes) {
-        // >64KB cap exceeded: fail-safe downgrade back to plain text
         safe_text.insert(safe_text.end(), open_sv.begin(), open_sv.end());
         safe_text.insert(
             safe_text.end(),
@@ -511,7 +560,6 @@ void PromptToolShimHook::feed_content_text(
 
       payload_capture_buf_[payload_len_++] = c;
 
-      // Sliding suffix match against 17-byte "</lexw_call_xxxx>"
       if (payload_len_ >= close_sv.size() &&
           std::memcmp(
               payload_capture_buf_.data() + (payload_len_ - close_sv.size()),
@@ -550,7 +598,6 @@ void PromptToolShimHook::feed_content_text(
           emit_openai_tool_call_chunk(
               chunk_id, model_name, idx, tool_name, args_writer.as_string_view(), out);
         } else {
-          // Malformed tool JSON -> Fail-Safe plain-text fallback without crashing client!
           safe_text.insert(safe_text.end(), open_sv.begin(), open_sv.end());
           safe_text.insert(safe_text.end(), raw_tool_json.begin(), raw_tool_json.end());
           safe_text.insert(safe_text.end(), close_sv.begin(), close_sv.end());
@@ -594,7 +641,10 @@ void PromptToolShimHook::process_sse_line(
     return;
   }
   if (payload == "[DONE]") {
-    flush_residual_buffers_as_text("chatcmpl_lexw_shim", "gemini-web", out);
+    flush_residual_buffers_as_text(
+        std::string_view(last_chunk_id_buf_.data(), last_chunk_id_len_),
+        std::string_view(last_model_buf_.data(), last_model_len_),
+        out);
     out.append_raw("data: [DONE]\n\n");
     fsm_.saw_done = true;
     return;
@@ -610,8 +660,15 @@ void PromptToolShimHook::process_sse_line(
 
   std::string_view chunk_id{"chatcmpl_lexw_shim"};
   std::string_view model_name{"gemini-web"};
-  (void)chunk["id"].get_string().get(chunk_id);
-  (void)chunk["model"].get_string().get(model_name);
+  if (chunk["id"].get_string().get(chunk_id) == simdjson::SUCCESS && !chunk_id.empty()) {
+    last_chunk_id_len_ = std::min(chunk_id.size(), last_chunk_id_buf_.size());
+    std::memcpy(last_chunk_id_buf_.data(), chunk_id.data(), last_chunk_id_len_);
+  }
+  if (chunk["model"].get_string().get(model_name) == simdjson::SUCCESS &&
+      !model_name.empty()) {
+    last_model_len_ = std::min(model_name.size(), last_model_buf_.size());
+    std::memcpy(last_model_buf_.data(), model_name.data(), last_model_len_);
+  }
 
   simdjson::dom::array choices;
   if (chunk["choices"].get_array().get(choices) != simdjson::SUCCESS ||
@@ -638,11 +695,8 @@ void PromptToolShimHook::process_sse_line(
        !finish_reason.empty());
 
   if (has_finish) {
-    // Flush any incomplete hold_buf_ before emitting the finish_reason frame!
     flush_residual_buffers_as_text(chunk_id, model_name, out);
 
-    // Red-line override: if any XML tool call was shimmed in this turn, rewrite
-    // "stop" -> "tool_calls" so ZCode / Claude Code executes the tool automatically!
     const std::string_view effective_reason =
         (fsm_.emitted_tool_calls > 0 && finish_reason == "stop")
             ? std::string_view("tool_calls")
@@ -671,6 +725,187 @@ void PromptToolShimHook::process_sse_line(
   }
 }
 
+TransformResult PromptToolShimHook::finalize_non_stream_json_response(
+    core::ChunkArena& chunk_arena) noexcept {
+  try {
+    if (non_stream_json_buf_.empty() || non_stream_overflowed_) {
+      return TransformResult{{}, true, true, {}};
+    }
+
+    const std::string_view raw_json(
+        non_stream_json_buf_.data(), non_stream_json_buf_.size());
+    const std::string_view open_sv = open_tag_view();
+    const std::string_view close_sv = close_tag_view();
+
+    auto copy_verbatim = [&]() -> TransformResult {
+      auto* mem = static_cast<std::byte*>(
+          chunk_arena.resource()->allocate(raw_json.size(), 8));
+      std::memcpy(mem, raw_json.data(), raw_json.size());
+      return TransformResult{
+          std::span<const std::byte>(mem, raw_json.size()), true, true, {}};
+    };
+
+    const std::uint8_t* padded = stage_padded_in_arena(raw_json, chunk_arena);
+    simdjson::dom::element root;
+    if (sse_parser_.parse_into_document(sse_doc_, padded, raw_json.size(), false)
+                .get(root) != simdjson::SUCCESS ||
+        root.type() != simdjson::dom::element_type::OBJECT) {
+      return copy_verbatim();
+    }
+
+    simdjson::dom::array choices;
+    if (root["choices"].get_array().get(choices) != simdjson::SUCCESS ||
+        choices.size() == 0) {
+      return copy_verbatim();
+    }
+
+    std::string_view chunk_id{"chatcmpl_lexw_shim"};
+    std::string_view model_name{"gemini-web"};
+    (void)root["id"].get_string().get(chunk_id);
+    (void)root["model"].get_string().get(model_name);
+
+    std::string_view content_sv{};
+    const bool has_str_content =
+        (choices.at(0)["message"]["content"].get_string().get(content_sv) ==
+         simdjson::SUCCESS);
+
+    // When chained ahead of ProtocolBridgeHook (e.g. Claude Code Anthropic client),
+    // convert the non-streaming OpenAI response into synthetic OpenAI SSE frames
+    // through feed_content_text() so ProtocolBridgeHook emits valid Anthropic events!
+    if (emit_non_stream_as_sse_) {
+      ArenaJsonWriter sse_out(chunk_arena, raw_json.size() + 512);
+      if (has_str_content && !content_sv.empty()) {
+        feed_content_text(chunk_id, model_name, content_sv, chunk_arena, sse_out);
+      }
+      flush_residual_buffers_as_text(chunk_id, model_name, sse_out);
+      const std::string_view eff_reason =
+          (fsm_.emitted_tool_calls > 0) ? "tool_calls" : "stop";
+      sse_out.append_raw("data: {\"id\":");
+      sse_out.append_escaped_string(chunk_id);
+      sse_out.append_raw(",\"object\":\"chat.completion.chunk\",\"model\":");
+      sse_out.append_escaped_string(model_name);
+      sse_out.append_raw(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
+      sse_out.append_escaped_string(eff_reason);
+      sse_out.append_raw("}]}\n\ndata: [DONE]\n\n");
+      return TransformResult{sse_out.as_byte_span(), true, true, {}};
+    }
+
+    if (!has_str_content || content_sv.find(open_sv) == std::string_view::npos) {
+      return copy_verbatim();
+    }
+
+    struct ParsedCall {
+      std::string_view name;
+      std::string_view args_json;
+    };
+    std::pmr::vector<ParsedCall> calls(chunk_arena.resource());
+    std::pmr::vector<char> clean_prose(chunk_arena.resource());
+    clean_prose.reserve(content_sv.size());
+
+    std::size_t cursor = 0;
+    while (cursor < content_sv.size()) {
+      const std::size_t open_pos = content_sv.find(open_sv, cursor);
+      if (open_pos == std::string_view::npos) {
+        const std::string_view rest = content_sv.substr(cursor);
+        clean_prose.insert(clean_prose.end(), rest.begin(), rest.end());
+        break;
+      }
+      const std::string_view before = content_sv.substr(cursor, open_pos - cursor);
+      clean_prose.insert(clean_prose.end(), before.begin(), before.end());
+
+      const std::size_t payload_start = open_pos + open_sv.size();
+      const std::size_t close_pos = content_sv.find(close_sv, payload_start);
+      if (close_pos == std::string_view::npos) {
+        const std::string_view rest = content_sv.substr(open_pos);
+        clean_prose.insert(clean_prose.end(), rest.begin(), rest.end());
+        break;
+      }
+
+      const std::string_view raw_tool =
+          content_sv.substr(payload_start, close_pos - payload_start);
+      bool ok_call = false;
+      if (raw_tool.size() <= XmlToolTagInterceptFsm::kMaxToolPayloadBytes) {
+        const std::uint8_t* pt = stage_padded_in_arena(raw_tool, chunk_arena);
+        simdjson::dom::element tobj;
+        std::string_view tname{};
+        simdjson::dom::element targs;
+        if (tool_parser_.parse_into_document(tool_doc_, pt, raw_tool.size(), false)
+                    .get(tobj) == simdjson::SUCCESS &&
+            tobj.type() == simdjson::dom::element_type::OBJECT &&
+            tobj["name"].get_string().get(tname) == simdjson::SUCCESS &&
+            !tname.empty() &&
+            tobj["arguments"].get(targs) == simdjson::SUCCESS &&
+            targs.type() == simdjson::dom::element_type::OBJECT) {
+          auto* name_mem = static_cast<char*>(
+              chunk_arena.resource()->allocate(tname.size(), 1));
+          std::memcpy(name_mem, tname.data(), tname.size());
+
+          ArenaJsonWriter aw(chunk_arena, raw_tool.size() + 16);
+          write_dom_element(targs, aw);
+          calls.push_back(ParsedCall{
+              std::string_view(name_mem, tname.size()), aw.as_string_view()});
+          ++fsm_.emitted_tool_calls;
+          ok_call = true;
+        }
+      }
+
+      if (!ok_call) {
+        const std::string_view verbatim =
+            content_sv.substr(open_pos, (close_pos + close_sv.size()) - open_pos);
+        clean_prose.insert(clean_prose.end(), verbatim.begin(), verbatim.end());
+      }
+      cursor = close_pos + close_sv.size();
+    }
+
+    if (calls.empty()) {
+      return copy_verbatim();
+    }
+
+    ArenaJsonWriter out(chunk_arena, raw_json.size() + 512);
+    out.append_char('{');
+    bool first_top = true;
+    for (auto field : simdjson::dom::object(root)) {
+      if (field.key == "choices") {
+        continue;
+      }
+      if (!first_top) {
+        out.append_char(',');
+      }
+      first_top = false;
+      out.append_escaped_string(field.key);
+      out.append_char(':');
+      write_dom_element(field.value, out);
+    }
+    if (!first_top) {
+      out.append_char(',');
+    }
+    out.append_raw("\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+    const std::string_view prose_sv(clean_prose.data(), clean_prose.size());
+    if (prose_sv.empty()) {
+      out.append_raw("null");
+    } else {
+      out.append_escaped_string(prose_sv);
+    }
+    out.append_raw(",\"tool_calls\":[");
+    for (std::size_t idx = 0; idx < calls.size(); ++idx) {
+      if (idx > 0) {
+        out.append_char(',');
+      }
+      out.append_raw("{\"id\":\"call_lexw_");
+      out.append_uint64(idx + 1);
+      out.append_raw("\",\"type\":\"function\",\"function\":{\"name\":");
+      out.append_escaped_string(calls[idx].name);
+      out.append_raw(",\"arguments\":");
+      out.append_escaped_string(calls[idx].args_json);
+      out.append_raw("}}");
+    }
+    out.append_raw("]},\"finish_reason\":\"tool_calls\"}]}");
+    return TransformResult{out.as_byte_span(), true, true, {}};
+  } catch (const std::bad_alloc&) {
+    return TransformResult{{}, false, false, "chunk_arena_bad_alloc"};
+  }
+}
+
 TransformResult PromptToolShimHook::on_response_chunk(
     std::span<const std::byte> upstream_chunk,
     core::SessionArena& /*session_arena*/,
@@ -679,46 +914,126 @@ TransformResult PromptToolShimHook::on_response_chunk(
     return TransformResult{{}, false, false, "simdjson_parser_uninitialized"};
   }
 
-  ArenaJsonWriter out(chunk_arena, 8192);
   const auto* bytes = reinterpret_cast<const char*>(upstream_chunk.data());
   const std::size_t n = upstream_chunk.size();
 
-  for (std::size_t i = 0; i < n; ++i) {
-    const char c = bytes[i];
-    if (c == '\n') {
-      if (!fsm_.sse_line_overflowed && fsm_.sse_line_len > 0) {
-        process_sse_line(
-            std::string_view(fsm_.sse_line_buf.data(), fsm_.sse_line_len),
-            chunk_arena,
-            out);
+  if (fsm_.resp_format == XmlToolTagInterceptFsm::ResponseFormat::kUndecided) {
+    for (std::size_t i = 0; i < n; ++i) {
+      const char c = bytes[i];
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        continue;
       }
-      fsm_.sse_line_len = 0;
-      fsm_.sse_line_overflowed = false;
-    } else {
-      if (fsm_.sse_line_len < XmlToolTagInterceptFsm::kMaxSseLineBytes) {
-        fsm_.sse_line_buf[fsm_.sse_line_len++] = c;
-      } else {
-        fsm_.sse_line_overflowed = true;
-      }
+      fsm_.resp_format =
+          (c == '{') ? XmlToolTagInterceptFsm::ResponseFormat::kNonStreamJson
+                     : XmlToolTagInterceptFsm::ResponseFormat::kSse;
+      break;
+    }
+    if (fsm_.resp_format == XmlToolTagInterceptFsm::ResponseFormat::kUndecided) {
+      return TransformResult{{}, true, true, {}};
     }
   }
 
-  return TransformResult{out.as_byte_span(), true, true, {}};
+  if (fsm_.resp_format == XmlToolTagInterceptFsm::ResponseFormat::kNonStreamJson) {
+    try {
+      if (non_stream_overflowed_) {
+        if (emit_non_stream_as_sse_) {
+          return TransformResult{{}, false, false, "non_stream_json_exceeds_max_bytes"};
+        }
+        return TransformResult{upstream_chunk, false, true, {}};
+      }
+      if (n <= max_json_doc_bytes_ &&
+          non_stream_json_buf_.size() <= max_json_doc_bytes_ - n) {
+        non_stream_json_buf_.insert(non_stream_json_buf_.end(), bytes, bytes + n);
+        return TransformResult{{}, true, true, {}};
+      }
+      if (emit_non_stream_as_sse_) {
+        return TransformResult{{}, false, false, "non_stream_json_exceeds_max_bytes"};
+      }
+      non_stream_overflowed_ = true;
+      const std::size_t total = non_stream_json_buf_.size() + n;
+      auto* mem = static_cast<std::byte*>(
+          chunk_arena.resource()->allocate(total, 8));
+      if (!non_stream_json_buf_.empty()) {
+        std::memcpy(mem, non_stream_json_buf_.data(), non_stream_json_buf_.size());
+      }
+      std::memcpy(mem + non_stream_json_buf_.size(), bytes, n);
+      non_stream_json_buf_.clear();
+      return TransformResult{std::span<const std::byte>(mem, total), true, true, {}};
+    } catch (const std::bad_alloc&) {
+      return TransformResult{{}, false, false, "non_stream_bad_alloc"};
+    }
+  }
+
+  try {
+    ArenaJsonWriter out(chunk_arena, 8192);
+    for (std::size_t i = 0; i < n; ++i) {
+      const char c = bytes[i];
+      if (c == '\n') {
+        if (!sse_spillover_line_.empty()) {
+          if (!fsm_.sse_line_overflowed) {
+            process_sse_line(sse_spillover_line_, chunk_arena, out);
+          }
+          sse_spillover_line_.clear();
+        } else if (!fsm_.sse_line_overflowed && fsm_.sse_line_len > 0) {
+          process_sse_line(
+              std::string_view(fsm_.sse_line_buf.data(), fsm_.sse_line_len),
+              chunk_arena,
+              out);
+        }
+        fsm_.sse_line_len = 0;
+        fsm_.sse_line_overflowed = false;
+      } else {
+        if (sse_spillover_line_.empty() &&
+            fsm_.sse_line_len < XmlToolTagInterceptFsm::kMaxSseLineBytes) {
+          fsm_.sse_line_buf[fsm_.sse_line_len++] = c;
+        } else if (!fsm_.sse_line_overflowed) {
+          if (sse_spillover_line_.empty()) {
+            sse_spillover_line_.assign(
+                fsm_.sse_line_buf.data(), fsm_.sse_line_len);
+            fsm_.sse_line_len = 0;
+          }
+          if (sse_spillover_line_.size() < max_json_doc_bytes_) {
+            sse_spillover_line_.push_back(c);
+          } else {
+            fsm_.sse_line_overflowed = true;
+            sse_spillover_line_.clear();
+          }
+        }
+      }
+    }
+    return TransformResult{out.as_byte_span(), true, true, {}};
+  } catch (const std::bad_alloc&) {
+    return TransformResult{{}, false, false, "sse_chunk_bad_alloc"};
+  }
 }
 
 TransformResult PromptToolShimHook::on_response_end(
     core::SessionArena& /*session_arena*/,
     core::ChunkArena& chunk_arena) noexcept {
-  ArenaJsonWriter out(chunk_arena, 1024);
-  if (!fsm_.sse_line_overflowed && fsm_.sse_line_len > 0) {
-    process_sse_line(
-        std::string_view(fsm_.sse_line_buf.data(), fsm_.sse_line_len),
-        chunk_arena,
-        out);
-    fsm_.sse_line_len = 0;
+  if (fsm_.resp_format == XmlToolTagInterceptFsm::ResponseFormat::kNonStreamJson) {
+    return finalize_non_stream_json_response(chunk_arena);
   }
-  flush_residual_buffers_as_text("chatcmpl_lexw_shim", "gemini-web", out);
-  return TransformResult{out.as_byte_span(), true, true, {}};
+
+  try {
+    ArenaJsonWriter out(chunk_arena, 1024);
+    if (!sse_spillover_line_.empty() && !fsm_.sse_line_overflowed) {
+      process_sse_line(sse_spillover_line_, chunk_arena, out);
+      sse_spillover_line_.clear();
+    } else if (!fsm_.sse_line_overflowed && fsm_.sse_line_len > 0) {
+      process_sse_line(
+          std::string_view(fsm_.sse_line_buf.data(), fsm_.sse_line_len),
+          chunk_arena,
+          out);
+      fsm_.sse_line_len = 0;
+    }
+    flush_residual_buffers_as_text(
+        std::string_view(last_chunk_id_buf_.data(), last_chunk_id_len_),
+        std::string_view(last_model_buf_.data(), last_model_len_),
+        out);
+    return TransformResult{out.as_byte_span(), true, true, {}};
+  } catch (const std::bad_alloc&) {
+    return TransformResult{{}, false, false, "sse_end_bad_alloc"};
+  }
 }
 
 }  // namespace lexweir::pipeline

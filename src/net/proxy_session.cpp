@@ -221,6 +221,18 @@ ProxyTransactionStats forward_parsed_http_transaction(
       if (self->relay->downstream_write_failed) {
         return -1;
       }
+      if (self->parser->status_code() >= 400) {
+        if (!body_slice.empty()) {
+          if (!write_http_chunk_zero_heap(
+                  self->relay->downstream_fd, body_slice, self->relay->io_timeout_ms)) {
+            self->relay->downstream_write_failed = true;
+            return -1;
+          }
+          self->relay->body_bytes_written += body_slice.size();
+          ++self->relay->chunks_flushed;
+        }
+        return 0;
+      }
       return on_upstream_body_slice(self->relay, body_slice);
     }
   };
@@ -236,7 +248,6 @@ ProxyTransactionStats forward_parsed_http_transaction(
           std::span<const std::byte>(io_buf.data(), rd.bytes_transferred));
       tramp.ensure_head_flushed();
       if (!parse_ok || relay_ctx.downstream_write_failed || relay_ctx.hook_failed) {
-        // Anti-pool-poisoning: acq.conn closes on scope exit; NEVER return to pool!
         return stats;
       }
       continue;
@@ -251,24 +262,26 @@ ProxyTransactionStats forward_parsed_http_transaction(
   tramp.ensure_head_flushed();
   if (!resp_parser.message_complete() || relay_ctx.downstream_write_failed ||
       relay_ctx.hook_failed) {
-    return stats;  // Upstream incomplete or client aborted mid-stream -> discard socket!
+    return stats;
   }
 
   // 5. Flush trailing FSM bytes (e.g. closing Anthropic message_stop) + 0\r\n\r\n terminator
-  const auto tail = hook.on_response_end(session_arena, chunk_arena);
-  if (!tail.ok) {
-    chunk_arena.reset_chunk();
-    return stats;
-  }
-  if (!tail.output_bytes.empty()) {
-    if (!write_http_chunk_zero_heap(downstream_fd, tail.output_bytes, io_timeout_ms)) {
+  if (resp_parser.status_code() < 400) {
+    const auto tail = hook.on_response_end(session_arena, chunk_arena);
+    if (!tail.ok) {
       chunk_arena.reset_chunk();
       return stats;
     }
-    relay_ctx.body_bytes_written += tail.output_bytes.size();
-    ++relay_ctx.chunks_flushed;
+    if (!tail.output_bytes.empty()) {
+      if (!write_http_chunk_zero_heap(downstream_fd, tail.output_bytes, io_timeout_ms)) {
+        chunk_arena.reset_chunk();
+        return stats;
+      }
+      relay_ctx.body_bytes_written += tail.output_bytes.size();
+      ++relay_ctx.chunks_flushed;
+    }
+    chunk_arena.reset_chunk();
   }
-  chunk_arena.reset_chunk();
 
   static constexpr std::string_view kFinalChunk = "0\r\n\r\n";
   if (write_all_raw_fd(
