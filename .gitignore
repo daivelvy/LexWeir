@@ -1,9 +1,10 @@
-# Build directories
+# Build & worktree scratch directories
 build/
 build-*/
 out/
 cmake-build-*/
 Testing/
+.worktrees/
 
 # Dependency managers & toolchains
 vcpkg_installed/

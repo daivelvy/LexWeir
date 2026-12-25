@@ -70,8 +70,7 @@ void* tracked_aligned_alloc(std::size_t size, std::size_t alignment) {
   }
 #else
   void* p = nullptr;
-  const std::size_t valid_align =
-      std::max(alignment, sizeof(void*));
+  const std::size_t valid_align = std::max(alignment, sizeof(void*));
   if (posix_memalign(&p, valid_align, size) == 0 && p != nullptr) {
     return p;
   }
@@ -228,7 +227,7 @@ TEST(LexWeirArenaBudgetGuards, ChunkArenaSteadyStateTenThousandFramesZeroHeap) {
     sse_frame.reserve(2048);
     sse_frame.append(
         "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"");
-    sse_frame.append("mysql://prod_user:__AIGW_SEC_0001_@10.20.30.40:3306/billing");
+    sse_frame.append("mysql://prod_user:__LEXW_SEC_0001_@10.20.30.40:3306/billing");
     sse_frame.append("\"}}\n\n");
     escape_to_optimizer(sse_frame.data());
 
@@ -254,11 +253,8 @@ TEST(LexWeirArenaBudgetGuards, ChunkArenaSteadyStateTenThousandFramesZeroHeap) {
 TEST(LexWeirArenaBudgetGuards, SessionArenaZeroHeapAndPhysicalCanaryWipe) {
   static constexpr std::string_view kCanarySecret =
       "sk-live-CANARY-99887766554433221100-SECRET";
-  // Even after std::pmr::unsynchronized_pool_resource overwrites the first 8 bytes
-  // with an intrusive free-list pointer on libc++, the tail bytes would linger
-  // in memory unless wipe_and_reset() physically zeroes the inline buffer!
   static constexpr std::string_view kCanaryTail = "CANARY-99887766554433221100-SECRET";
-  static constexpr std::string_view kPlaceholder = "__AIGW_SEC_0001_";
+  static constexpr std::string_view kPlaceholder = "__LEXW_SEC_0001_";
 
   lexweir::core::SessionArena session_arena;
 
@@ -277,16 +273,13 @@ TEST(LexWeirArenaBudgetGuards, SessionArenaZeroHeapAndPhysicalCanaryWipe) {
         << "SessionArena allocated on global heap despite fitting well inside 16KB inline capacity!";
     EXPECT_EQ(session_arena.spillover_count(), 0u);
 
-    // Verify full plaintext canary resides in inline backing buffer while live
     ASSERT_TRUE(raw_span_contains(session_arena.raw_inline_view(), kCanarySecret))
         << "Precondition failed: live canary secret was not placed in SessionArena inline buffer.";
   }
 
-  // Verify residual tail bytes still linger after container destructor BEFORE physical wipe
   ASSERT_TRUE(raw_span_contains(session_arena.raw_inline_view(), kCanaryTail))
       << "Expected residual canary tail bytes in pool memory prior to physical wipe.";
 
-  // Trigger session teardown wipe and prove physical memory bytes are scrubbed
   session_arena.wipe_and_reset();
 
   EXPECT_FALSE(raw_span_contains(session_arena.raw_inline_view(), kCanarySecret))
@@ -301,8 +294,6 @@ TEST(LexWeirArenaBudgetGuards, SessionArenaZeroHeapAndPhysicalCanaryWipe) {
 TEST(LexWeirArenaBudgetGuards, AblationProvesGlobalHeapTrapCatchesNonPmrEscape) {
   ScopedHeapBudgetGuard heap_guard;
 
-  // Deliberately allocate a non-SSO std::string (> 32 bytes) on default global heap
-  // and prevent Clang N3664 Heap Allocation Elision from optimizing it away.
   std::string escaped_heap_string(128, 'X');
   escape_to_optimizer(escaped_heap_string.data());
   ASSERT_EQ(escaped_heap_string.size(), 128u);

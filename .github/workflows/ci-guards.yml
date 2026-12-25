@@ -1,0 +1,35 @@
+name: C++20 Architecture, Arena Budget & Doc Contract Guards
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  guards:
+    name: Guards (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cxx: g++
+          - os: macos-latest
+            cxx: clang++
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run 6-way C++20 Red-Green Ablation, Zero-Heap & Doc Lifecycle Guards
+        env:
+          CXX: ${{ matrix.cxx }}
+        run: bash tests/guards/ablation_verify.sh
+
+      - name: Verify CMake LEXWEIR_GUARDS_ONLY Target Graph & CTest
+        run: |
+          cmake -S . -B build-guards -DLEXWEIR_GUARDS_ONLY=ON
+          cmake --build build-guards
+          ctest --test-dir build-guards --output-on-failure
