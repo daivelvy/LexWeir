@@ -1,0 +1,398 @@
+#include "core/arena.hpp"
+#include "guard_test_harness.hpp"
+#include "net/gateway_server.hpp"
+#include "net/http_message.hpp"
+#include "policy/policy_loader.hpp"
+
+#include <simdjson.h>
+
+#include <array>
+#include <cstdio>
+#include <fcntl.h>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+
+bool send_all(int fd, std::string_view sv) {
+  return lexweir::net::write_all_raw_fd(
+             fd,
+             std::span<const std::byte>(
+                 reinterpret_cast<const std::byte*>(sv.data()), sv.size()),
+             5000) == lexweir::net::StreamIoStatus::kOk;
+}
+
+std::string chunk_frame(std::string_view payload) {
+  char hex[32]{};
+  std::snprintf(hex, sizeof(hex), "%zx\r\n", payload.size());
+  std::string out(hex);
+  out.append(payload);
+  out.append("\r\n");
+  return out;
+}
+
+std::string extract_nonce_tag_from_system_prompt(std::string_view body) {
+  const std::size_t pos = body.find("<lexw_call_");
+  if (pos == std::string_view::npos || pos + 16 > body.size()) {
+    return {};
+  }
+  return std::string(body.substr(pos + 11, 4));
+}
+
+std::string read_full_http_response_body(int fd, std::uint16_t* status_out = nullptr) {
+  struct BodyAcc {
+    std::string out;
+    static int on_body(void* ctx, std::span<const std::byte> s) noexcept {
+      static_cast<BodyAcc*>(ctx)->out.append(
+          reinterpret_cast<const char*>(s.data()), s.size());
+      return 0;
+    }
+  } acc;
+
+  lexweir::net::HttpResponseStreamParser rp(&BodyAcc::on_body, &acc);
+  std::array<std::byte, 4096> buf{};
+  while (!rp.message_complete()) {
+    const auto r = lexweir::net::read_some_raw_fd(fd, buf, 5000);
+    if (r.status == lexweir::net::StreamIoStatus::kEof) {
+      (void)rp.finish_eof();
+      break;
+    }
+    if (r.status != lexweir::net::StreamIoStatus::kOk) {
+      break;
+    }
+    (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+  }
+  if (status_out != nullptr) {
+    *status_out = rp.status_code();
+  }
+  return acc.out;
+}
+
+static constexpr std::string_view kGeminiWebPolicyYaml = R"(
+listen:
+  host: 127.0.0.1
+  port: 3425
+  workers: 1
+
+upstreams:
+  - id: local_gemini_web
+    host: 127.0.0.1
+    port: 4982
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: xml_shim
+    trust_tier: web_session_sidecar
+    auth_mode: none
+
+routes:
+  - agent: zcode
+    default_upstream: local_gemini_web
+  - agent: claude
+    default_upstream: local_gemini_web
+)";
+
+}  // namespace
+
+TEST(GatewayE2ETest, ZCodeCallsGeminiWebSidecarWithXmlToolShimmingAndAuthStripping) {
+  using namespace lexweir::net;
+  using namespace lexweir::policy;
+
+  const auto loaded = parse_gateway_policy_yaml(kGeminiWebPolicyYaml, 1);
+  ASSERT_TRUE(loaded.ok);
+  RcuGatewayPolicyManager policy_mgr(loaded.policy);
+
+  int sidecar_pair[2]{-1, -1};
+  int zcode_pair[2]{-1, -1};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sidecar_pair), 0);
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, zcode_pair), 0);
+
+  bool sidecar_saw_auth_header = false;
+  bool sidecar_saw_raw_tools_field = false;
+  std::string sidecar_observed_path;
+
+  // Simulated local Gemini Web Sidecar (text-only OpenAI SSE endpoint on 127.0.0.1:4982)
+  std::thread gemini_web_sidecar([&]() {
+    configure_stream_fd_nonblocking_nosigpipe(sidecar_pair[1]);
+    HttpRequestParser rp;
+    std::array<std::byte, 4096> buf{};
+    while (!rp.message_complete()) {
+      const auto r = read_some_raw_fd(sidecar_pair[1], buf, 5000);
+      if (r.status != StreamIoStatus::kOk) {
+        break;
+      }
+      (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+    }
+
+    sidecar_observed_path = rp.request().target;
+    for (const auto& h : rp.request().headers) {
+      if (h.name == "Authorization" || h.name == "authorization") {
+        sidecar_saw_auth_header = true;
+      }
+    }
+
+    simdjson::dom::parser jp;
+    simdjson::dom::element doc;
+    if (jp.parse(rp.request().body).get(doc) == simdjson::SUCCESS) {
+      simdjson::dom::element dummy;
+      sidecar_saw_raw_tools_field = (doc["tools"].get(dummy) == simdjson::SUCCESS);
+    }
+
+    // Extract randomized 4-hex nonce injected by LexWeir's PromptToolShimHook!
+    const std::string nonce = extract_nonce_tag_from_system_prompt(rp.request().body);
+
+    (void)send_all(
+        sidecar_pair[1],
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+
+    // Stream C++ template angle brackets + split XML tool call across 2 chunks!
+    const std::string f1 =
+        "data: {\"id\":\"gw-1\",\"model\":\"gemini-2.5-pro-web\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Checking std::vector<int>:\\n<lexw_ca\"},\"finish_reason\":null}]}\n\n";
+    const std::string f2 =
+        "data: {\"id\":\"gw-1\",\"model\":\"gemini-2.5-pro-web\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ll_" +
+        nonce +
+        ">{\\\"name\\\":\\\"read_file\\\",\\\"arguments\\\":{\\\"path\\\":\\\"CMakeLists.txt\\\"}}</lexw_call_" +
+        nonce + ">\"},\"finish_reason\":null}]}\n\n";
+    const std::string f3 =
+        "data: {\"id\":\"gw-1\",\"model\":\"gemini-2.5-pro-web\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+    (void)send_all(sidecar_pair[1], chunk_frame(f1));
+    (void)send_all(sidecar_pair[1], chunk_frame(f2));
+    (void)send_all(sidecar_pair[1], chunk_frame(f3));
+    (void)send_all(sidecar_pair[1], "0\r\n\r\n");
+    ::close(sidecar_pair[1]);
+  });
+
+  GatewayServer gateway(
+      policy_mgr, [&](const UpstreamTargetSpec&, int) { return sidecar_pair[0]; });
+
+  // Simulated ZCode client sending OpenAI Chat request with tools & commercial token
+  std::uint16_t status_code = 0;
+  std::string zcode_received_sse;
+  std::thread zcode_client([&]() {
+    configure_stream_fd_nonblocking_nosigpipe(zcode_pair[0]);
+    static constexpr std::string_view kZCodeBody = R"({
+      "model": "gemini-2.5-pro",
+      "stream": true,
+      "messages": [{"role": "user", "content": "Read CMakeLists.txt"}],
+      "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+    })";
+    const std::string req =
+        "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+        "Host: 127.0.0.1:3425\r\n"
+        "Authorization: Bearer sk-zcode-paid-plan-secret\r\n"
+        "Connection: close\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: " +
+        std::to_string(kZCodeBody.size()) + "\r\n\r\n" + std::string(kZCodeBody);
+    (void)send_all(zcode_pair[0], req);
+    zcode_received_sse = read_full_http_response_body(zcode_pair[0], &status_code);
+    ::close(zcode_pair[0]);
+  });
+
+  UpstreamPool worker_pool([&](const UpstreamTargetSpec&, int) { return sidecar_pair[0]; });
+  lexweir::core::SessionArena sa;
+  lexweir::core::ChunkArena ca;
+  gateway.serve_client_connection(zcode_pair[1], worker_pool, sa, ca);
+  ::close(zcode_pair[1]);
+
+  zcode_client.join();
+  gemini_web_sidecar.join();
+
+  EXPECT_EQ(status_code, 200);
+  EXPECT_EQ(sidecar_observed_path, "/v1/chat/completions");
+  EXPECT_FALSE(sidecar_saw_auth_header)
+      << "ZCode commercial Authorization token leaked to Gemini Web Sidecar!";
+  EXPECT_FALSE(sidecar_saw_raw_tools_field)
+      << "Top-level tools array was not stripped before hitting Gemini Web Sidecar!";
+
+  // ZCode MUST receive clean C++ angle-bracket text + structured OpenAI tool_calls + finish_reason:"tool_calls"!
+  EXPECT_TRUE(zcode_received_sse.find("Checking std::vector<int>:") != std::string::npos);
+  EXPECT_TRUE(zcode_received_sse.find("\"tool_calls\"") != std::string::npos);
+  EXPECT_TRUE(zcode_received_sse.find("\"name\":\"read_file\"") != std::string::npos);
+  EXPECT_TRUE(zcode_received_sse.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+  EXPECT_EQ(gateway.metrics_snapshot().xml_shimmed_tool_calls, 1u);
+}
+
+TEST(GatewayE2ETest, ChainsClaudeCodeAnthropicProtocolIntoGeminiWebSidecarAndFencesConfidentialCode) {
+  using namespace lexweir::net;
+  using namespace lexweir::policy;
+
+  const auto loaded = parse_gateway_policy_yaml(kGeminiWebPolicyYaml, 1);
+  ASSERT_TRUE(loaded.ok);
+  RcuGatewayPolicyManager policy_mgr(loaded.policy);
+
+  // Part A: Chained Claude Code (Anthropic /v1/messages) -> Gemini Web Sidecar (OpenAI text + XML shim)
+  {
+    int sidecar_pair[2]{-1, -1};
+    int claude_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sidecar_pair), 0);
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, claude_pair), 0);
+
+    std::thread gemini_web_sidecar([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(sidecar_pair[1]);
+      HttpRequestParser rp;
+      std::array<std::byte, 4096> buf{};
+      while (!rp.message_complete()) {
+        const auto r = read_some_raw_fd(sidecar_pair[1], buf, 5000);
+        if (r.status != StreamIoStatus::kOk) {
+          break;
+        }
+        (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+      }
+      const std::string nonce = extract_nonce_tag_from_system_prompt(rp.request().body);
+      (void)send_all(
+          sidecar_pair[1],
+          "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+      const std::string chunk =
+          "data: {\"id\":\"gw-2\",\"model\":\"gemini-web\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<lexw_call_" +
+          nonce +
+          ">{\\\"name\\\":\\\"bash\\\",\\\"arguments\\\":{\\\"cmd\\\":\\\"ctest\\\"}}</lexw_call_" +
+          nonce + ">\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+      (void)send_all(sidecar_pair[1], chunk_frame(chunk));
+      (void)send_all(sidecar_pair[1], "0\r\n\r\n");
+      ::close(sidecar_pair[1]);
+    });
+
+    GatewayServer gateway(policy_mgr);
+    std::uint16_t status_code = 0;
+    std::string claude_sse;
+    std::thread claude_client([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(claude_pair[0]);
+      static constexpr std::string_view kClaudeBody = R"({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "stream": true,
+        "messages": [{"role": "user", "content": "Run tests"}],
+        "tools": [{"name": "bash", "input_schema": {"type": "object"}}]
+      })";
+      const std::string req =
+          "POST /agent/claude/v1/messages HTTP/1.1\r\n"
+          "Host: 127.0.0.1:3425\r\n"
+          "x-api-key: sk-ant-secret\r\n"
+          "Connection: close\r\n"
+          "Content-Length: " +
+          std::to_string(kClaudeBody.size()) + "\r\n\r\n" + std::string(kClaudeBody);
+      (void)send_all(claude_pair[0], req);
+      claude_sse = read_full_http_response_body(claude_pair[0], &status_code);
+      ::close(claude_pair[0]);
+    });
+
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return sidecar_pair[0]; });
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(claude_pair[1], pool, sa, ca);
+    ::close(claude_pair[1]);
+
+    claude_client.join();
+    gemini_web_sidecar.join();
+
+    EXPECT_EQ(status_code, 200);
+    EXPECT_TRUE(claude_sse.find("\"type\":\"tool_use\"") != std::string::npos);
+    EXPECT_TRUE(claude_sse.find("\"type\":\"input_json_delta\"") != std::string::npos);
+    EXPECT_TRUE(claude_sse.find("\"stop_reason\":\"tool_use\"") != std::string::npos);
+  }
+
+  // Part B: @confidential code MUST be blocked 403 fail_closed with ZERO sidecar dials!
+  {
+    int zcode_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, zcode_pair), 0);
+
+    int sidecar_dials = 0;
+    GatewayServer gateway(policy_mgr);
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) {
+      ++sidecar_dials;
+      return -1;
+    });
+
+    std::uint16_t status_code = 0;
+    std::string err_body;
+    std::thread client([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(zcode_pair[0]);
+      static constexpr std::string_view kConfBody =
+          R"({"messages":[{"role":"user","content":"// @confidential\nvoid SecretFormula();"}]})";
+      const std::string req =
+          "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+          "Host: 127.0.0.1:3425\r\n"
+          "Connection: close\r\n"
+          "Content-Length: " +
+          std::to_string(kConfBody.size()) + "\r\n\r\n" + std::string(kConfBody);
+      (void)send_all(zcode_pair[0], req);
+      err_body = read_full_http_response_body(zcode_pair[0], &status_code);
+      ::close(zcode_pair[0]);
+    });
+
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(zcode_pair[1], pool, sa, ca);
+    ::close(zcode_pair[1]);
+    client.join();
+
+    EXPECT_EQ(status_code, 403);
+    EXPECT_EQ(sidecar_dials, 0);
+    EXPECT_TRUE(err_body.find("confidential_blocked_on_web_sidecar") != std::string::npos);
+  }
+
+  // Part C: /healthz enforces loopback Host guard before responding, and sockets carry FD_CLOEXEC!
+  {
+    int probe_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, probe_pair), 0);
+    configure_stream_fd_nonblocking_nosigpipe(probe_pair[0]);
+    const int fd_flags = ::fcntl(probe_pair[0], F_GETFD, 0);
+    EXPECT_TRUE(fd_flags != -1);
+    EXPECT_TRUE((fd_flags & FD_CLOEXEC) != 0);
+
+    GatewayServer gateway(policy_mgr);
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return -1; });
+
+    std::uint16_t forbidden_status = 0;
+    std::string forbidden_body;
+    std::thread bad_host_client([&]() {
+      const std::string req =
+          "GET /healthz HTTP/1.1\r\n"
+          "Host: external-host.invalid:3425\r\n"
+          "Connection: close\r\n\r\n";
+      (void)send_all(probe_pair[0], req);
+      forbidden_body = read_full_http_response_body(probe_pair[0], &forbidden_status);
+      ::close(probe_pair[0]);
+    });
+
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(probe_pair[1], pool, sa, ca);
+    ::close(probe_pair[1]);
+    bad_host_client.join();
+
+    EXPECT_EQ(forbidden_status, 403);
+    EXPECT_TRUE(forbidden_body.find("dns_rebinding_blocked") != std::string::npos);
+
+    int ok_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, ok_pair), 0);
+    configure_stream_fd_nonblocking_nosigpipe(ok_pair[0]);
+    std::uint16_t ok_status = 0;
+    std::string ok_body;
+    std::thread good_host_client([&]() {
+      const std::string req =
+          "GET /healthz HTTP/1.1\r\n"
+          "Host: 127.0.0.1:3425\r\n"
+          "Connection: close\r\n\r\n";
+      (void)send_all(ok_pair[0], req);
+      ok_body = read_full_http_response_body(ok_pair[0], &ok_status);
+      ::close(ok_pair[0]);
+    });
+
+    gateway.serve_client_connection(ok_pair[1], pool, sa, ca);
+    ::close(ok_pair[1]);
+    good_host_client.join();
+
+    EXPECT_EQ(ok_status, 200);
+    EXPECT_TRUE(ok_body.find("\"status\":\"ok\"") != std::string::npos);
+  }
+}
+
+int main() {
+  return lexweir::guards::harness::run_all_tests();
+}

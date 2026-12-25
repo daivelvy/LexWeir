@@ -109,8 +109,9 @@ std::string format_fail_closed_502_response(
   return resp;
 }
 
-ProxyTransactionStats forward_single_http_transaction(
+ProxyTransactionStats forward_parsed_http_transaction(
     int downstream_fd,
+    const ParsedHttpRequest& req,
     const UpstreamTargetSpec& target_upstream,
     std::string_view target_path_override,
     pipeline::IngressProto ingress_proto,
@@ -121,25 +122,12 @@ ProxyTransactionStats forward_single_http_transaction(
     int io_timeout_ms) {
   ProxyTransactionStats stats{};
   configure_stream_fd_nonblocking_nosigpipe(downstream_fd);
-
-  // 1. Read complete downstream HTTP request
-  HttpRequestParser req_parser;
   std::array<std::byte, 8192> io_buf{};
-  while (!req_parser.message_complete()) {
-    const auto rd = read_some_raw_fd(downstream_fd, io_buf, io_timeout_ms);
-    if (rd.status != StreamIoStatus::kOk) {
-      return stats;
-    }
-    if (!req_parser.feed(std::span<const std::byte>(io_buf.data(), rd.bytes_transferred))) {
-      return stats;
-    }
-  }
 
-  const ParsedHttpRequest& req = req_parser.request();
   const std::span<const std::byte> raw_req_body(
       reinterpret_cast<const std::byte*>(req.body.data()), req.body.size());
 
-  // 2. Transform request body via L1A PipelineHook
+  // 1. Transform request body via L1A PipelineHook
   const auto req_tx = hook.on_request_body(raw_req_body, session_arena, chunk_arena);
   if (!req_tx.ok) {
     chunk_arena.reset_chunk();
@@ -148,7 +136,7 @@ ProxyTransactionStats forward_single_http_transaction(
   const std::span<const std::byte> upstream_body =
       req_tx.modified ? req_tx.output_bytes : raw_req_body;
 
-  // 3. Acquire upstream Keep-Alive connection (or fail_closed 502)
+  // 2. Acquire upstream Keep-Alive connection (or fail_closed 502)
   auto acq = pool.acquire(target_upstream, io_timeout_ms);
   if (!acq.conn.valid()) {
     chunk_arena.reset_chunk();
@@ -165,7 +153,7 @@ ProxyTransactionStats forward_single_http_transaction(
   }
   stats.reused_upstream_connection = acq.reused_from_pool;
 
-  // 4. Serialize & send sanitized upstream request headers + body
+  // 3. Serialize & send sanitized upstream request headers + body
   const std::string_view effective_path =
       target_path_override.empty() ? std::string_view(req.target) : target_path_override;
   const std::string req_head = build_sanitized_upstream_request_head(
@@ -189,7 +177,7 @@ ProxyTransactionStats forward_single_http_transaction(
   }
   chunk_arena.reset_chunk();
 
-  // 5. Stream upstream HTTP response headers + body chunks with 0 full-body buffering!
+  // 4. Stream upstream HTTP response headers + body chunks with 0 full-body buffering!
   StreamRelayContext relay_ctx{};
   relay_ctx.downstream_fd = downstream_fd;
   relay_ctx.io_timeout_ms = io_timeout_ms;
@@ -198,8 +186,6 @@ ProxyTransactionStats forward_single_http_transaction(
   relay_ctx.chunk_arena = &chunk_arena;
 
   HttpResponseStreamParser resp_parser;
-  // Delay attaching body callback until response headers are flushed to downstream
-  // in case the very first read_some contains both headers AND the first SSE frame!
   struct DeferredBodyTrampoline {
     HttpResponseStreamParser* parser{nullptr};
     StreamRelayContext* relay{nullptr};
@@ -268,7 +254,7 @@ ProxyTransactionStats forward_single_http_transaction(
     return stats;  // Upstream incomplete or client aborted mid-stream -> discard socket!
   }
 
-  // 6. Flush trailing FSM bytes (e.g. closing Anthropic message_stop) + 0\r\n\r\n terminator
+  // 5. Flush trailing FSM bytes (e.g. closing Anthropic message_stop) + 0\r\n\r\n terminator
   const auto tail = hook.on_response_end(session_arena, chunk_arena);
   if (!tail.ok) {
     chunk_arena.reset_chunk();
@@ -299,12 +285,47 @@ ProxyTransactionStats forward_single_http_transaction(
   stats.downstream_body_bytes = relay_ctx.body_bytes_written;
   stats.downstream_chunks_flushed = relay_ctx.chunks_flushed;
 
-  // 7. Return upstream connection to Keep-Alive pool ONLY on clean message_complete!
+  // 6. Return upstream connection to Keep-Alive pool ONLY on clean message_complete!
   if (resp_parser.upstream_keep_alive()) {
     pool.release(target_upstream, std::move(acq.conn));
     stats.returned_upstream_to_pool = true;
   }
   return stats;
+}
+
+ProxyTransactionStats forward_single_http_transaction(
+    int downstream_fd,
+    const UpstreamTargetSpec& target_upstream,
+    std::string_view target_path_override,
+    pipeline::IngressProto ingress_proto,
+    pipeline::PipelineHook& hook,
+    UpstreamPool& pool,
+    core::SessionArena& session_arena,
+    core::ChunkArena& chunk_arena,
+    int io_timeout_ms) {
+  configure_stream_fd_nonblocking_nosigpipe(downstream_fd);
+  HttpRequestParser req_parser;
+  std::array<std::byte, 8192> io_buf{};
+  while (!req_parser.message_complete()) {
+    const auto rd = read_some_raw_fd(downstream_fd, io_buf, io_timeout_ms);
+    if (rd.status != StreamIoStatus::kOk) {
+      return ProxyTransactionStats{};
+    }
+    if (!req_parser.feed(std::span<const std::byte>(io_buf.data(), rd.bytes_transferred))) {
+      return ProxyTransactionStats{};
+    }
+  }
+  return forward_parsed_http_transaction(
+      downstream_fd,
+      req_parser.request(),
+      target_upstream,
+      target_path_override,
+      ingress_proto,
+      hook,
+      pool,
+      session_arena,
+      chunk_arena,
+      io_timeout_ms);
 }
 
 }  // namespace lexweir::net
