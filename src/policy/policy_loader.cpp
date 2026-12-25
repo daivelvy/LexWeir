@@ -1,0 +1,473 @@
+#include "policy/policy_loader.hpp"
+
+#include <charconv>
+#include <utility>
+
+namespace lexweir::policy {
+namespace {
+
+[[nodiscard]] std::string_view trim_ws(std::string_view s) noexcept {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+[[nodiscard]] std::string_view strip_quotes(std::string_view s) noexcept {
+  s = trim_ws(s);
+  if (s.size() >= 2 &&
+      ((s.front() == '"' && s.back() == '"') ||
+       (s.front() == '\'' && s.back() == '\''))) {
+    return s.substr(1, s.size() - 2);
+  }
+  return s;
+}
+
+[[nodiscard]] std::string_view strip_inline_comment(std::string_view line) noexcept {
+  bool in_single = false;
+  bool in_double = false;
+  for (std::size_t i = 0; i < line.size(); ++i) {
+    const char c = line[i];
+    if (c == '\'' && !in_double) {
+      in_single = !in_single;
+    } else if (c == '"' && !in_single) {
+      in_double = !in_double;
+    } else if (c == '#' && !in_single && !in_double) {
+      return line.substr(0, i);
+    }
+  }
+  return line;
+}
+
+[[nodiscard]] bool parse_bool_str(std::string_view val, bool& out) noexcept {
+  val = strip_quotes(val);
+  if (val == "true" || val == "yes" || val == "on") {
+    out = true;
+    return true;
+  }
+  if (val == "false" || val == "no" || val == "off") {
+    out = false;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool parse_u32_str(std::string_view val, std::uint32_t& out) noexcept {
+  val = strip_quotes(val);
+  if (val.empty()) {
+    return false;
+  }
+  std::uint32_t tmp = 0;
+  auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), tmp);
+  if (ec != std::errc{} || ptr != val.data() + val.size()) {
+    return false;
+  }
+  out = tmp;
+  return true;
+}
+
+[[nodiscard]] bool parse_wire_proto(std::string_view s, WireProto& out) noexcept {
+  s = strip_quotes(s);
+  if (s == "anthropic_messages") {
+    out = WireProto::kAnthropicMessages;
+    return true;
+  }
+  if (s == "openai_chat") {
+    out = WireProto::kOpenAiChat;
+    return true;
+  }
+  if (s == "openai_responses") {
+    out = WireProto::kOpenAiResponses;
+    return true;
+  }
+  if (s == "gemini_generate") {
+    out = WireProto::kGeminiGenerate;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool parse_tool_mode(std::string_view s, UpstreamToolMode& out) noexcept {
+  s = strip_quotes(s);
+  if (s == "native") {
+    out = UpstreamToolMode::kNative;
+    return true;
+  }
+  if (s == "xml_shim") {
+    out = UpstreamToolMode::kXmlShim;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool parse_trust_tier(std::string_view s, UpstreamTrustTier& out) noexcept {
+  s = strip_quotes(s);
+  if (s == "public_cloud") {
+    out = UpstreamTrustTier::kPublicCloud;
+    return true;
+  }
+  if (s == "internal_trusted") {
+    out = UpstreamTrustTier::kInternalTrusted;
+    return true;
+  }
+  if (s == "enterprise_zdr") {
+    out = UpstreamTrustTier::kEnterpriseZdr;
+    return true;
+  }
+  if (s == "web_session_sidecar") {
+    out = UpstreamTrustTier::kWebSessionSidecar;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool parse_auth_mode(std::string_view s, UpstreamAuthMode& out) noexcept {
+  s = strip_quotes(s);
+  if (s == "passthrough") {
+    out = UpstreamAuthMode::kPassthrough;
+    return true;
+  }
+  if (s == "replace") {
+    out = UpstreamAuthMode::kReplace;
+    return true;
+  }
+  if (s == "none") {
+    out = UpstreamAuthMode::kNone;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool parse_agent_id(std::string_view s, AgentId& out) noexcept {
+  s = strip_quotes(s);
+  if (s == "zcode") {
+    out = AgentId::kZCode;
+    return true;
+  }
+  if (s == "claude") {
+    out = AgentId::kClaudeCode;
+    return true;
+  }
+  if (s == "codex") {
+    out = AgentId::kCodexCli;
+    return true;
+  }
+  if (s == "gemini") {
+    out = AgentId::kGeminiCli;
+    return true;
+  }
+  if (s == "default" || s == "openai_generic") {
+    out = AgentId::kOpenAiGeneric;
+    return true;
+  }
+  return false;
+}
+
+PolicyLoadResult make_err(std::size_t line_no, std::string msg) {
+  return PolicyLoadResult{false, line_no, std::move(msg), nullptr};
+}
+
+}  // namespace
+
+const UpstreamEndpointPolicy* RuntimeGatewayPolicy::find_upstream_by_id(
+    std::string_view id) const noexcept {
+  for (const auto& u : upstreams) {
+    if (u.id == id) {
+      return &u;
+    }
+  }
+  return nullptr;
+}
+
+const UpstreamEndpointPolicy* RuntimeGatewayPolicy::resolve_upstream_for_agent(
+    AgentId agent) const noexcept {
+  for (const auto& r : routes) {
+    if (r.agent == agent) {
+      return find_upstream_by_id(r.default_upstream_id);
+    }
+  }
+  for (const auto& r : routes) {
+    if (r.agent == AgentId::kOpenAiGeneric) {
+      return find_upstream_by_id(r.default_upstream_id);
+    }
+  }
+  return upstreams.empty() ? nullptr : &upstreams.front();
+}
+
+PolicyLoadResult parse_gateway_policy_yaml(std::string_view yaml_text,
+                                           std::uint64_t next_generation) {
+  enum class Section { kRoot, kListen, kUpstreams, kRoutes };
+  Section sec = Section::kRoot;
+
+  auto cfg = std::make_shared<RuntimeGatewayPolicy>();
+  cfg->generation = next_generation;
+
+  struct RouteLineRef {
+    std::size_t line_no{0};
+    std::string target_id;
+  };
+  std::vector<RouteLineRef> route_refs;
+
+  std::size_t pos = 0;
+  std::size_t line_no = 0;
+
+  while (pos <= yaml_text.size()) {
+    const std::size_t nl = yaml_text.find('\n', pos);
+    const std::string_view raw_line =
+        (nl == std::string_view::npos)
+            ? yaml_text.substr(pos)
+            : yaml_text.substr(pos, nl - pos);
+    pos = (nl == std::string_view::npos) ? (yaml_text.size() + 1) : (nl + 1);
+    ++line_no;
+
+    const std::string_view clean = strip_inline_comment(raw_line);
+    const std::string_view trimmed = trim_ws(clean);
+    if (trimmed.empty()) {
+      continue;
+    }
+
+    std::size_t indent = 0;
+    while (indent < clean.size() && clean[indent] == ' ') {
+      ++indent;
+    }
+    if (indent < clean.size() && clean[indent] == '\t') {
+      return make_err(line_no, "tabs are not permitted for YAML indentation");
+    }
+
+    if (indent == 0) {
+      const std::size_t colon = trimmed.find(':');
+      if (colon == std::string_view::npos) {
+        return make_err(line_no, "expected top-level YAML key: value or section:");
+      }
+      const std::string_view key = trim_ws(trimmed.substr(0, colon));
+      const std::string_view val = trim_ws(trimmed.substr(colon + 1));
+
+      if (key == "listen" && val.empty()) {
+        sec = Section::kListen;
+        continue;
+      }
+      if (key == "upstreams" && val.empty()) {
+        sec = Section::kUpstreams;
+        continue;
+      }
+      if (key == "routes" && val.empty()) {
+        sec = Section::kRoutes;
+        continue;
+      }
+      if (key == "audit_only") {
+        if (!parse_bool_str(val, cfg->audit_only)) {
+          return make_err(line_no, "invalid boolean for audit_only");
+        }
+        sec = Section::kRoot;
+        continue;
+      }
+      return make_err(line_no, "unknown top-level policy key: " + std::string(key));
+    }
+
+    if (sec == Section::kListen) {
+      const std::size_t colon = trimmed.find(':');
+      if (colon == std::string_view::npos) {
+        return make_err(line_no, "invalid key: value under listen:");
+      }
+      const std::string_view k = trim_ws(trimmed.substr(0, colon));
+      const std::string_view v = strip_quotes(trimmed.substr(colon + 1));
+      if (k == "host") {
+        if (v.empty()) {
+          return make_err(line_no, "listen.host cannot be empty");
+        }
+        cfg->listen_host.assign(v);
+      } else if (k == "port") {
+        std::uint32_t p = 0;
+        if (!parse_u32_str(v, p) || p == 0 || p > 65535) {
+          return make_err(line_no, "listen.port must be in 1..65535");
+        }
+        cfg->listen_port = static_cast<std::uint16_t>(p);
+      } else if (k == "workers") {
+        std::uint32_t w = 0;
+        if (!parse_u32_str(v, w) || w == 0 || w > 256) {
+          return make_err(line_no, "listen.workers must be in 1..256");
+        }
+        cfg->workers = w;
+      } else {
+        return make_err(line_no, "unknown listen key: " + std::string(k));
+      }
+      continue;
+    }
+
+    if (sec == Section::kUpstreams) {
+      std::string_view kv = trimmed;
+      if (kv.rfind("- ", 0) == 0 || kv == "-") {
+        cfg->upstreams.emplace_back();
+        kv = trim_ws(kv.substr(1));
+        if (kv.empty()) {
+          continue;
+        }
+      }
+      if (cfg->upstreams.empty()) {
+        return make_err(line_no, "upstreams entries must start with '- id: ...'");
+      }
+      const std::size_t colon = kv.find(':');
+      if (colon == std::string_view::npos) {
+        return make_err(line_no, "invalid field in upstreams item");
+      }
+      const std::string_view k = trim_ws(kv.substr(0, colon));
+      const std::string_view v = strip_quotes(kv.substr(colon + 1));
+      UpstreamEndpointPolicy& cur = cfg->upstreams.back();
+
+      if (k == "id") {
+        if (v.empty()) {
+          return make_err(line_no, "upstream id cannot be empty");
+        }
+        for (std::size_t idx = 0; idx + 1 < cfg->upstreams.size(); ++idx) {
+          if (cfg->upstreams[idx].id == v) {
+            return make_err(line_no, "duplicate upstream id: " + std::string(v));
+          }
+        }
+        cur.id.assign(v);
+      } else if (k == "host") {
+        if (v.empty()) {
+          return make_err(line_no, "upstream host cannot be empty");
+        }
+        cur.host.assign(v);
+      } else if (k == "port") {
+        std::uint32_t p = 0;
+        if (!parse_u32_str(v, p) || p == 0 || p > 65535) {
+          return make_err(line_no, "upstream port must be in 1..65535");
+        }
+        cur.port = static_cast<std::uint16_t>(p);
+      } else if (k == "tls") {
+        if (!parse_bool_str(v, cur.tls)) {
+          return make_err(line_no, "invalid boolean for upstream.tls");
+        }
+      } else if (k == "base_path_prefix") {
+        cur.base_path_prefix.assign(v);
+      } else if (k == "protocol") {
+        if (!parse_wire_proto(v, cur.protocol)) {
+          return make_err(line_no, "invalid upstream.protocol: " + std::string(v));
+        }
+      } else if (k == "tool_mode") {
+        if (!parse_tool_mode(v, cur.tool_mode)) {
+          return make_err(line_no, "invalid upstream.tool_mode: " + std::string(v));
+        }
+      } else if (k == "trust_tier") {
+        if (!parse_trust_tier(v, cur.trust_tier)) {
+          return make_err(line_no, "invalid upstream.trust_tier: " + std::string(v));
+        }
+      } else if (k == "auth_mode") {
+        if (!parse_auth_mode(v, cur.auth_mode)) {
+          return make_err(line_no, "invalid upstream.auth_mode: " + std::string(v));
+        }
+      } else {
+        return make_err(line_no, "unknown upstream key: " + std::string(k));
+      }
+      continue;
+    }
+
+    if (sec == Section::kRoutes) {
+      std::string_view kv = trimmed;
+      if (kv.rfind("- ", 0) == 0 || kv == "-") {
+        cfg->routes.emplace_back();
+        kv = trim_ws(kv.substr(1));
+        if (kv.empty()) {
+          continue;
+        }
+      }
+      if (cfg->routes.empty()) {
+        return make_err(line_no, "routes entries must start with '- agent: ...'");
+      }
+      const std::size_t colon = kv.find(':');
+      if (colon == std::string_view::npos) {
+        return make_err(line_no, "invalid field in routes item");
+      }
+      const std::string_view k = trim_ws(kv.substr(0, colon));
+      const std::string_view v = strip_quotes(kv.substr(colon + 1));
+      AgentRouteBinding& cur = cfg->routes.back();
+
+      if (k == "agent") {
+        if (!parse_agent_id(v, cur.agent)) {
+          return make_err(line_no, "unknown route agent: " + std::string(v));
+        }
+      } else if (k == "default_upstream") {
+        if (v.empty()) {
+          return make_err(line_no, "route default_upstream cannot be empty");
+        }
+        cur.default_upstream_id.assign(v);
+        route_refs.push_back(RouteLineRef{line_no, std::string(v)});
+      } else if (k == "override_model") {
+        cur.override_model.assign(v);
+      } else {
+        return make_err(line_no, "unknown route key: " + std::string(k));
+      }
+      continue;
+    }
+  }
+
+  if (cfg->upstreams.empty()) {
+    return make_err(line_no, "policy.yaml must define at least one upstream");
+  }
+  for (const auto& u : cfg->upstreams) {
+    if (u.id.empty() || u.host.empty()) {
+      return make_err(line_no, "every upstream must specify non-empty id and host");
+    }
+  }
+
+  // Referential integrity validation: every route's default_upstream MUST exist!
+  for (const auto& ref : route_refs) {
+    if (cfg->find_upstream_by_id(ref.target_id) == nullptr) {
+      return make_err(
+          ref.line_no,
+          "route references non-existent upstream id '" + ref.target_id + "'");
+    }
+  }
+
+  return PolicyLoadResult{true, 0, {}, std::move(cfg)};
+}
+
+RcuGatewayPolicyManager::RcuGatewayPolicyManager(
+    std::shared_ptr<const RuntimeGatewayPolicy> initial) noexcept
+    : generation_(initial ? initial->generation : 1),
+      current_(std::move(initial)) {}
+
+std::shared_ptr<const RuntimeGatewayPolicy>
+RcuGatewayPolicyManager::active() const noexcept {
+#if defined(__cpp_lib_atomic_shared_ptr) && (__cpp_lib_atomic_shared_ptr >= 201711L)
+  return current_.load(std::memory_order_acquire);
+#else
+  while (spin_.test_and_set(std::memory_order_acquire)) {
+  }
+  std::shared_ptr<const RuntimeGatewayPolicy> copy = current_;
+  spin_.clear(std::memory_order_release);
+  return copy;
+#endif
+}
+
+void RcuGatewayPolicyManager::store_snapshot(
+    std::shared_ptr<const RuntimeGatewayPolicy> next) noexcept {
+#if defined(__cpp_lib_atomic_shared_ptr) && (__cpp_lib_atomic_shared_ptr >= 201711L)
+  current_.store(std::move(next), std::memory_order_release);
+#else
+  while (spin_.test_and_set(std::memory_order_acquire)) {
+  }
+  current_ = std::move(next);
+  spin_.clear(std::memory_order_release);
+#endif
+}
+
+PolicyLoadResult RcuGatewayPolicyManager::reload_from_yaml(
+    std::string_view yaml_text) {
+  const std::uint64_t next_gen =
+      generation_.load(std::memory_order_relaxed) + 1;
+  auto res = parse_gateway_policy_yaml(yaml_text, next_gen);
+  if (!res.ok) {
+    // TestBrokenFileIsKept: do NOT overwrite current_ or increment generation_!
+    return res;
+  }
+  generation_.store(next_gen, std::memory_order_release);
+  store_snapshot(res.policy);
+  return res;
+}
+
+}  // namespace lexweir::policy
