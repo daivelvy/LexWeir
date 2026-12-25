@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 project(lexweir
   VERSION 0.1.0
-  DESCRIPTION "C++20 AI Coding Security Firewall & Compliance Data-Plane"
+  DESCRIPTION "C++20 AI Coding Security Firewall & Multi-Agent Streaming Data-Plane"
   LANGUAGES C CXX
 )
 
@@ -15,7 +15,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(LEXWEIR_BUILD_TESTS       "Build unit and architecture guard tests" ON)
-option(LEXWEIR_GUARDS_ONLY       "Fast pre-commit mode: build only zero-dependency C++20 guard tests" OFF)
+option(LEXWEIR_GUARDS_ONLY       "Fast pre-commit/CI mode: build zero-dependency C++20 & doc guard tests" OFF)
 option(LEXWEIR_BUILD_FUZZ        "Build libFuzzer targets under tests/fuzz (requires Clang)" OFF)
 option(LEXWEIR_ENABLE_ASAN_UBSAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(LEXWEIR_ENABLE_TSAN       "Enable ThreadSanitizer (mutually exclusive with ASan)" OFF)
@@ -54,7 +54,6 @@ if(LEXWEIR_ENABLE_TSAN)
   target_link_options(lexweir_build_flags INTERFACE -fsanitize=thread)
 endif()
 
-# Standalone Asio without Boost
 target_compile_definitions(lexweir_build_flags INTERFACE
   ASIO_STANDALONE=1
   ASIO_NO_DEPRECATED=1
@@ -62,7 +61,6 @@ target_compile_definitions(lexweir_build_flags INTERFACE
 
 # ------------------------------------------------------------------------------
 # Level 0: src/core (Zero third-party hard requirement in pure arena/wipe layer)
-# Physical Dependency Level: L0 (Depends on nothing in src/)
 # ------------------------------------------------------------------------------
 add_library(lexweir_core STATIC
   src/core/arena.cpp
@@ -73,11 +71,20 @@ target_include_directories(lexweir_core PUBLIC
 target_link_libraries(lexweir_core PUBLIC lexweir_build_flags)
 
 # ------------------------------------------------------------------------------
-# Fast Guard-Only Mode (Pre-commit / Instant CI before full vcpkg bootstrap)
-# Usage: cmake -S . -B build-guards -DLEXWEIR_GUARDS_ONLY=ON && ctest --test-dir build-guards --output-on-failure
+# Fast Guard-Only Mode (Pre-commit / Parallel Worktree / Instant CI)
 # ------------------------------------------------------------------------------
 if(LEXWEIR_GUARDS_ONLY)
   enable_testing()
+
+  # Compile all baseline L0-L3 contracts to guarantee cross-platform STL & ABI validity
+  add_library(lexweir_pipeline_contracts STATIC
+    src/pipeline/pipeline_types.cpp
+    src/pipeline/pipeline_hook.cpp
+    src/policy/policy_snapshot.cpp
+    src/audit/audit_record.cpp
+    src/net/upstream_tier.cpp
+  )
+  target_link_libraries(lexweir_pipeline_contracts PUBLIC lexweir_core)
 
   add_executable(lexweir_arch_guard_test
     tests/guards/arch_guard_test.cpp
@@ -104,7 +111,7 @@ if(LEXWEIR_GUARDS_ONLY)
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/guards"
   )
   target_link_libraries(lexweir_arena_budget_guard_test PRIVATE
-    lexweir_core
+    lexweir_pipeline_contracts
     lexweir_build_flags
   )
 
@@ -113,7 +120,23 @@ if(LEXWEIR_GUARDS_ONLY)
     COMMAND lexweir_arena_budget_guard_test
   )
 
-  message(STATUS "LEXWEIR_GUARDS_ONLY=ON: Configured zero-dependency architecture and arena guard tests.")
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(
+      NAME lexweir.guards.doc_contracts
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/guards/doc_contract_guard.py" "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+  endif()
+
+  # Auto-discover modular per-layer test suites so parallel worktrees add tests
+  # inside tests/<layer>/CMakeLists.txt with zero root CMakeLists.txt conflicts.
+  foreach(_lexw_layer core pipeline policy audit net cli)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_lexw_layer}/CMakeLists.txt")
+      add_subdirectory("tests/${_lexw_layer}")
+    endif()
+  endforeach()
+
+  message(STATUS "LEXWEIR_GUARDS_ONLY=ON: Configured architecture, arena zero-heap, and doc lifecycle guard tests.")
   return()
 endif()
 
@@ -128,7 +151,6 @@ find_package(simdjson CONFIG REQUIRED)
 find_package(yyjson CONFIG REQUIRED)
 find_package(ryml CONFIG REQUIRED)
 
-# llhttp exports either llhttp::llhttp_static or llhttp::llhttp across vcpkg releases
 find_package(llhttp CONFIG REQUIRED)
 add_library(lexweir_dep_llhttp INTERFACE)
 if(TARGET llhttp::llhttp_static)
@@ -139,7 +161,6 @@ else()
   message(FATAL_ERROR "llhttp package found, but neither llhttp::llhttp_static nor llhttp::llhttp target exists.")
 endif()
 
-# nghttp2 exports unofficial::nghttp2::nghttp2 in vcpkg, or via PkgConfig on system installs
 find_package(unofficial-nghttp2 CONFIG QUIET)
 add_library(lexweir_dep_nghttp2 INTERFACE)
 if(TARGET unofficial::nghttp2::nghttp2)
@@ -150,7 +171,6 @@ else()
   target_link_libraries(lexweir_dep_nghttp2 INTERFACE PkgConfig::NGHTTP2)
 endif()
 
-# tree-sitter exports unofficial::tree-sitter::tree-sitter or tree-sitter::tree-sitter
 find_package(unofficial-tree-sitter CONFIG QUIET)
 add_library(lexweir_dep_treesitter INTERFACE)
 if(TARGET unofficial::tree-sitter::tree-sitter)
@@ -170,18 +190,13 @@ target_link_libraries(lexweir_core PUBLIC OpenSSL::Crypto)
 target_compile_definitions(lexweir_core PUBLIC LEXWEIR_HAS_OPENSSL=1)
 
 # ------------------------------------------------------------------------------
-# John Lakos Acyclic Physical Target Graph
-#
-#   L0: lexweir_core
-#   L1: lexweir_pipeline (pure I/O-free!)   |   L1: lexweir_policy (RCU config)
-#   L2: lexweir_audit
-#   L3: lexweir_net (Asio + llhttp + nghttp2 + TLS)
-#   L4: lexweir (CLI binary: wrap / serve)
+# John Lakos Acyclic Physical Target Graph (L0 -> L1A/L1B -> L2 -> L3 -> L4)
 # ------------------------------------------------------------------------------
 
-# Level 1A: Pure I/O-Free Algorithm Pipeline (NO Asio, NO sockets, NO policy, NO audit)
+# Level 1A: Pure I/O-Free Algorithm Pipeline
 add_library(lexweir_pipeline STATIC
   src/pipeline/pipeline_types.cpp
+  src/pipeline/pipeline_hook.cpp
 )
 target_link_libraries(lexweir_pipeline
   PUBLIC
@@ -193,7 +208,7 @@ target_link_libraries(lexweir_pipeline
     lexweir_dep_treesitter
 )
 
-# Level 1B: Lock-Free RCU Policy Engine (NO net, NO pipeline)
+# Level 1B: Lock-Free RCU Policy Engine
 add_library(lexweir_policy STATIC
   src/policy/policy_snapshot.cpp
 )
@@ -215,7 +230,7 @@ target_link_libraries(lexweir_audit
     OpenSSL::Crypto
 )
 
-# Level 3: Shared-Nothing Network Coroutine & 3-Tier Upstream Pool
+# Level 3: Shared-Nothing Network Coroutine & Upstream Pool
 add_library(lexweir_net STATIC
   src/net/upstream_tier.cpp
 )
@@ -291,4 +306,12 @@ if(LEXWEIR_BUILD_TESTS)
     NAME lexweir.guards.arena_zero_heap
     COMMAND lexweir_arena_budget_guard_test
   )
+
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(
+      NAME lexweir.guards.doc_contracts
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/guards/doc_contract_guard.py" "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+  endif()
 endif()

@@ -10,6 +10,20 @@ Each entry records what had to be fixed during implementation, cross-platform ve
 
 ## Active Lessons
 
+### Guard C++20 `std::atomic<std::shared_ptr<T>>` with `__cpp_lib_atomic_shared_ptr` because AppleClang `libc++` omits P0718R2
+
+- **Why & Evidence**: `src/policy/policy_snapshot.hpp` (`RcuPolicyStore`) compiled cleanly on Linux GCC 12 (`libstdc++`), which implements the C++20 P0718R2 `std::atomic<std::shared_ptr<T>>` partial specialization. On macOS AppleClang 21 (`libc++`), instantiating `std::atomic<std::shared_ptr<const PolicySnapshot>>` failed with `static_assert(is_trivially_copyable<_Tp>::value)` because `libc++` falls back to primary `std::atomic<T>`.
+- **How to Test**:
+  - Gate `std::atomic<std::shared_ptr<T>>` on `#if defined(__cpp_lib_atomic_shared_ptr) && (__cpp_lib_atomic_shared_ptr >= 201711L)` with a lock-free `std::atomic_flag` fallback, and compile `policy_snapshot.cpp` inside `-DLEXWEIR_GUARDS_ONLY=ON` so fast macOS/Linux guard builds always type-check every baseline header.
+- `Seen 1×` (2026-12-25)
+
+### Filter repo-relative path segments (never absolute `Path.parts`) in directory-walking guards, and assert a non-zero minimum file count
+
+- **Why & Evidence**: When `tests/guards/doc_contract_guard.py` added `".worktrees" not in p.parts` against absolute `Path` objects, running the guard inside a nested worktree (`/Users/.../lexweir/.worktrees/card2-agent-router`) matched `.worktrees` in the worktree's ancestor path and silently filtered out **all** Markdown files (`Verified 0 Markdown files` — false green!).
+- **How to Test**:
+  - Always inspect `p.relative_to(repo).parts` when excluding subdirectories, and assert `len(scanned_files) >= N` in every file-sweeping guard (both C++ `arch_guard_test.cpp` and Python `doc_contract_guard.py`).
+- `Seen 1×` (2026-12-25)
+
 ### Prevent compiler heap-elision (`N3664`) and Mach-O symbol hiding in zero-heap budget guards, and mark replacement `operator new`/`delete` `noinline`
 
 - **Why & Evidence**: While bringing up `tests/guards/arena_budget_guard_test.cpp` across Linux GCC 12 (`libstdc++`, ELF) and macOS AppleClang 21 (`libc++`, Mach-O ARM64):
