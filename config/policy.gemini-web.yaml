@@ -1,0 +1,26 @@
+# LexWeir Multi-Agent Local Gateway Policy (ZCode & Claude Code -> Gemini Web Sidecar)
+listen:
+  host: 127.0.0.1
+  port: 3425
+  workers: 2
+
+upstreams:
+  - id: local_gemini_web
+    host: 127.0.0.1
+    port: 4982
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: xml_shim
+    trust_tier: web_session_sidecar
+    auth_mode: none
+
+routes:
+  - agent: zcode
+    default_upstream: local_gemini_web
+  - agent: claude
+    default_upstream: local_gemini_web
+  - agent: codex
+    default_upstream: local_gemini_web
+  - agent: default
+    default_upstream: local_gemini_web

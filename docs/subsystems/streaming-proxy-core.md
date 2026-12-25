@@ -1,26 +1,24 @@
-# Subsystem Contract: Dual-Mode HTTP/TLS Streaming Proxy Core (`L3`)
+# Subsystem Contract: Dual-Mode HTTP/TLS Streaming Proxy Core & Live `GatewayServer` (`L3`)
 
-- **Owning Source Paths**: [`src/net/http_message.hpp`](../../src/net/http_message.hpp), [`src/net/http_message.cpp`](../../src/net/http_message.cpp), [`src/net/upstream_pool.hpp`](../../src/net/upstream_pool.hpp), [`src/net/upstream_pool.cpp`](../../src/net/upstream_pool.cpp), [`src/net/proxy_session.hpp`](../../src/net/proxy_session.hpp), [`src/net/proxy_session.cpp`](../../src/net/proxy_session.cpp)
+- **Owning Source Paths**: [`src/net/http_message.hpp`](../../src/net/http_message.hpp), [`src/net/http_message.cpp`](../../src/net/http_message.cpp), [`src/net/upstream_pool.hpp`](../../src/net/upstream_pool.hpp), [`src/net/upstream_pool.cpp`](../../src/net/upstream_pool.cpp), [`src/net/proxy_session.hpp`](../../src/net/proxy_session.hpp), [`src/net/proxy_session.cpp`](../../src/net/proxy_session.cpp), [`src/net/gateway_server.hpp`](../../src/net/gateway_server.hpp), [`src/net/gateway_server.cpp`](../../src/net/gateway_server.cpp)
 - **Decoupling Header**: [`src/pipeline/pipeline_hook.hpp`](../../src/pipeline/pipeline_hook.hpp) (`PipelineHook`)
-- **Verification Target**: [`tests/net/streaming_proxy_test.cpp`](../../tests/net/streaming_proxy_test.cpp) (`lexweir.net.streaming_proxy_core`)
+- **Verification Targets**: [`tests/net/streaming_proxy_test.cpp`](../../tests/net/streaming_proxy_test.cpp), [`tests/net/gateway_e2e_test.cpp`](../../tests/net/gateway_e2e_test.cpp)
 - **Physical Layer**: `L3 src/net/` (Shared-Nothing worker-owned connection pool, zero mutexes, zero steady-state global heap allocations)
 
-## 1. Dual-Mode Upstream Keep-Alive Pool
+## 1. End-to-End `GatewayServer` Pipeline (`L1B -> L1A -> L3`)
 
-`UpstreamPool` maintains worker-private Keep-Alive sockets supporting both:
-- **OpenSSL TLS 1.3** (`SSL_CTX_set_min_proto_version(..., TLS1_3_VERSION)`) with mandatory `SSL_set_tlsext_host_name` (SNI) and `SSL_set1_host` SAN/hostname peer verification.
-- **Plaintext HTTP/1.1** for low-latency loopback/intranet targets (such as local `Gemini Web` sidecars at `127.0.0.1:4982` or intranet `vLLM` endpoints).
-- Idle sockets are probed via non-blocking `poll` + `recv(..., MSG_PEEK | MSG_DONTWAIT)` before reuse; any socket reporting unread bytes or EOF is discarded immediately.
+`GatewayServer` binds a non-blocking loopback TCP socket (`127.0.0.1:3425` for `lexweir serve`, or `127.0.0.1:0` ephemeral port via `getsockname` for `lexweir wrap`) and dispatches accepted connections across Shared-Nothing worker threads without data-plane mutexes:
 
-## 2. HTTP Header Hygiene & Compression Suppression
+1. Loads the active immutable `RuntimeGatewayPolicy` from `RcuGatewayPolicyManager` (hot-reloaded atomically on `SIGHUP`).
+2. Evaluates `policy::evaluate_agent_route` (`403 confidential_blocked_on_web_sidecar`, `403 dns_rebinding_blocked`, `400 duplicate_v1_prefix`) and strips downstream commercial credentials (`Authorization`, `x-api-key`, `x-goog-api-key`, `anthropic-beta`, `anthropic-version`) on cross-channel and `web_session_sidecar` routes.
+3. Selects and chains the active `PipelineHook`:
+   - `PassThroughHook` when `IngressProto == EgressProto` and `ToolMode::kNative`;
+   - `PromptToolShimHook` when `ZCode` (`kOpenAiChat`) calls a text-only `Gemini Web` sidecar (`kXmlShim`);
+   - `ProtocolBridgeHook` when `Claude Code` (`kAnthropicMessages`) calls a native OpenAI upstream (`GLM`, `DeepSeek`, `vLLM`);
+   - `ChainedBridgeAndShimHook` when `Claude Code` (`kAnthropicMessages`) calls a text-only `Gemini Web` sidecar (`Anthropic <-> OpenAI <-> XML Tool Shim`).
+4. Exposes `GET /healthz` returning JSON liveness, active `policy_generation`, and atomic request/shimmed-tool counters.
 
-`build_sanitized_upstream_request_head` enforces three upstream invariants:
-1. Rewrites `Host` to match `upstream_host[:port]` and TLS SNI verbatim.
-2. Forces `Accept-Encoding: identity` so `L1A` streaming state machines always inspect uncompressed UTF-8 JSON/SSE bytes.
-3. Strips RFC 9110 Hop-by-Hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) plus any custom header names nominated inside the client's `Connection` header.
+## 2. Dual-Mode Upstream Pool, Backpressure & Anti-Pool-Poisoning
 
-## 3. Zero-Buffering Backpressure & Anti-Pool-Poisoning
-
-- `forward_single_http_transaction` flushes sanitized response headers immediately on `on_headers_complete` (recording microsecond `ttft_us`), then streams each decoded slice through `PipelineHook::on_response_chunk` inside `core::ChunkArena` (`32KB` inline), writes an HTTP/1.1 chunk synchronously with `poll` backpressure, and calls `chunk_arena.reset_chunk()` (`0` global heap allocations per chunk).
-- **Anti-Pool-Poisoning Red Line**: An upstream socket is returned to `UpstreamPool` **if and only if** `llhttp` fires `on_message_complete`, the server permits Keep-Alive, and no downstream write error occurred. Mid-stream client disconnects (`Ctrl+C` / `EPIPE` / `ECONNRESET`) immediately close and discard the upstream socket.
-- **Fail-Closed `502 Bad Gateway`**: Upstream dial or TLS failures return protocol-compatible JSON (`api_error` for `kAnthropicMessages`, `upstream_unavailable` for `kOpenAiChat`) without falling back to untrusted endpoints.
+- `UpstreamPool` reuses worker-private Keep-Alive sockets across both OpenSSL TLS 1.3 (with mandatory SNI & `X509_VERIFY_PARAM_set1_host`) and plaintext loopback HTTP (`127.0.0.1:4982`), probing idle sockets with `MSG_PEEK | MSG_DONTWAIT`.
+- `forward_parsed_http_transaction` rewrites `Host` to match SNI, forces `Accept-Encoding: identity`, strips Hop-by-Hop + `Connection`-nominated headers, streams each chunk inside `core::ChunkArena` (`32KB` inline) with immediate `reset_chunk()`, and destroys the upstream socket on any mid-stream client abort (`Ctrl+C`) to prevent Keep-Alive pool poisoning.

@@ -30,15 +30,22 @@ struct ProxyTransactionStats {
     pipeline::IngressProto ingress_proto,
     std::string_view reason);
 
-// Forwards one complete HTTP/1.1 transaction from downstream_fd to target_upstream:
-// 1. Reads downstream HTTP request & applies PipelineHook::on_request_body.
-// 2. Acquires Keep-Alive connection from UpstreamPool (or emits fail-closed 502).
-// 3. Writes sanitized request headers (Host==SNI, Hop-by-Hop stripped, Accept-Encoding: identity).
-// 4. Streams upstream response headers immediately (recording TTFT), then loops:
-//    read slice -> PipelineHook::on_response_chunk -> HTTP/1.1 chunked write ->
-//    chunk_arena.reset_chunk() (0 steady-state global heap allocations, natural TCP backpressure).
-// 5. Anti-pool-poisoning invariant: returns upstream connection to pool ONLY if
-//    llhttp fired on_message_complete AND downstream never disconnected mid-stream.
+// Forwards an already-parsed downstream HTTP/1.1 request (used by GatewayServer
+// after policy route evaluation & cross-channel credential header stripping).
+[[nodiscard]] ProxyTransactionStats forward_parsed_http_transaction(
+    int downstream_fd,
+    const ParsedHttpRequest& parsed_req,
+    const UpstreamTargetSpec& target_upstream,
+    std::string_view target_path_override,
+    pipeline::IngressProto ingress_proto,
+    pipeline::PipelineHook& hook,
+    UpstreamPool& pool,
+    core::SessionArena& session_arena,
+    core::ChunkArena& chunk_arena,
+    int io_timeout_ms = 5000);
+
+// Convenience wrapper that reads & parses one HTTP/1.1 request from downstream_fd
+// and delegates to forward_parsed_http_transaction.
 [[nodiscard]] ProxyTransactionStats forward_single_http_transaction(
     int downstream_fd,
     const UpstreamTargetSpec& target_upstream,

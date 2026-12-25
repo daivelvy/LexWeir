@@ -47,9 +47,13 @@ void configure_stream_fd_nonblocking_nosigpipe(int fd) noexcept {
   if (fd < 0) {
     return;
   }
-  const int flags = ::fcntl(fd, F_GETFL, 0);
-  if (flags >= 0) {
-    (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  const int fd_flags = ::fcntl(fd, F_GETFD, 0);
+  if (fd_flags >= 0) {
+    (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+  }
+  const int fl_flags = ::fcntl(fd, F_GETFL, 0);
+  if (fl_flags >= 0) {
+    (void)::fcntl(fd, F_SETFL, fl_flags | O_NONBLOCK);
   }
 #if defined(SO_NOSIGPIPE)
   const int one = 1;

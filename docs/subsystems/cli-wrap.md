@@ -1,17 +1,20 @@
-# Subsystem Contract: `lexweir wrap` Zero-Invasion Subprocess Proxy (`L4`)
+# Subsystem Contract: `lexweir wrap` & `lexweir serve` CLI Entrypoints (`L4`)
 
 - **Owning Source Paths**: [`src/cli/wrap_command.hpp`](../../src/cli/wrap_command.hpp), [`src/cli/wrap_command.cpp`](../../src/cli/wrap_command.cpp), [`src/cli/main.cpp`](../../src/cli/main.cpp)
-- **Verification Target**: [`tests/cli/wrap_command_test.cpp`](../../tests/cli/wrap_command_test.cpp) (`lexweir.cli.wrap_zero_invasion`)
+- **Sample Policy & Live Demo**: [`config/policy.gemini-web.yaml`](../../config/policy.gemini-web.yaml), [`scripts/demo_zcode_gemini_web.sh`](../../scripts/demo_zcode_gemini_web.sh)
+- **Verification Targets**: [`tests/cli/wrap_command_test.cpp`](../../tests/cli/wrap_command_test.cpp) (`lexweir.cli.wrap_zero_invasion`, `lexweir.cli.binary_version_smoke`)
 - **Physical Layer**: `L4 src/cli/`
 
-## 1. Zero-Disk-Mutation Subprocess Lifecycle
+## 1. `lexweir serve` Daemon Mode (ZCode Desktop & Multi-Agent ADEs)
 
-`lexweir wrap -- <agent-cmd> [args...]` wraps a single Coding Agent terminal session without modifying `~/.zcode`, `~/.claude`, or `~/.codex` configuration files on disk:
+`lexweir serve [-c config/policy.gemini-web.yaml] [--port 3425] [--sidecar 127.0.0.1:4982]` runs the persistent loopback gateway:
+- Loads `policy.yaml` into `RcuGatewayPolicyManager` (defaulting to `127.0.0.1:3425` -> `local_gemini_web` on `127.0.0.1:4982/v1` with `tool_mode: xml_shim` when `-c` is omitted).
+- Reloads `policy.yaml` off-thread on `SIGHUP` (`TestBrokenFileIsKept`) and shuts down cleanly on `SIGINT` / `SIGTERM`.
+- Point `ZCode Desktop` (`~/.zcode/v2/config.json`) to `127.0.0.1:3425/agent/zcode/v1` and `Claude Code` to `127.0.0.1:3425/agent/claude`.
 
-1. Detects the agent family from the command basename (`zcode`, `claude`, `codex`, `gemini`) or explicit `--agent <id>`.
-2. Constructs an in-memory `environ` copy via `merge_process_environment` containing exact base-URL overrides:
-   - **`claude`**: `ANTHROPIC_BASE_URL` = `127.0.0.1:<port>/agent/claude` (**no** trailing `/v1`, because Claude Code appends `/v1/messages` itself).
-   - **`codex`**: `OPENAI_BASE_URL` = `127.0.0.1:<port>/agent/codex/v1` (**with** trailing `/v1`).
-   - **`zcode`**: sets both `OPENAI_BASE_URL` (`.../agent/zcode/v1`) and `ANTHROPIC_BASE_URL` (`.../agent/zcode`).
-   - **`gemini`**: `GEMINI_API_BASE_URL` = `127.0.0.1:<port>/agent/gemini`.
-3. Launches the child CLI via `posix_spawnp` preserving native TTY descriptors (`SIGWINCH`, colors, raw TUI input), forwards `SIGINT` / `SIGTERM`, emits a compact `stderr` billing summary (`requests`, `bridged`, `shimmed_tools`, `avg_ttft_ms`, `streamed_bytes`) on exit, and propagates the child's exact exit status.
+## 2. `lexweir wrap` Zero-Disk-Mutation Subprocess Mode
+
+`lexweir wrap [-c <policy.yaml>] [--sidecar 127.0.0.1:4982] -- <agent-cmd> [args...]`:
+1. Starts an in-process `GatewayServer` bound to `127.0.0.1:0` (ephemeral kernel-assigned port via `getsockname`).
+2. Injects exact in-memory base-URL overrides (`ANTHROPIC_BASE_URL` without `/v1` for `claude`; `OPENAI_BASE_URL` with `/v1` for `codex`; both for `zcode`; `GEMINI_API_BASE_URL` for `gemini`) without touching `~/.zcode`, `~/.claude`, or `~/.codex` on disk.
+3. Spawns the child via `posix_spawnp` preserving native TTY (`SIGWINCH`), forwards signals, stops the listener on exit, and prints live `GatewayServer` request/TTFT/shimmed-tool billing to `stderr`.

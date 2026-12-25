@@ -49,6 +49,16 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Anchor root core-dump patterns as `/core` in `.gitignore`, and always inspect `git show --stat` / file counts after staging new module directories.
 - `Seen 1×` (2026-12-25)
 
+### Set `FD_CLOEXEC` on every gateway listener/upstream socket, enforce loopback `Host`/`Origin` before `/healthz`, and join `accept()` workers before `close(listen_fd)`
+
+- **Why & Evidence**: Independent zero-context review of `src/net/gateway_server.cpp` (`feat/card7-live-gateway-e2e`) caught three lifecycle/boundary bugs that unit tests missed:
+  1. `configure_stream_fd_nonblocking_nosigpipe` omitted `FD_CLOEXEC`, so `lexweir wrap` starting an in-process `GatewayServer` before `posix_spawnp` leaked `listen_fd_` into child `zcode`/`claude` subprocesses.
+  2. `/healthz` was handled prior to `is_loopback_request_allowed()`, exposing gateway metrics across cross-origin browser probes.
+  3. `stop()` called `close(listen_fd_)` while worker threads were still inside `poll`/`accept`, risking integer FD reuse races if another thread opened a socket before workers exited.
+- **How to Test**:
+  - Assert `(fcntl(fd, F_GETFD, 0) & FD_CLOEXEC) != 0` after `configure_stream_fd_nonblocking_nosigpipe`, assert `/healthz` returns `403 dns_rebinding_blocked` on non-loopback `Host`, and teardown listeners strictly via `shutdown(fd, SHUT_RDWR)` -> worker `join()` -> `close(fd)`.
+- `Seen 1×` (2026-12-25)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*
