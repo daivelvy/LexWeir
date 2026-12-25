@@ -1,0 +1,30 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "lexweir",
+  "version-string": "0.1.0",
+  "description": "Modern C++20 GC-free AI coding security firewall, lossless context compactor, and 3-tier compliance routing data-plane.",
+  "license": "Apache-2.0",
+  "supports": "linux | osx | windows",
+  "dependencies": [
+    "asio",
+    "llhttp",
+    "nghttp2",
+    "openssl",
+    "re2",
+    "ryml",
+    "simdjson",
+    "tree-sitter",
+    "yyjson"
+  ],
+  "default-features": [
+    "tests"
+  ],
+  "features": {
+    "tests": {
+      "description": "Build unit, architecture guard, and integration verification suites.",
+      "dependencies": [
+        "gtest"
+      ]
+    }
+  }
+}

@@ -24,7 +24,7 @@ compile_commands.json
 *.dSYM/
 *.profraw
 *.profdata
-core
+/core
 vgcore.*
 
 # OS & Editor artifacts
