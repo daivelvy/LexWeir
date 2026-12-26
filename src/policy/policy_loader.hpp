@@ -18,6 +18,9 @@ struct AgentRouteBinding {
   AgentId agent{AgentId::kUnknown};
   std::string default_upstream_id;
   std::string override_model;
+  std::string reasoning_override_model;
+  std::string reasoning_model_suffix;
+  std::string reasoning_effort_max;
 };
 
 struct RuntimeGatewayPolicy {
@@ -31,6 +34,9 @@ struct RuntimeGatewayPolicy {
 
   [[nodiscard]] const UpstreamEndpointPolicy* find_upstream_by_id(
       std::string_view id) const noexcept;
+
+  [[nodiscard]] const AgentRouteBinding* resolve_route_for_agent(
+      AgentId agent) const noexcept;
 
   [[nodiscard]] const UpstreamEndpointPolicy* resolve_upstream_for_agent(
       AgentId agent) const noexcept;

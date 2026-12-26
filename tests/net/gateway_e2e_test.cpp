@@ -690,6 +690,209 @@ TEST(GatewayE2ETest,
   }
 }
 
+TEST(GatewayServerE2e,
+     ZCodeReasoningEffortMappingAndThinkingStreamPreservedAcrossNativeAndXmlShim) {
+  using namespace lexweir::net;
+  using namespace lexweir::policy;
+
+  // 1. Same-protocol OpenAI Chat -> OpenAI Chat (tool_mode: native)
+  //    Maps xhigh -> high, appends @think=high suffix, and preserves SSE reasoning_content + usage.
+  {
+    static constexpr std::string_view kNativePolicy = R"(
+listen:
+  host: 127.0.0.1
+  port: 3425
+upstreams:
+  - id: ext_web2api_high
+    host: 127.0.0.1
+    port: 8888
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: web_session_sidecar
+    auth_mode: replace
+routes:
+  - agent: zcode
+    default_upstream: ext_web2api_high
+    override_model: gemini-3.1-pro
+    reasoning_model_suffix: "@think=high"
+    reasoning_effort_max: high
+)";
+    const auto parsed = parse_gateway_policy_yaml(kNativePolicy, 1);
+    ASSERT_TRUE(parsed.ok) << parsed.error_message;
+    RcuGatewayPolicyManager policy_mgr(parsed.policy);
+
+    int up_pair[2]{-1, -1};
+    int cli_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, up_pair), 0);
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, cli_pair), 0);
+
+    std::string captured_up_body;
+    std::thread upstream([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(up_pair[1]);
+      HttpRequestParser rp;
+      std::array<std::byte, 4096> buf{};
+      while (!rp.message_complete()) {
+        const auto r = read_some_raw_fd(up_pair[1], buf, 5000);
+        if (r.status != StreamIoStatus::kOk) {
+          break;
+        }
+        (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+      }
+      captured_up_body = rp.request().body;
+      static constexpr std::string_view kSse =
+          "data: {\"id\":\"cmpl_n1\",\"object\":\"chat.completion.chunk\",\"model\":\"gemini-3.1-pro@think=high\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Deep high-tier thought.\"},\"finish_reason\":null}]}\n\n"
+          "data: {\"id\":\"cmpl_n1\",\"object\":\"chat.completion.chunk\",\"model\":\"gemini-3.1-pro@think=high\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Final answer.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":30,\"completion_tokens_details\":{\"reasoning_tokens\":21}}}\n\n"
+          "data: [DONE]\n\n";
+      const std::string resp =
+          "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" +
+          std::string(kSse);
+      (void)send_all(up_pair[1], resp);
+      ::close(up_pair[1]);
+    });
+
+    std::uint16_t st = 0;
+    std::string down_body;
+    std::thread client([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(cli_pair[0]);
+      static constexpr std::string_view kReq =
+          R"({"model":"gemini-4-neon","reasoning_effort":"xhigh","stream":true,"messages":[{"role":"user","content":"Reason deeply"}]})";
+      const std::string http_req =
+          "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+          "Host: 127.0.0.1:3425\r\nConnection: close\r\nContent-Length: " +
+          std::to_string(kReq.size()) + "\r\n\r\n" + std::string(kReq);
+      (void)send_all(cli_pair[0], http_req);
+      down_body = read_full_http_response_body(cli_pair[0], &st);
+      ::close(cli_pair[0]);
+    });
+
+    GatewayServer gateway(policy_mgr);
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return up_pair[0]; });
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(cli_pair[1], pool, sa, ca);
+    ::close(cli_pair[1]);
+
+    client.join();
+    upstream.join();
+
+    EXPECT_EQ(st, 200);
+    EXPECT_TRUE(captured_up_body.find("\"model\":\"gemini-3.1-pro@think=high\"") !=
+                std::string::npos);
+    EXPECT_TRUE(captured_up_body.find("\"reasoning_effort\":\"high\"") !=
+                std::string::npos);
+    EXPECT_TRUE(down_body.find("\"reasoning_content\":\"Deep high-tier thought.\"") !=
+                std::string::npos);
+    EXPECT_TRUE(down_body.find("\"reasoning_tokens\":21") != std::string::npos);
+  }
+
+  // 2. Same-protocol OpenAI Chat -> OpenAI Chat (tool_mode: xml_shim)
+  //    Maps xhigh -> high + reasoning_override_model and preserves reasoning_content + tool_calls + usage.
+  {
+    static constexpr std::string_view kShimPolicy = R"(
+listen:
+  host: 127.0.0.1
+  port: 3425
+upstreams:
+  - id: ext_web2api_shim
+    host: 127.0.0.1
+    port: 8889
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: xml_shim
+    trust_tier: web_session_sidecar
+    auth_mode: replace
+routes:
+  - agent: zcode
+    default_upstream: ext_web2api_shim
+    override_model: gemini-3.1-pro
+    reasoning_override_model: gemini-3.1-pro-thinking
+    reasoning_effort_max: high
+)";
+    const auto parsed = parse_gateway_policy_yaml(kShimPolicy, 1);
+    ASSERT_TRUE(parsed.ok) << parsed.error_message;
+    RcuGatewayPolicyManager policy_mgr(parsed.policy);
+
+    int up_pair[2]{-1, -1};
+    int cli_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, up_pair), 0);
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, cli_pair), 0);
+
+    std::string captured_up_body;
+    std::thread upstream([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(up_pair[1]);
+      HttpRequestParser rp;
+      std::array<std::byte, 4096> buf{};
+      while (!rp.message_complete()) {
+        const auto r = read_some_raw_fd(up_pair[1], buf, 5000);
+        if (r.status != StreamIoStatus::kOk) {
+          break;
+        }
+        (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+      }
+      captured_up_body = rp.request().body;
+      const std::string nonce = extract_nonce_tag_from_system_prompt(captured_up_body);
+      const std::string sse =
+          "data: {\"id\":\"cmpl_s1\",\"object\":\"chat.completion.chunk\",\"model\":\"gemini-3.1-pro-thinking\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Planning tool call.\",\"content\":\"<lexw_call_" +
+          nonce +
+          ">{\\\"name\\\":\\\"bash\\\",\\\"arguments\\\":{\\\"command\\\":\\\"git status\\\"}}</lexw_call_" +
+          nonce +
+          ">\"},\"finish_reason\":null}]}\n\n"
+          "data: {\"id\":\"cmpl_s1\",\"object\":\"chat.completion.chunk\",\"model\":\"gemini-3.1-pro-thinking\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":55,\"completion_tokens_details\":{\"reasoning_tokens\":39}}}\n\n"
+          "data: [DONE]\n\n";
+      const std::string resp =
+          "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" +
+          sse;
+      (void)send_all(up_pair[1], resp);
+      ::close(up_pair[1]);
+    });
+
+    std::uint16_t st = 0;
+    std::string down_body;
+    std::thread client([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(cli_pair[0]);
+      static constexpr std::string_view kReq = R"({
+        "model":"gemini-4-neon",
+        "reasoning_effort":"xhigh",
+        "stream":true,
+        "messages":[{"role":"user","content":"Check git status"}],
+        "tools":[{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}]
+      })";
+      const std::string http_req =
+          "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+          "Host: 127.0.0.1:3425\r\nConnection: close\r\nContent-Length: " +
+          std::to_string(kReq.size()) + "\r\n\r\n" + std::string(kReq);
+      (void)send_all(cli_pair[0], http_req);
+      down_body = read_full_http_response_body(cli_pair[0], &st);
+      ::close(cli_pair[0]);
+    });
+
+    GatewayServer gateway(policy_mgr);
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return up_pair[0]; });
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(cli_pair[1], pool, sa, ca);
+    ::close(cli_pair[1]);
+
+    client.join();
+    upstream.join();
+
+    EXPECT_EQ(st, 200);
+    EXPECT_TRUE(captured_up_body.find("\"model\":\"gemini-3.1-pro-thinking\"") !=
+                std::string::npos);
+    EXPECT_TRUE(captured_up_body.find("\"reasoning_effort\":\"high\"") !=
+                std::string::npos);
+    EXPECT_TRUE(down_body.find("\"reasoning_content\":\"Planning tool call.\"") !=
+                std::string::npos);
+    EXPECT_TRUE(down_body.find("\"tool_calls\"") != std::string::npos);
+    EXPECT_TRUE(down_body.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+    EXPECT_TRUE(down_body.find("\"reasoning_tokens\":39") != std::string::npos);
+    EXPECT_EQ(gateway.metrics_snapshot().xml_shimmed_tool_calls, 1u);
+  }
+}
+
 int main() {
   return lexweir::guards::harness::run_all_tests();
 }

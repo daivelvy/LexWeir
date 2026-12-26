@@ -301,6 +301,255 @@ TEST(PromptToolShimTest, FlushesTruncatedTagAtEofAndDowngradesMalformedToolJsonS
   }
 }
 
+TEST(PromptToolShimTest, OpenAiRequestRewriteMapsXhighEffortAndModelWithZeroCopyFastPath) {
+  using namespace lexweir::pipeline;
+  lexweir::core::SessionArena sa;
+  lexweir::core::ChunkArena ca;
+  simdjson::dom::parser parser;
+
+  // Case A: override_model + reasoning_model_suffix + reasoning_effort_max=high
+  {
+    OpenAiRequestRewriteOptions opts{};
+    opts.override_model = "gemini-3.1-pro";
+    opts.reasoning_model_suffix = "@think=high";
+    opts.reasoning_effort_max = "high";
+    OpenAiRequestRewriteHook hook(opts);
+
+    // xhigh -> clamped to high + @think=high suffix appended
+    static constexpr std::string_view kXhighReq =
+        R"({"model":"gpt-4o","reasoning_effort":"xhigh","stream":true,"messages":[{"role":"user","content":"solve"}]})";
+    const auto r1 = hook.on_request_body(as_bytes(kXhighReq), sa, ca);
+    ASSERT_TRUE(r1.ok);
+    ASSERT_TRUE(r1.modified);
+    const std::string out1 = as_string(r1.output_bytes);
+    simdjson::dom::element doc1;
+    ASSERT_EQ(parser.parse(out1).get(doc1), simdjson::SUCCESS);
+    EXPECT_EQ(std::string_view(doc1["model"].get_c_str().value()), "gemini-3.1-pro@think=high");
+    EXPECT_EQ(std::string_view(doc1["reasoning_effort"].get_c_str().value()), "high");
+    ca.reset_chunk();
+
+    // medium -> not downgraded, still gets reasoning suffix
+    static constexpr std::string_view kMedReq =
+        R"({"model":"gpt-4o","reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]})";
+    const auto r2 = hook.on_request_body(as_bytes(kMedReq), sa, ca);
+    ASSERT_TRUE(r2.ok);
+    ASSERT_TRUE(r2.modified);
+    const std::string out2 = as_string(r2.output_bytes);
+    simdjson::dom::element doc2;
+    ASSERT_EQ(parser.parse(out2).get(doc2), simdjson::SUCCESS);
+    EXPECT_EQ(std::string_view(doc2["model"].get_c_str().value()), "gemini-3.1-pro@think=high");
+    EXPECT_EQ(std::string_view(doc2["reasoning_effort"].get_c_str().value()), "medium");
+    ca.reset_chunk();
+
+    // Ordinary request without reasoning_effort -> only override_model applies, no suffix
+    static constexpr std::string_view kPlainReq =
+        R"({"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]})";
+    const auto r3 = hook.on_request_body(as_bytes(kPlainReq), sa, ca);
+    ASSERT_TRUE(r3.ok);
+    ASSERT_TRUE(r3.modified);
+    const std::string out3 = as_string(r3.output_bytes);
+    simdjson::dom::element doc3;
+    ASSERT_EQ(parser.parse(out3).get(doc3), simdjson::SUCCESS);
+    EXPECT_EQ(std::string_view(doc3["model"].get_c_str().value()), "gemini-3.1-pro");
+    ca.reset_chunk();
+  }
+
+  // Case B: reasoning_override_model only -> zero-copy fast path for plain requests
+  {
+    OpenAiRequestRewriteOptions opts{};
+    opts.reasoning_override_model = "gemini-3.1-pro-thinking";
+    opts.reasoning_effort_max = "high";
+    OpenAiRequestRewriteHook hook(opts);
+
+    static constexpr std::string_view kPlainReq =
+        R"({"model":"gemini-3.1-pro","messages":[{"role":"user","content":"hi"}]})";
+    const auto r_plain = hook.on_request_body(as_bytes(kPlainReq), sa, ca);
+    ASSERT_TRUE(r_plain.ok);
+    EXPECT_FALSE(r_plain.modified);
+
+    static constexpr std::string_view kXhighReq =
+        R"({"model":"gemini-3.1-pro","reasoning_effort":"xhigh","messages":[{"role":"user","content":"deep"}]})";
+    const auto r_think = hook.on_request_body(as_bytes(kXhighReq), sa, ca);
+    ASSERT_TRUE(r_think.ok);
+    ASSERT_TRUE(r_think.modified);
+    const std::string out_think = as_string(r_think.output_bytes);
+    simdjson::dom::element doc;
+    ASSERT_EQ(parser.parse(out_think).get(doc), simdjson::SUCCESS);
+    EXPECT_EQ(std::string_view(doc["model"].get_c_str().value()), "gemini-3.1-pro-thinking");
+    EXPECT_EQ(std::string_view(doc["reasoning_effort"].get_c_str().value()), "high");
+    ca.reset_chunk();
+  }
+}
+
+TEST(PromptToolShimTest, SseReasoningAndUsagePreservedAcrossToolShimWithZeroHeap) {
+  using namespace lexweir::pipeline;
+
+  static constexpr std::string_view kSseWithReasoning =
+      "data: {\"id\":\"cmpl_r1\",\"model\":\"gemini-3.1-pro-thinking\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Step 1: check files. \"},\"finish_reason\":null}]}\n\n"
+      "data: {\"id\":\"cmpl_r1\",\"model\":\"gemini-3.1-pro-thinking\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Step 2: invoke tool.\",\"content\":\"Running tool <lexw_call_a7f2>{\\\"name\\\":\\\"read_file\\\",\\\"arguments\\\":{\\\"path\\\":\\\"src/main.cpp\\\"}}</lexw_call_a7f2>\"},\"finish_reason\":null}]}\n\n"
+      "data: {\"id\":\"cmpl_r1\",\"model\":\"gemini-3.1-pro-thinking\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"Done thinking.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":42,\"completion_tokens_details\":{\"reasoning_tokens\":28}}}\n\n"
+      "data: [DONE]\n\n";
+
+  lexweir::core::SessionArena sa;
+  lexweir::core::ChunkArena ca;
+  PromptToolShimHook shim({'a', '7', 'f', '2'});
+
+  std::string raw_out;
+  raw_out.reserve(8192);
+
+  {
+    ScopedZeroHeapCheck zero_heap;
+    const auto r = shim.on_response_chunk(as_bytes(kSseWithReasoning), sa, ca);
+    ASSERT_TRUE(r.ok);
+    if (!r.output_bytes.empty()) {
+      g_track_heap = false;
+      raw_out.append(reinterpret_cast<const char*>(r.output_bytes.data()), r.output_bytes.size());
+      g_track_heap = true;
+    }
+    ca.reset_chunk();
+    const auto tail = shim.on_response_end(sa, ca);
+    ASSERT_TRUE(tail.ok);
+    if (!tail.output_bytes.empty()) {
+      g_track_heap = false;
+      raw_out.append(reinterpret_cast<const char*>(tail.output_bytes.data()), tail.output_bytes.size());
+      g_track_heap = true;
+    }
+    ca.reset_chunk();
+    EXPECT_EQ(zero_heap.count(), 0u)
+        << "Reasoning + ToolShim SSE path must remain 0 global heap allocations";
+  }
+
+  simdjson::dom::parser parser;
+  std::string reasoning_content;
+  std::string reasoning;
+  std::string content;
+  std::string tool_name;
+  std::string finish_reason;
+  std::uint64_t reasoning_tokens = 0;
+
+  std::size_t cur = 0;
+  while (cur < raw_out.size()) {
+    const std::size_t nl = raw_out.find('\n', cur);
+    const std::string_view line = (nl == std::string::npos)
+                                      ? std::string_view(raw_out).substr(cur)
+                                      : std::string_view(raw_out).substr(cur, nl - cur);
+    cur = (nl == std::string::npos) ? raw_out.size() : (nl + 1);
+    if (line.rfind("data: ", 0) != 0 || line == "data: [DONE]") {
+      continue;
+    }
+    const std::string_view jline = line.substr(6);
+    simdjson::dom::element ev;
+    ASSERT_EQ(parser.parse(jline.data(), jline.size()).get(ev), simdjson::SUCCESS);
+    simdjson::dom::array choices;
+    if (ev["choices"].get_array().get(choices) == simdjson::SUCCESS && choices.size() > 0) {
+      simdjson::dom::element c0 = choices.at(0);
+      std::string_view sv{};
+      if (c0["delta"]["reasoning_content"].get_string().get(sv) == simdjson::SUCCESS) {
+        reasoning_content.append(sv);
+      }
+      if (c0["delta"]["reasoning"].get_string().get(sv) == simdjson::SUCCESS) {
+        reasoning.append(sv);
+      }
+      if (c0["delta"]["content"].get_string().get(sv) == simdjson::SUCCESS) {
+        content.append(sv);
+      }
+      simdjson::dom::array tcs;
+      if (c0["delta"]["tool_calls"].get_array().get(tcs) == simdjson::SUCCESS && tcs.size() > 0) {
+        std::string_view tn{};
+        (void)tcs.at(0)["function"]["name"].get_string().get(tn);
+        tool_name.assign(tn);
+      }
+      if (c0["finish_reason"].get_string().get(sv) == simdjson::SUCCESS && !sv.empty()) {
+        finish_reason.assign(sv);
+      }
+    }
+    std::uint64_t rt = 0;
+    if (ev["usage"]["completion_tokens_details"]["reasoning_tokens"].get_uint64().get(rt) ==
+        simdjson::SUCCESS) {
+      reasoning_tokens = rt;
+    }
+  }
+
+  EXPECT_EQ(reasoning_content, "Step 1: check files. Step 2: invoke tool.");
+  EXPECT_EQ(reasoning, "Done thinking.");
+  EXPECT_EQ(content, "Running tool ");
+  EXPECT_EQ(tool_name, "read_file");
+  EXPECT_EQ(finish_reason, "tool_calls");
+  EXPECT_EQ(reasoning_tokens, 28u);
+}
+
+TEST(PromptToolShimTest, NonStreamJsonReasoningAndUsagePreservedWhenRewritingToolCalls) {
+  using namespace lexweir::pipeline;
+
+  static constexpr std::string_view kNonStreamJson = R"({
+    "id":"cmpl_ns1",
+    "object":"chat.completion",
+    "model":"gemini-3.1-pro-thinking",
+    "choices":[{
+      "index":0,
+      "message":{
+        "role":"assistant",
+        "reasoning_content":"Analyzing workspace layout first.",
+        "reasoning":"Short trace.",
+        "content":"Checking file <lexw_call_a7f2>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</lexw_call_a7f2>"
+      },
+      "finish_reason":"stop"
+    }],
+    "usage":{
+      "prompt_tokens":12,
+      "completion_tokens":80,
+      "completion_tokens_details":{"reasoning_tokens":64}
+    }
+  })";
+
+  // Mode 1: Non-stream JSON -> Non-stream JSON with tool_calls
+  {
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    PromptToolShimHook shim({'a', '7', 'f', '2'}, 256 * 1024, false);
+
+    ASSERT_TRUE(shim.on_response_chunk(as_bytes(kNonStreamJson), sa, ca).ok);
+    ca.reset_chunk();
+    const auto fin = shim.on_response_end(sa, ca);
+    ASSERT_TRUE(fin.ok);
+    const std::string out = as_string(fin.output_bytes);
+
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    ASSERT_EQ(parser.parse(out).get(doc), simdjson::SUCCESS);
+    simdjson::dom::element msg = doc["choices"].at(0)["message"];
+    EXPECT_EQ(std::string_view(msg["reasoning_content"].get_c_str().value()),
+              "Analyzing workspace layout first.");
+    EXPECT_EQ(std::string_view(msg["reasoning"].get_c_str().value()), "Short trace.");
+    EXPECT_EQ(std::string_view(msg["content"].get_c_str().value()), "Checking file ");
+    EXPECT_EQ(std::string_view(msg["tool_calls"].at(0)["function"]["name"].get_c_str().value()),
+              "bash");
+    EXPECT_EQ(std::string_view(doc["choices"].at(0)["finish_reason"].get_c_str().value()),
+              "tool_calls");
+    EXPECT_EQ(doc["usage"]["completion_tokens_details"]["reasoning_tokens"].get_uint64().value(),
+              64u);
+  }
+
+  // Mode 2: Non-stream JSON -> Synthetic SSE (chained ahead of ProtocolBridgeHook)
+  {
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    PromptToolShimHook shim({'a', '7', 'f', '2'}, 256 * 1024, true);
+
+    ASSERT_TRUE(shim.on_response_chunk(as_bytes(kNonStreamJson), sa, ca).ok);
+    ca.reset_chunk();
+    const auto fin = shim.on_response_end(sa, ca);
+    ASSERT_TRUE(fin.ok);
+    const std::string out = as_string(fin.output_bytes);
+
+    EXPECT_TRUE(out.find("\"reasoning_content\":\"Analyzing workspace layout first.\"") !=
+                std::string::npos);
+    EXPECT_TRUE(out.find("\"reasoning\":\"Short trace.\"") != std::string::npos);
+    EXPECT_TRUE(out.find("\"name\":\"bash\"") != std::string::npos);
+    EXPECT_TRUE(out.find("\"reasoning_tokens\":64") != std::string::npos);
+  }
+}
+
 int main() {
   return lexweir::guards::harness::run_all_tests();
 }

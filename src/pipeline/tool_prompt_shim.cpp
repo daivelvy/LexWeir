@@ -147,7 +147,190 @@ void append_message_content_text(simdjson::dom::element content_elem,
   }
 }
 
+[[nodiscard]] int reasoning_effort_rank(std::string_view effort) noexcept {
+  if (effort == "low") {
+    return 1;
+  }
+  if (effort == "medium") {
+    return 2;
+  }
+  if (effort == "high") {
+    return 3;
+  }
+  if (effort == "xhigh") {
+    return 4;
+  }
+  return 0;
+}
+
+[[nodiscard]] bool is_active_reasoning_effort(std::string_view effort) noexcept {
+  return !effort.empty() && effort != "none" && effort != "off" &&
+         effort != "disabled";
+}
+
+[[nodiscard]] bool ends_with(std::string_view s, std::string_view suffix) noexcept {
+  return s.size() >= suffix.size() &&
+         s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+struct ResolvedRequestMapping {
+  std::string_view model;
+  std::string_view reasoning_effort;
+  bool model_changed{false};
+  bool effort_changed{false};
+};
+
+[[nodiscard]] ResolvedRequestMapping resolve_openai_request_mapping(
+    simdjson::dom::element root,
+    std::string_view override_model,
+    std::string_view reasoning_override_model,
+    std::string_view reasoning_model_suffix,
+    std::string_view reasoning_effort_max,
+    core::ChunkArena& chunk_arena) {
+  std::string_view orig_model{};
+  const bool has_orig_model =
+      (root["model"].get_string().get(orig_model) == simdjson::SUCCESS);
+
+  std::string_view orig_effort{};
+  const bool has_orig_effort =
+      (root["reasoning_effort"].get_string().get(orig_effort) == simdjson::SUCCESS);
+
+  const bool active_reasoning =
+      has_orig_effort && is_active_reasoning_effort(orig_effort);
+
+  std::string_view eff_effort = orig_effort;
+  bool effort_changed = false;
+  if (active_reasoning && !reasoning_effort_max.empty()) {
+    const int req_rank = reasoning_effort_rank(orig_effort);
+    const int max_rank = reasoning_effort_rank(reasoning_effort_max);
+    if (max_rank > 0 && req_rank > max_rank) {
+      eff_effort = reasoning_effort_max;
+      effort_changed = (eff_effort != orig_effort);
+    }
+  }
+
+  std::string_view eff_model = orig_model;
+  if (active_reasoning && !reasoning_override_model.empty()) {
+    eff_model = reasoning_override_model;
+  } else {
+    if (!override_model.empty()) {
+      eff_model = override_model;
+    }
+    if (active_reasoning && !reasoning_model_suffix.empty() &&
+        !eff_model.empty() && !ends_with(eff_model, reasoning_model_suffix)) {
+      const std::size_t total = eff_model.size() + reasoning_model_suffix.size();
+      auto* buf = static_cast<char*>(chunk_arena.resource()->allocate(total, 1));
+      std::memcpy(buf, eff_model.data(), eff_model.size());
+      std::memcpy(buf + eff_model.size(),
+                  reasoning_model_suffix.data(),
+                  reasoning_model_suffix.size());
+      eff_model = std::string_view(buf, total);
+    }
+  }
+
+  const bool model_changed =
+      (!eff_model.empty() && (!has_orig_model || eff_model != orig_model));
+
+  return ResolvedRequestMapping{
+      eff_model, eff_effort, model_changed, effort_changed};
+}
+
 }  // namespace
+
+OpenAiRequestRewriteHook::OpenAiRequestRewriteHook(
+    OpenAiRequestRewriteOptions rewrite_opts,
+    std::size_t max_json_document_bytes)
+    : override_model_(rewrite_opts.override_model),
+      reasoning_override_model_(rewrite_opts.reasoning_override_model),
+      reasoning_model_suffix_(rewrite_opts.reasoning_model_suffix),
+      reasoning_effort_max_(rewrite_opts.reasoning_effort_max),
+      max_json_doc_bytes_(max_json_document_bytes) {
+  const bool alloc_ok =
+      (parser_.allocate(max_json_document_bytes) == simdjson::SUCCESS) &&
+      (doc_.allocate(max_json_document_bytes) == simdjson::SUCCESS);
+  if (alloc_ok) {
+    alignas(64) std::array<std::uint8_t, 2 + simdjson::SIMDJSON_PADDING> warmup{};
+    warmup[0] = static_cast<std::uint8_t>('{');
+    warmup[1] = static_cast<std::uint8_t>('}');
+    simdjson::dom::element d;
+    parser_ready_ =
+        (parser_.parse_into_document(doc_, warmup.data(), 2, false).get(d) ==
+         simdjson::SUCCESS);
+  }
+}
+
+TransformResult OpenAiRequestRewriteHook::on_request_body(
+    std::span<const std::byte> request_body,
+    core::SessionArena& /*session_arena*/,
+    core::ChunkArena& chunk_arena) noexcept {
+  try {
+    const std::string_view raw_sv(
+        reinterpret_cast<const char*>(request_body.data()), request_body.size());
+    // Zero-parse, zero-copy fast path for ordinary non-thinking requests when
+    // no unconditional override_model is configured.
+    if (override_model_.empty() &&
+        raw_sv.find("reasoning_effort") == std::string_view::npos) {
+      return TransformResult{request_body, false, true, {}};
+    }
+    if (!parser_ready_ || raw_sv.size() > max_json_doc_bytes_) {
+      return TransformResult{request_body, false, true, {}};
+    }
+
+    const std::uint8_t* padded = stage_padded_in_arena(raw_sv, chunk_arena);
+    simdjson::dom::element root;
+    if (parser_.parse_into_document(doc_, padded, raw_sv.size(), false)
+                .get(root) != simdjson::SUCCESS ||
+        root.type() != simdjson::dom::element_type::OBJECT) {
+      return TransformResult{request_body, false, true, {}};
+    }
+
+    const ResolvedRequestMapping mapped = resolve_openai_request_mapping(
+        root,
+        override_model_,
+        reasoning_override_model_,
+        reasoning_model_suffix_,
+        reasoning_effort_max_,
+        chunk_arena);
+    if (!mapped.model_changed && !mapped.effort_changed) {
+      return TransformResult{request_body, false, true, {}};
+    }
+
+    ArenaJsonWriter out(chunk_arena, std::max<std::size_t>(1024, raw_sv.size() + 128));
+    out.append_char('{');
+    bool first = true;
+    bool wrote_model = false;
+    for (auto field : simdjson::dom::object(root)) {
+      if (!first) {
+        out.append_char(',');
+      }
+      first = false;
+      out.append_escaped_string(field.key);
+      out.append_char(':');
+      if (field.key == "model" && mapped.model_changed) {
+        out.append_escaped_string(mapped.model);
+        wrote_model = true;
+      } else if (field.key == "reasoning_effort" && mapped.effort_changed) {
+        out.append_escaped_string(mapped.reasoning_effort);
+      } else {
+        write_dom_element(field.value, out);
+        if (field.key == "model") {
+          wrote_model = true;
+        }
+      }
+    }
+    if (mapped.model_changed && !wrote_model) {
+      if (!first) {
+        out.append_char(',');
+      }
+      out.append_raw("\"model\":");
+      out.append_escaped_string(mapped.model);
+    }
+    out.append_char('}');
+    return TransformResult{out.as_byte_span(), true, true, {}};
+  } catch (const std::bad_alloc&) {
+    return TransformResult{{}, false, false, "chunk_arena_bad_alloc"};
+  }
+}
 
 void XmlToolTagInterceptFsm::configure_nonce(std::array<char, 4> hex_nonce) noexcept {
   static constexpr std::string_view kOpenPre = "<lexw_call_";
@@ -163,10 +346,15 @@ void XmlToolTagInterceptFsm::configure_nonce(std::array<char, 4> hex_nonce) noex
 
 PromptToolShimHook::PromptToolShimHook(std::array<char, 4> session_hex_nonce,
                                        std::size_t max_json_document_bytes,
-                                       bool emit_non_stream_as_sse)
+                                       bool emit_non_stream_as_sse,
+                                       OpenAiRequestRewriteOptions rewrite_opts)
     : nonce_(session_hex_nonce),
       max_json_doc_bytes_(max_json_document_bytes),
       emit_non_stream_as_sse_(emit_non_stream_as_sse),
+      override_model_(rewrite_opts.override_model),
+      reasoning_override_model_(rewrite_opts.reasoning_override_model),
+      reasoning_model_suffix_(rewrite_opts.reasoning_model_suffix),
+      reasoning_effort_max_(rewrite_opts.reasoning_effort_max),
       payload_capture_buf_(XmlToolTagInterceptFsm::kMaxToolPayloadBytes, '\0') {
   fsm_.configure_nonce(nonce_);
 
@@ -266,9 +454,18 @@ TransformResult PromptToolShimHook::on_request_body(
       }
     }
 
+    const ResolvedRequestMapping mapped = resolve_openai_request_mapping(
+        root,
+        override_model_,
+        reasoning_override_model_,
+        reasoning_model_suffix_,
+        reasoning_effort_max_,
+        chunk_arena);
+
     ArenaJsonWriter out(chunk_arena, std::max<std::size_t>(4096, raw_sv.size() + 1024));
     out.append_char('{');
     bool first_top = true;
+    bool wrote_model = false;
 
     for (auto field : simdjson::dom::object(root)) {
       if (field.key == "tools" || field.key == "tool_choice" ||
@@ -281,7 +478,25 @@ TransformResult PromptToolShimHook::on_request_body(
       first_top = false;
       out.append_escaped_string(field.key);
       out.append_char(':');
-      write_dom_element(field.value, out);
+      if (field.key == "model" && mapped.model_changed) {
+        out.append_escaped_string(mapped.model);
+        wrote_model = true;
+      } else if (field.key == "reasoning_effort" && mapped.effort_changed) {
+        out.append_escaped_string(mapped.reasoning_effort);
+      } else {
+        write_dom_element(field.value, out);
+        if (field.key == "model") {
+          wrote_model = true;
+        }
+      }
+    }
+    if (mapped.model_changed && !wrote_model) {
+      if (!first_top) {
+        out.append_char(',');
+      }
+      first_top = false;
+      out.append_raw("\"model\":");
+      out.append_escaped_string(mapped.model);
     }
 
     if (!first_top) {
@@ -420,6 +635,36 @@ TransformResult PromptToolShimHook::on_request_body(
   } catch (const std::bad_alloc&) {
     return TransformResult{{}, false, false, "chunk_arena_bad_alloc"};
   }
+}
+
+void PromptToolShimHook::emit_openai_reasoning_chunk(
+    std::string_view chunk_id,
+    std::string_view model_name,
+    std::string_view reasoning_content,
+    std::string_view reasoning,
+    ArenaJsonWriter& out) noexcept {
+  if (reasoning_content.empty() && reasoning.empty()) {
+    return;
+  }
+  out.append_raw("data: {\"id\":");
+  out.append_escaped_string(chunk_id);
+  out.append_raw(",\"object\":\"chat.completion.chunk\",\"model\":");
+  out.append_escaped_string(model_name);
+  out.append_raw(",\"choices\":[{\"index\":0,\"delta\":{");
+  bool first = true;
+  if (!reasoning_content.empty()) {
+    out.append_raw("\"reasoning_content\":");
+    out.append_escaped_string(reasoning_content);
+    first = false;
+  }
+  if (!reasoning.empty()) {
+    if (!first) {
+      out.append_char(',');
+    }
+    out.append_raw("\"reasoning\":");
+    out.append_escaped_string(reasoning);
+  }
+  out.append_raw("},\"finish_reason\":null}]}\n\n");
 }
 
 void PromptToolShimHook::emit_openai_text_chunk(
@@ -680,19 +925,42 @@ void PromptToolShimHook::process_sse_line(
   }
 
   simdjson::dom::element c0 = choices.at(0);
+  std::string_view delta_reasoning_content{};
+  const bool has_reasoning_content =
+      (c0["delta"]["reasoning_content"].get_string().get(delta_reasoning_content) ==
+           simdjson::SUCCESS &&
+       !delta_reasoning_content.empty());
+  std::string_view delta_reasoning{};
+  const bool has_reasoning =
+      (c0["delta"]["reasoning"].get_string().get(delta_reasoning) ==
+           simdjson::SUCCESS &&
+       !delta_reasoning.empty());
+
   std::string_view delta_content{};
   const bool has_content =
       (c0["delta"]["content"].get_string().get(delta_content) == simdjson::SUCCESS &&
        !delta_content.empty());
 
-  if (has_content) {
-    feed_content_text(chunk_id, model_name, delta_content, chunk_arena, out);
-  }
-
   std::string_view finish_reason{};
   const bool has_finish =
       (c0["finish_reason"].get_string().get(finish_reason) == simdjson::SUCCESS &&
        !finish_reason.empty());
+
+  if (!has_content && !has_finish) {
+    out.append_raw("data: ");
+    out.append_raw(payload);
+    out.append_raw("\n\n");
+    return;
+  }
+
+  if (has_reasoning_content || has_reasoning) {
+    emit_openai_reasoning_chunk(
+        chunk_id, model_name, delta_reasoning_content, delta_reasoning, out);
+  }
+
+  if (has_content) {
+    feed_content_text(chunk_id, model_name, delta_content, chunk_arena, out);
+  }
 
   if (has_finish) {
     flush_residual_buffers_as_text(chunk_id, model_name, out);
@@ -718,10 +986,15 @@ void PromptToolShimHook::process_sse_line(
     return;
   }
 
-  if (!has_content) {
-    out.append_raw("data: ");
-    out.append_raw(payload);
-    out.append_raw("\n\n");
+  simdjson::dom::element usage;
+  if (chunk["usage"].get(usage) == simdjson::SUCCESS) {
+    out.append_raw("data: {\"id\":");
+    out.append_escaped_string(chunk_id);
+    out.append_raw(",\"object\":\"chat.completion.chunk\",\"model\":");
+    out.append_escaped_string(model_name);
+    out.append_raw(",\"choices\":[],\"usage\":");
+    write_dom_element(usage, out);
+    out.append_raw("}\n\n");
   }
 }
 
@@ -768,12 +1041,27 @@ TransformResult PromptToolShimHook::finalize_non_stream_json_response(
     const bool has_str_content =
         (choices.at(0)["message"]["content"].get_string().get(content_sv) ==
          simdjson::SUCCESS);
+    std::string_view msg_reasoning_content{};
+    const bool has_msg_reasoning_content =
+        (choices.at(0)["message"]["reasoning_content"]
+             .get_string()
+             .get(msg_reasoning_content) == simdjson::SUCCESS &&
+         !msg_reasoning_content.empty());
+    std::string_view msg_reasoning{};
+    const bool has_msg_reasoning =
+        (choices.at(0)["message"]["reasoning"].get_string().get(msg_reasoning) ==
+             simdjson::SUCCESS &&
+         !msg_reasoning.empty());
 
     // When chained ahead of ProtocolBridgeHook (e.g. Claude Code Anthropic client),
     // convert the non-streaming OpenAI response into synthetic OpenAI SSE frames
     // through feed_content_text() so ProtocolBridgeHook emits valid Anthropic events!
     if (emit_non_stream_as_sse_) {
       ArenaJsonWriter sse_out(chunk_arena, raw_json.size() + 512);
+      if (has_msg_reasoning_content || has_msg_reasoning) {
+        emit_openai_reasoning_chunk(
+            chunk_id, model_name, msg_reasoning_content, msg_reasoning, sse_out);
+      }
       if (has_str_content && !content_sv.empty()) {
         feed_content_text(chunk_id, model_name, content_sv, chunk_arena, sse_out);
       }
@@ -786,7 +1074,13 @@ TransformResult PromptToolShimHook::finalize_non_stream_json_response(
       sse_out.append_escaped_string(model_name);
       sse_out.append_raw(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
       sse_out.append_escaped_string(eff_reason);
-      sse_out.append_raw("}]}\n\ndata: [DONE]\n\n");
+      sse_out.append_raw("}]");
+      simdjson::dom::element usage;
+      if (root["usage"].get(usage) == simdjson::SUCCESS) {
+        sse_out.append_raw(",\"usage\":");
+        write_dom_element(usage, sse_out);
+      }
+      sse_out.append_raw("}\n\ndata: [DONE]\n\n");
       return TransformResult{sse_out.as_byte_span(), true, true, {}};
     }
 
@@ -879,7 +1173,18 @@ TransformResult PromptToolShimHook::finalize_non_stream_json_response(
     if (!first_top) {
       out.append_char(',');
     }
-    out.append_raw("\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+    out.append_raw("\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",");
+    if (has_msg_reasoning_content) {
+      out.append_raw("\"reasoning_content\":");
+      out.append_escaped_string(msg_reasoning_content);
+      out.append_char(',');
+    }
+    if (has_msg_reasoning) {
+      out.append_raw("\"reasoning\":");
+      out.append_escaped_string(msg_reasoning);
+      out.append_char(',');
+    }
+    out.append_raw("\"content\":");
     const std::string_view prose_sv(clean_prose.data(), clean_prose.size());
     if (prose_sv.empty()) {
       out.append_raw("null");

@@ -166,6 +166,10 @@ namespace {
   return false;
 }
 
+[[nodiscard]] bool is_valid_reasoning_effort_max(std::string_view s) noexcept {
+  return s == "low" || s == "medium" || s == "high" || s == "xhigh";
+}
+
 PolicyLoadResult make_err(std::size_t line_no, std::string msg) {
   return PolicyLoadResult{false, line_no, std::move(msg), nullptr};
 }
@@ -182,17 +186,25 @@ const UpstreamEndpointPolicy* RuntimeGatewayPolicy::find_upstream_by_id(
   return nullptr;
 }
 
-const UpstreamEndpointPolicy* RuntimeGatewayPolicy::resolve_upstream_for_agent(
+const AgentRouteBinding* RuntimeGatewayPolicy::resolve_route_for_agent(
     AgentId agent) const noexcept {
   for (const auto& r : routes) {
     if (r.agent == agent) {
-      return find_upstream_by_id(r.default_upstream_id);
+      return &r;
     }
   }
   for (const auto& r : routes) {
     if (r.agent == AgentId::kOpenAiGeneric) {
-      return find_upstream_by_id(r.default_upstream_id);
+      return &r;
     }
+  }
+  return nullptr;
+}
+
+const UpstreamEndpointPolicy* RuntimeGatewayPolicy::resolve_upstream_for_agent(
+    AgentId agent) const noexcept {
+  if (const auto* r = resolve_route_for_agent(agent); r != nullptr) {
+    return find_upstream_by_id(r->default_upstream_id);
   }
   return upstreams.empty() ? nullptr : &upstreams.front();
 }
@@ -406,6 +418,18 @@ PolicyLoadResult parse_gateway_policy_yaml(std::string_view yaml_text,
         route_refs.push_back(RouteLineRef{line_no, std::string(v)});
       } else if (k == "override_model") {
         cur.override_model.assign(v);
+      } else if (k == "reasoning_override_model") {
+        cur.reasoning_override_model.assign(v);
+      } else if (k == "reasoning_model_suffix") {
+        cur.reasoning_model_suffix.assign(v);
+      } else if (k == "reasoning_effort_max") {
+        if (!v.empty() && !is_valid_reasoning_effort_max(v)) {
+          return make_err(
+              line_no,
+              "invalid route reasoning_effort_max (expected low|medium|high|xhigh): " +
+                  std::string(v));
+        }
+        cur.reasoning_effort_max.assign(v);
       } else {
         return make_err(line_no, "unknown route key: " + std::string(k));
       }
