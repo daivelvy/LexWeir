@@ -1,0 +1,69 @@
+---
+name: lexweir-issue-worker
+description: Claim one open 'ready' GitHub Issue in LexWeir, implement it in an isolated git worktree with Red-Green ablation and full guard verification, update docs/subsystems, and open a PR.
+---
+
+# LexWeir Issue Worker
+
+Execute one asynchronous daytime development task for LexWeir in an isolated `git worktree`.
+
+## Mandatory Pre-Read
+
+Before editing any file, read:
+1. `AGENTS.md`
+2. `LESSONS.md`
+3. `docs/subsystems/README.md` (and the owning subsystem doc for the claimed issue)
+4. `docs/code-standards.md` and `docs/contributors.md`
+
+## Workflow
+
+### 1. Claim an Issue and Create an Isolated Worktree
+Run the deterministic claim script from the repository root:
+
+```bash
+bash scripts/agent/claim_issue.sh
+```
+
+- Pass `--issue <num>` to claim a specific issue, or `--dry-run` to preview without mutating labels or worktrees.
+- If no open `ready` issue exists, report that the queue is empty and stop.
+- All subsequent reads, edits, builds, tests, and commits MUST happen inside the printed `WORKTREE_PATH`. Never edit files in the main checkout.
+
+### 2. Inspect Scope and Stop-Lines
+Read the claimed issue card (`gh issue view <num>`) and verify:
+- Does implementing this issue require touching a Maintainer Stop-Line (`vcpkg.json`, `CMakeLists.txt` compiler/sanitizer flags, `.github/workflows/`, `tests/guards/`, new outbound network endpoints/telemetry, weakening `web_session_sidecar` / `@confidential` `fail_closed` fences, or reversing `docs/code-standards.md` boundaries)?
+- Does cross-layer work depend on an unlocked shared `.hpp` header that is not yet merged on `main`?
+
+If either blocker applies, do **not** bypass it: comment on the issue explaining the blocker, add `needs-human-review`, and stop.
+
+### 3. Implement and Keep Runtime Docs Synchronized
+- Follow `L0 -> L4` acyclic physical layering (`src/core/` -> `src/pipeline/` & `src/policy/` -> `src/audit/` -> `src/net/` -> `src/cli/`).
+- Every component `.cpp` (except `src/cli/main.cpp`) must `#include` its own `.hpp` first.
+- No Boost, no `<regex>`, no namespace-scope/static eager `RE2`, no mutexes/condition variables in `src/core/`, `src/pipeline/`, `src/net/`, and no I/O headers in `src/pipeline/`.
+- Update the target runtime contract under `docs/subsystems/*.md` in the same PR (never create `docs/rfcs/`).
+
+### 4. Red-Green Ablation and Mandatory Verification
+1. Temporarily break the guarded logic on purpose, run the new/relevant test, and capture the real behavioral `FAIL` output (a compile error or skipped test does not count).
+2. Restore the fix and confirm `PASS`.
+3. Run the full verification loop inside `WORKTREE_PATH`:
+
+```bash
+bash tests/guards/ablation_verify.sh
+cmake -S . -B build-guards -DLEXWEIR_GUARDS_ONLY=ON
+cmake --build build-guards
+ctest --test-dir build-guards --output-on-failure
+```
+
+### 5. Push and Open Pull Request
+- Commit cleanly on the feature branch and push to `origin`.
+- Open a PR using `.github/pull_request_template.md` with all 6 required evidences:
+  1. Semantic change description + `Closes #<num>`
+  2. Exact Break-It-On-Purpose (Red-Green) mutation and captured `FAIL` -> `PASS` output
+  3. Full `ablation_verify.sh` and `ctest` output
+  4. Explicit Unverified List (never silently omit untested macOS/TTY/upstream paths)
+  5. Synchronized `docs/subsystems/*.md` path
+  6. Note that final merge awaits SHA-locked review (`gh pr merge --match-head-commit <sha>`)
+
+## Hard Prohibitions
+- Never merge your own PR or push directly to `main`.
+- Never work on two issues in the same working tree.
+- Never weaken guard budgets or silence failing tests to get green CI.
