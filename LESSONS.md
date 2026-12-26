@@ -70,6 +70,17 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Assert leading-`'-'` `--proxy` and symlink plugin directories fail closed in `plugin_manager_test.cpp`; assert uppercase `AUTHORIZATION` header replacement and chained Claude Code non-streaming JSON -> `tool_use` conversion in `gateway_e2e_test.cpp`.
 - `Seen 1×` (2026-12-25)
 
+### Disable TTY `ICANON | ECHO` for long cookie pastes on macOS, default `strict_model` to `false` for `gemini-web2api-go v4.37.0`, and purge SQLite `/admin/api/proxies` on `--clear-proxy`
+
+- **Why & Evidence**: Real-device macOS integration of `L4 gemini-web` (`src/cli/plugin_manager.cpp`) surfaced three UX and runtime traps:
+  1. macOS TTY canonical mode (`ICANON`) caps line input at `MAX_CANON = 1024` bytes and echoes plaintext into scrollback, causing 3.5KB+ Google cookie pastes in `lexweir plugin login gemini-web` to truncate and hang; an RAII `TermiosRawLineGuard` (`ICANON | ECHO` cleared, 65536-byte cap) plus `--clipboard` (`pipe` + `FD_CLOEXEC` + `posix_spawn` `/usr/bin/pbpaste`) fixes interactive input.
+  2. `gemini-web2api-go v4.37.0` with `"strict_model": true` misclassified Gemini Web `20261218+` model labels (`"Neon High"` / `"Helium"`) as `model_downgraded`, returning HTTP `429` and locking accounts for 5 hours; defaulting `"strict_model": false` while preserving any saved boolean value avoids false lockouts.
+  3. Switching from a proxy to TUN virtual-NIC direct mode left stale proxy rows in the sidecar's SQLite `proxies` table; `--clear-proxy` must overwrite `config.json` `"proxy": ""` and iterate `GET /admin/api/proxies` -> `DELETE /admin/api/proxies/<id>`.
+- **How to Test**:
+  - Assert default `"strict_model": false` and preservation of explicit `"strict_model": true` in `tests/cli/plugin_manager_test.cpp` (`StrictModelDefaultsFalseAndPreservesExplicitTrue`).
+  - Assert mutually exclusive `--proxy` + `--clear-proxy` returns exit code `2`, `clear_proxy = true` clears `"proxy": ""` and issues `GET /admin/api/proxies` + `DELETE /admin/api/proxies/<id>` against a loopback stub sidecar, and a >4096-byte cookie (`OSID` + `__Secure-1PSID`) imports without 1024-byte truncation.
+- `Seen 1×` (2026-12-25)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*
