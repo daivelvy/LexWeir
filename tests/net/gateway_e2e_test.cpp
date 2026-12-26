@@ -7,6 +7,7 @@
 #include <simdjson.h>
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <fcntl.h>
 #include <string>
@@ -688,6 +689,110 @@ TEST(GatewayE2ETest,
     EXPECT_TRUE(body.find("\"type\":\"tool_use\"") != std::string::npos);
     EXPECT_TRUE(body.find("\"stop_reason\":\"tool_use\"") != std::string::npos);
   }
+}
+
+TEST(GatewayE2ETest, DecouplesKeepAliveIdleTimeoutFromSlowUpstreamThinkingStream) {
+  using namespace lexweir::net;
+  using namespace lexweir::policy;
+
+  static constexpr std::string_view kNativePolicyYaml = R"(
+listen:
+  host: 127.0.0.1
+  port: 3425
+  workers: 4
+upstreams:
+  - id: local_gemini_web
+    host: 127.0.0.1
+    port: 4982
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: web_session_sidecar
+    auth_mode: none
+routes:
+  - agent: zcode
+    default_upstream: local_gemini_web
+)";
+
+  auto loaded = parse_gateway_policy_yaml(kNativePolicyYaml, 1);
+  ASSERT_TRUE(loaded.ok);
+  RcuGatewayPolicyManager policy_mgr(loaded.policy);
+
+  int upstream_pair[2]{-1, -1};
+  int client_pair[2]{-1, -1};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, upstream_pair), 0);
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, client_pair), 0);
+
+  std::thread upstream([&]() {
+    configure_stream_fd_nonblocking_nosigpipe(upstream_pair[1]);
+    HttpRequestParser rp;
+    std::array<std::byte, 4096> buf{};
+    while (!rp.message_complete()) {
+      const auto r = read_some_raw_fd(upstream_pair[1], buf, 5000);
+      if (r.status != StreamIoStatus::kOk) {
+        break;
+      }
+      (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+    }
+    // Simulate a slow thinking model exceeding keepalive_idle_timeout_ms (80ms)
+    // while staying well within io_timeout_ms (2000ms).
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const std::string sse =
+        "data: {\"id\":\"cmpl-think\",\"choices\":[{\"delta\":{\"content\":\"slow_thinking_ok\"}}]}\n\n"
+        "data: [DONE]\n\n";
+    const std::string resp =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Connection: keep-alive\r\n\r\n" +
+        chunk_frame(sse) + "0\r\n\r\n";
+    (void)send_all(upstream_pair[1], resp);
+    ::close(upstream_pair[1]);
+  });
+
+  std::uint16_t st = 0;
+  std::string body;
+  StreamIoStatus eof_status = StreamIoStatus::kTimeout;
+  std::int64_t idle_elapsed_ms = -1;
+  std::thread client([&]() {
+    configure_stream_fd_nonblocking_nosigpipe(client_pair[0]);
+    static constexpr std::string_view kReqBody =
+        R"({"model":"gemini-4-neon","stream":true,"messages":[{"role":"user","content":"think"}]})";
+    const std::string req =
+        "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+        "Host: 127.0.0.1:3425\r\n"
+        "Connection: keep-alive\r\n"
+        "Content-Length: " +
+        std::to_string(kReqBody.size()) + "\r\n\r\n" + std::string(kReqBody);
+    (void)send_all(client_pair[0], req);
+    body = read_full_http_response_body(client_pair[0], &st);
+
+    // Stay idle on the Keep-Alive socket; gateway should reclaim it near keepalive_idle_timeout_ms (80ms).
+    const auto idle_start = std::chrono::steady_clock::now();
+    std::array<std::byte, 64> eof_buf{};
+    eof_status = read_some_raw_fd(client_pair[0], eof_buf, 3000).status;
+    idle_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - idle_start)
+                          .count();
+    ::close(client_pair[0]);
+  });
+
+  GatewayServer gateway(policy_mgr, {}, /*io_timeout_ms=*/2000, /*keepalive_idle_timeout_ms=*/80);
+  UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return upstream_pair[0]; });
+  lexweir::core::SessionArena sa;
+  lexweir::core::ChunkArena ca;
+  gateway.serve_client_connection(client_pair[1], pool, sa, ca);
+  ::close(client_pair[1]);
+
+  client.join();
+  upstream.join();
+
+  EXPECT_EQ(st, 200);
+  EXPECT_TRUE(body.find("slow_thinking_ok") != std::string::npos);
+  EXPECT_EQ(eof_status, StreamIoStatus::kEof);
+  EXPECT_TRUE(idle_elapsed_ms >= 0 && idle_elapsed_ms < 800)
+      << "expected idle keep-alive reclaim < 800ms, got " << idle_elapsed_ms << "ms";
 }
 
 int main() {

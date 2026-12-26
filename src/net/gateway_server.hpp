@@ -33,7 +33,8 @@ class GatewayServer {
  public:
   explicit GatewayServer(policy::RcuGatewayPolicyManager& policy_mgr,
                          UpstreamPool::DialCallback custom_dialer = {},
-                         int io_timeout_ms = 180000);
+                         int io_timeout_ms = 180000,
+                         int keepalive_idle_timeout_ms = 15000);
 
   GatewayServer(const GatewayServer&) = delete;
   GatewayServer& operator=(const GatewayServer&) = delete;
@@ -68,6 +69,7 @@ class GatewayServer {
   policy::RcuGatewayPolicyManager& policy_mgr_;
   UpstreamPool::DialCallback custom_dialer_;
   int io_timeout_ms_;
+  int keepalive_idle_timeout_ms_;
 
   std::atomic<int> listen_fd_{-1};
   std::string active_listen_host_{"127.0.0.1"};

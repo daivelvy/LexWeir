@@ -81,6 +81,17 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Assert mutually exclusive `--proxy` + `--clear-proxy` returns exit code `2`, `clear_proxy = true` clears `"proxy": ""` and issues `GET /admin/api/proxies` + `DELETE /admin/api/proxies/<id>` against a loopback stub sidecar, and a >4096-byte cookie (`OSID` + `__Secure-1PSID`) imports without 1024-byte truncation.
 - `Seen 1×` (2026-12-25)
 
+### Decouple downstream Keep-Alive idle timeouts from upstream SSE timeouts, drain TTY multi-line paste bursts with `poll(25ms)`, and purge offline SQLite proxy rows via a temporary sidecar
+
+- **Why & Evidence**: Real-device Electron/ADE and Firefox/macOS dogfooding surfaced three subtle runtime traps across `L3` and `L4` (`src/net/gateway_server.cpp`, `src/cli/plugin_manager.cpp`):
+  1. Sharing a single `180s` `io_timeout_ms` for both downstream Keep-Alive request-header reads and slow upstream thinking-model SSE streams allowed idle Electron Keep-Alive connections to pin Shared-Nothing worker threads for 3 minutes; decoupling `keepalive_idle_timeout_ms` (`15s`) from `io_timeout_ms` (`180s`) reclaims idle sockets promptly without cutting off slow reasoning streams.
+  2. Exiting POSIX raw-TTY cookie reads on the first `\n`/`\r` caused multi-line Firefox `Cookie` headers and `Copy as cURL` pastes to leak trailing lines back into `zsh` as shell commands; draining subsequent bytes with `poll(..., 25ms)` (capped at `65536B`) and normalizing via `normalize_gemini_web_cookie_input()` keeps the shell clean while supporting `POST /admin/api/cookies/sync` (with `404`/`405` fallback).
+  3. Running `lexweir plugin install gemini-web --clear-proxy` while the sidecar was stopped cleared `config.json` but left stale rows inside `data/gemini.db`; spawning a short-lived `ManagedSidecarSupervisor` when `data/gemini.db` exists purges `/admin/api/proxies` cleanly before stopping.
+- **How to Test**:
+  - Assert `GatewayServer(..., io_timeout_ms=2000, keepalive_idle_timeout_ms=80)` serves a `200ms` delayed upstream stream with `200 OK` and reclaims the idle Keep-Alive socket in `< 800ms` (`tests/net/gateway_e2e_test.cpp`).
+  - Assert Firefox multi-line Cookie + `curl`/`curl.exe` normalization, `POST /admin/api/cookies/sync` + `404`/`405` fallback, `read_raw_multiline_paste_from_fd` multi-line drain + `65536B` cap, and offline `install --clear-proxy` temporary sidecar purge (`tests/cli/plugin_manager_test.cpp`).
+- `Seen 1×` (2026-12-26)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*

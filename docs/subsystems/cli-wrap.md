@@ -8,7 +8,7 @@
 ## 1. `lexweir serve` Daemon Mode (ZCode Desktop & Multi-Agent ADEs)
 
 `lexweir serve [-c config/policy.gemini-web.yaml] [--port 3425] [--sidecar 127.0.0.1:4982]` runs the persistent loopback gateway:
-- Loads `policy.yaml` into `RcuGatewayPolicyManager` (defaulting to `127.0.0.1:3425` -> `local_gemini_web` on `127.0.0.1:4982/v1` with `tool_mode: xml_shim` when `-c` is omitted).
+- Loads `policy.yaml` into `RcuGatewayPolicyManager` (defaulting to `127.0.0.1:3425` with `workers: 4` -> `local_gemini_web` on `127.0.0.1:4982/v1` using `tool_mode: native` for the managed `gemini-web` plugin, or `tool_mode: xml_shim` when an external `--sidecar` is specified, whenever `-c` is omitted).
 - Reloads `policy.yaml` off-thread on `SIGHUP` (`TestBrokenFileIsKept`) and shuts down cleanly on `SIGINT` / `SIGTERM`.
 - Point `ZCode Desktop` (`~/.zcode/v2/config.json`) to `127.0.0.1:3425/agent/zcode/v1` and `Claude Code` to `127.0.0.1:3425/agent/claude`.
 
