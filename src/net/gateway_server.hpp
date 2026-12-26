@@ -19,6 +19,7 @@ struct GatewayMetricsSnapshot {
   std::uint64_t protocol_bridged_requests{0};
   std::uint64_t xml_shimmed_tool_calls{0};
   std::uint64_t policy_blocked_requests{0};
+  std::uint64_t policy_audited_requests{0};
   std::uint64_t upstream_502_errors{0};
   std::uint64_t total_ttft_us{0};
   std::uint64_t total_streamed_bytes{0};
@@ -69,6 +70,9 @@ class GatewayServer {
   UpstreamPool::DialCallback custom_dialer_;
   int io_timeout_ms_;
 
+  std::uint64_t nonce_k0_{0};
+  std::uint64_t nonce_k1_{0};
+
   std::atomic<int> listen_fd_{-1};
   std::string active_listen_host_{"127.0.0.1"};
   std::uint16_t bound_port_{0};
@@ -80,6 +84,7 @@ class GatewayServer {
   std::atomic<std::uint64_t> bridged_requests_{0};
   std::atomic<std::uint64_t> shimmed_tool_calls_{0};
   std::atomic<std::uint64_t> blocked_requests_{0};
+  std::atomic<std::uint64_t> policy_audited_requests_{0};
   std::atomic<std::uint64_t> upstream_502_errors_{0};
   std::atomic<std::uint64_t> total_ttft_us_{0};
   std::atomic<std::uint64_t> total_streamed_bytes_{0};

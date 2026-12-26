@@ -67,6 +67,7 @@ struct RouteDecision {
   bool allowed{true};
   std::uint16_t reject_http_status{0};
   std::string_view reject_code{};
+  bool audit_logged_confidential{false};
   AgentId agent{AgentId::kUnknown};
   WireProto ingress_proto{WireProto::kOpenAiChat};
   WireProto egress_proto{WireProto::kOpenAiChat};
@@ -100,8 +101,8 @@ struct RouteDecision {
     std::string_view listen_host,
     std::span<const IncomingHeaderView> headers) noexcept;
 
-// Detects @confidential tags or high-risk private key / production env blocks
-// that must never enter a non-ZDR web_session_sidecar upstream.
+// Detects comment-scoped @confidential tags or high-risk private key / production
+// env blocks that must never enter a non-ZDR web_session_sidecar upstream.
 [[nodiscard]] bool payload_contains_confidential_marker(
     std::string_view request_body) noexcept;
 
@@ -113,12 +114,14 @@ struct RouteDecision {
 
 // Evaluates /agent/<id>/... prefix routing + native endpoint fallback, preserves
 // query strings (?alt=sse) verbatim, enforces loopback DNS-rebinding checks,
-// and blocks @confidential payloads from targeting kWebSessionSidecar.
+// and blocks (or audits when audit_only is true) confidential payloads targeting
+// kWebSessionSidecar.
 [[nodiscard]] RouteDecision evaluate_agent_route(
     std::string_view listen_host,
     std::string_view raw_request_target,
     std::span<const IncomingHeaderView> headers,
     std::string_view request_body,
-    const UpstreamEndpointPolicy& target_upstream);
+    const UpstreamEndpointPolicy& target_upstream,
+    bool audit_only = false);
 
 }  // namespace lexweir::policy

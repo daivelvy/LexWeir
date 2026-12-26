@@ -129,25 +129,59 @@ TEST(AgentRouterTest, BlocksConfidentialCodeAndPrivateKeysFromWebSessionSidecar)
   const std::array<IncomingHeaderView, 1> hdrs = {
       IncomingHeaderView{"Host", "127.0.0.1:3425"},
   };
+  const auto sidecar = make_gemini_web_sidecar();
 
-  const auto blocked_conf = evaluate_agent_route(
+  const std::array<std::string_view, 8> kBlockedPayloads = {
+      R"({"messages":[{"role":"user","content":"// @confidential\nfloat CalcCritDamage();"}]})",
+      R"({"messages":[{"role":"user","content":"/* @confidential */\nint secret();"}]})",
+      R"({"messages":[{"role":"user","content":"# @confidential\nSECRET = 1"}]})",
+      R"({"messages":[{"role":"user","content":"-- @confidential\nSELECT * FROM vault;"}]})",
+      R"({"messages":[{"role":"user","content":"<!-- @confidential -->\n<cfg/>"}]})",
+      R"({"messages":[{"role":"user","content":"/* header\n * @confidential\n */\nint x;"}]})",
+      R"({"messages":[{"role":"user","content":"-----BEGIN OPENSSH PRIVATE KEY-----"}]})",
+      R"({"messages":[{"role":"user","content":"Check .env.prod before deploy"}]})",
+  };
+
+  for (std::string_view payload : kBlockedPayloads) {
+    const auto dec = evaluate_agent_route(
+        "127.0.0.1",
+        "/agent/zcode/v1/chat/completions",
+        hdrs,
+        payload,
+        sidecar);
+    EXPECT_FALSE(dec.allowed) << "Expected confidential payload to be blocked: " << payload;
+    EXPECT_EQ(dec.reject_http_status, 400);
+    EXPECT_EQ(dec.reject_code, "confidential_blocked_on_web_sidecar");
+    EXPECT_FALSE(dec.audit_logged_confidential);
+  }
+
+  // Markdown/prose discussions of @confidential MUST NOT be false-positive blocked.
+  const std::array<std::string_view, 2> kAllowedProsePayloads = {
+      R"({"messages":[{"role":"user","content":"Review `@confidential` stop-line rules in docs"}]})",
+      R"({"messages":[{"role":"user","content":"We are discussing @confidential policy semantics"}]})",
+  };
+  for (std::string_view payload : kAllowedProsePayloads) {
+    const auto dec = evaluate_agent_route(
+        "127.0.0.1",
+        "/agent/zcode/v1/chat/completions",
+        hdrs,
+        payload,
+        sidecar);
+    EXPECT_TRUE(dec.allowed) << "Prose payload was falsely blocked: " << payload;
+    EXPECT_FALSE(dec.audit_logged_confidential);
+  }
+
+  // audit_only=true allows confidential payloads through while marking audit_logged_confidential.
+  const auto audited = evaluate_agent_route(
       "127.0.0.1",
       "/agent/zcode/v1/chat/completions",
       hdrs,
       R"({"messages":[{"role":"user","content":"// @confidential\nfloat CalcCritDamage();"}]})",
-      make_gemini_web_sidecar());
-  EXPECT_FALSE(blocked_conf.allowed);
-  EXPECT_EQ(blocked_conf.reject_http_status, 403);
-  EXPECT_EQ(blocked_conf.reject_code, "confidential_blocked_on_web_sidecar");
-
-  const auto blocked_pem = evaluate_agent_route(
-      "127.0.0.1",
-      "/agent/zcode/v1/chat/completions",
-      hdrs,
-      R"({"messages":[{"role":"user","content":"-----BEGIN OPENSSH PRIVATE KEY-----"}]})",
-      make_gemini_web_sidecar());
-  EXPECT_FALSE(blocked_pem.allowed);
-  EXPECT_EQ(blocked_pem.reject_http_status, 403);
+      sidecar,
+      /*audit_only=*/true);
+  EXPECT_TRUE(audited.allowed);
+  EXPECT_TRUE(audited.audit_logged_confidential);
+  EXPECT_EQ(audited.reject_http_status, 0);
 }
 
 TEST(AgentRouterTest, BlocksLoopbackDnsRebindingAndCrossOriginBrowserRequests) {

@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
   }
 
   // ---------------------------------------------------------------------------
-  // Mode 1: `lexweir serve [-c <policy.yaml>] [--port <p>] [--sidecar <h:p>]`
+  // Mode 1: `lexweir serve [-c <policy.yaml>] [--port <p>] [--sidecar <h:p>] [--audit-only]`
   // ---------------------------------------------------------------------------
   if (argc >= 2 && std::string_view(argv[1]) == "serve") {
     std::string config_path;
@@ -147,6 +147,7 @@ int main(int argc, char** argv) {
     std::string sidecar_host = "127.0.0.1";
     std::uint16_t sidecar_port = 4982;
     bool explicit_external_sidecar = false;
+    bool cli_audit_only = false;
 
     for (int i = 2; i < argc; ++i) {
       const std::string_view arg(argv[i]);
@@ -163,6 +164,8 @@ int main(int argc, char** argv) {
           return 2;
         }
         explicit_external_sidecar = true;
+      } else if (arg == "--audit-only") {
+        cli_audit_only = true;
       }
     }
 
@@ -193,6 +196,9 @@ int main(int argc, char** argv) {
     const std::string plugin_dir = lexweir::cli::resolve_gemini_web_plugin_dir();
     auto mutable_initial =
         std::make_shared<lexweir::policy::RuntimeGatewayPolicy>(*loaded.policy);
+    if (cli_audit_only) {
+      mutable_initial->audit_only = true;
+    }
     std::string plugin_err;
     if (!lexweir::cli::bind_managed_plugin_tokens_to_policy(
             plugin_dir, sidecar_port, *mutable_initial, plugin_err)) {
@@ -250,6 +256,9 @@ int main(int argc, char** argv) {
 
     const auto binder = [&](lexweir::policy::RuntimeGatewayPolicy& next_pol,
                             std::string& err_out) {
+      if (cli_audit_only) {
+        next_pol.audit_only = true;
+      }
       return lexweir::cli::bind_managed_plugin_tokens_to_policy(
           plugin_dir, sidecar_port, next_pol, err_out);
     };
@@ -293,16 +302,17 @@ int main(int argc, char** argv) {
     const auto m = server.metrics_snapshot();
     std::fprintf(
         stderr,
-        "[lexweir serve] stopped cleanly (requests=%llu bridged=%llu shimmed_tools=%llu blocked=%llu)\n",
+        "[lexweir serve] stopped cleanly (requests=%llu bridged=%llu shimmed_tools=%llu blocked=%llu audited=%llu)\n",
         static_cast<unsigned long long>(m.total_requests),
         static_cast<unsigned long long>(m.protocol_bridged_requests),
         static_cast<unsigned long long>(m.xml_shimmed_tool_calls),
-        static_cast<unsigned long long>(m.policy_blocked_requests));
+        static_cast<unsigned long long>(m.policy_blocked_requests),
+        static_cast<unsigned long long>(m.policy_audited_requests));
     return 0;
   }
 
   // ---------------------------------------------------------------------------
-  // Mode 2: `lexweir wrap [-c <policy.yaml>] [--sidecar <h:p>] -- <cmd> [args]`
+  // Mode 2: `lexweir wrap [-c <policy.yaml>] [--sidecar <h:p>] [--audit-only] -- <cmd> [args]`
   // ---------------------------------------------------------------------------
   if (argc >= 2 && std::string_view(argv[1]) == "wrap") {
     std::string config_path;
@@ -310,6 +320,7 @@ int main(int argc, char** argv) {
     std::string sidecar_host = "127.0.0.1";
     std::uint16_t sidecar_port = 4982;
     bool explicit_external_sidecar = false;
+    bool cli_audit_only = false;
     std::string explicit_agent;
     int cmd_start = -1;
 
@@ -334,6 +345,8 @@ int main(int argc, char** argv) {
         explicit_external_sidecar = true;
       } else if (arg == "--agent" && i + 1 < argc) {
         explicit_agent = argv[++i];
+      } else if (arg == "--audit-only") {
+        cli_audit_only = true;
       } else if (!arg.empty() && arg.front() != '-') {
         cmd_start = i;
         break;
@@ -370,6 +383,9 @@ int main(int argc, char** argv) {
     const std::string plugin_dir = lexweir::cli::resolve_gemini_web_plugin_dir();
     auto mutable_initial =
         std::make_shared<lexweir::policy::RuntimeGatewayPolicy>(*loaded.policy);
+    if (cli_audit_only) {
+      mutable_initial->audit_only = true;
+    }
     std::string plugin_err;
     if (!lexweir::cli::bind_managed_plugin_tokens_to_policy(
             plugin_dir, sidecar_port, *mutable_initial, plugin_err)) {
@@ -431,8 +447,8 @@ int main(int argc, char** argv) {
       "  lexweir plugin install gemini-web [--proxy <proxy_url> | --clear-proxy] [--from-file <tar.gz|bin>]\n"
       "  lexweir plugin login   gemini-web [--clipboard | --cookie-file <file>] [--authuser 0..9] [--proxy <proxy_url> | --clear-proxy]\n"
       "  lexweir plugin status  [gemini-web]\n"
-      "  lexweir serve [-c <policy.yaml>] [--port 3425] [--sidecar 127.0.0.1:4982]\n"
-      "  lexweir wrap  [-c <policy.yaml>] [--sidecar 127.0.0.1:4982] -- <agent-cmd> [args...]\n"
+      "  lexweir serve [-c <policy.yaml>] [--port 3425] [--sidecar 127.0.0.1:4982] [--audit-only]\n"
+      "  lexweir wrap  [-c <policy.yaml>] [--sidecar 127.0.0.1:4982] [--audit-only] -- <agent-cmd> [args...]\n"
       "  lexweir --version");
   return 0;
 }

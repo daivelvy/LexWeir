@@ -550,6 +550,209 @@ TEST(PromptToolShimTest, NonStreamJsonReasoningAndUsagePreservedWhenRewritingToo
   }
 }
 
+TEST(PromptToolShimTest, DrainsPostToolHallucinationPreservesParallelCallsAndZeroHeap) {
+  using namespace lexweir::pipeline;
+
+  // Streaming SSE: two whitespace-separated parallel tool calls followed by
+  // hallucinated <lexw_result_...> and self-talk across multiple frames.
+  static constexpr std::string_view kParallelHallucinationSse =
+      "data: {\"id\":\"c4\",\"model\":\"gemini-web\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Checking files.\\n<lexw_call_a7f2>{\\\"name\\\":\\\"read_file\\\",\\\"arguments\\\":{\\\"path\\\":\\\"a.cpp\\\"}}</lexw_call_a7f2>\\n  <lexw_call_a7f2>{\\\"name\\\":\\\"read_file\\\",\\\"arguments\\\":{\\\"path\\\":\\\"b.cpp\\\"}}</lexw_call_a7f2>\\n<lexw_result_a7f2 id=\\\"call_1\\\">fake</lexw_result_a7f2> Wait - I should NOT fabricate!\"},\"finish_reason\":null}]}\n\n"
+      "data: {\"id\":\"c4\",\"model\":\"gemini-web\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"More hallucinated prose after tool close.\"},\"finish_reason\":null}]}\n\n"
+      "data: {\"id\":\"c4\",\"model\":\"gemini-web\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+      "data: [DONE]\n\n";
+
+  lexweir::core::SessionArena sa;
+  lexweir::core::ChunkArena ca;
+  PromptToolShimHook shim({'a', '7', 'f', '2'});
+
+  constexpr std::array<std::size_t, 5> kSteps = {4096, 1, 7, 13, 17};
+  for (std::size_t step : kSteps) {
+    shim.reset_stream_state();
+    std::string raw_out;
+
+    {
+      ScopedZeroHeapCheck zero_heap;
+      for (std::size_t pos = 0; pos < kParallelHallucinationSse.size(); pos += step) {
+        const std::size_t n = std::min(step, kParallelHallucinationSse.size() - pos);
+        const auto r =
+            shim.on_response_chunk(as_bytes(kParallelHallucinationSse.substr(pos, n)), sa, ca);
+        ASSERT_TRUE(r.ok);
+        if (!r.output_bytes.empty()) {
+          g_track_heap = false;
+          raw_out.append(reinterpret_cast<const char*>(r.output_bytes.data()), r.output_bytes.size());
+          g_track_heap = true;
+        }
+        ca.reset_chunk();
+      }
+      const auto tail = shim.on_response_end(sa, ca);
+      ASSERT_TRUE(tail.ok);
+      if (!tail.output_bytes.empty()) {
+        g_track_heap = false;
+        raw_out.append(reinterpret_cast<const char*>(tail.output_bytes.data()), tail.output_bytes.size());
+        g_track_heap = true;
+      }
+      ca.reset_chunk();
+
+      EXPECT_EQ(zero_heap.count(), 0u)
+          << "Post-tool drain leaked global heap allocations at chunk step=" << step;
+    }
+
+    simdjson::dom::parser parser;
+    std::string assembled_text;
+    std::vector<std::string> tool_names;
+    std::vector<std::string> tool_args;
+    std::string finish_reason;
+
+    std::size_t cur = 0;
+    while (cur < raw_out.size()) {
+      const std::size_t nl = raw_out.find('\n', cur);
+      const std::string_view line = (nl == std::string::npos)
+                                        ? std::string_view(raw_out).substr(cur)
+                                        : std::string_view(raw_out).substr(cur, nl - cur);
+      cur = (nl == std::string::npos) ? raw_out.size() : (nl + 1);
+      if (line.rfind("data: ", 0) != 0 || line == "data: [DONE]") {
+        continue;
+      }
+      const std::string_view jline = line.substr(6);
+      simdjson::dom::element ev;
+      ASSERT_EQ(parser.parse(jline.data(), jline.size()).get(ev), simdjson::SUCCESS);
+      simdjson::dom::element c0 = ev["choices"].at(0);
+
+      std::string_view txt{};
+      if (c0["delta"]["content"].get_string().get(txt) == simdjson::SUCCESS) {
+        assembled_text.append(txt);
+      }
+      simdjson::dom::array tcs;
+      if (c0["delta"]["tool_calls"].get_array().get(tcs) == simdjson::SUCCESS) {
+        for (simdjson::dom::element tc : tcs) {
+          std::string_view tn{}, ta{};
+          (void)tc["function"]["name"].get_string().get(tn);
+          (void)tc["function"]["arguments"].get_string().get(ta);
+          tool_names.emplace_back(tn);
+          tool_args.emplace_back(ta);
+        }
+      }
+      std::string_view fr{};
+      if (c0["finish_reason"].get_string().get(fr) == simdjson::SUCCESS && !fr.empty()) {
+        finish_reason.assign(fr);
+      }
+    }
+
+    EXPECT_EQ(assembled_text, "Checking files.\n");
+    ASSERT_EQ(tool_names.size(), 2u);
+    EXPECT_EQ(tool_names[0], "read_file");
+    EXPECT_EQ(tool_args[0], "{\"path\":\"a.cpp\"}");
+    EXPECT_EQ(tool_names[1], "read_file");
+    EXPECT_EQ(tool_args[1], "{\"path\":\"b.cpp\"}");
+    EXPECT_TRUE(assembled_text.find("lexw_result") == std::string::npos);
+    EXPECT_TRUE(assembled_text.find("fabricate") == std::string::npos);
+    EXPECT_TRUE(assembled_text.find("hallucinated") == std::string::npos);
+    EXPECT_EQ(finish_reason, "tool_calls");
+  }
+
+  // Non-streaming JSON: parallel calls preserved and trailing hallucination drained.
+  {
+    static constexpr std::string_view kNonStreamHallucination =
+        "{\"id\":\"c5\",\"object\":\"chat.completion\",\"model\":\"gemini-web\","
+        "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+        "\"content\":\"Running.\\n<lexw_call_a7f2>{\\\"name\\\":\\\"bash\\\",\\\"arguments\\\":{\\\"cmd\\\":\\\"ls\\\"}}</lexw_call_a7f2>\\n"
+        "<lexw_call_a7f2>{\\\"name\\\":\\\"bash\\\",\\\"arguments\\\":{\\\"cmd\\\":\\\"pwd\\\"}}</lexw_call_a7f2>\\n"
+        "<lexw_result_a7f2 id=\\\"call_1\\\">fake</lexw_result_a7f2> Wait - I should NOT fabricate!\"},"
+        "\"finish_reason\":\"stop\"}]}";
+    shim.reset_stream_state();
+    const auto r1 = shim.on_response_chunk(as_bytes(kNonStreamHallucination), sa, ca);
+    ASSERT_TRUE(r1.ok);
+    ca.reset_chunk();
+    const auto r2 = shim.on_response_end(sa, ca);
+    ASSERT_TRUE(r2.ok);
+    const std::string json_out = as_string(r2.output_bytes);
+    ca.reset_chunk();
+
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    ASSERT_EQ(parser.parse(json_out).get(doc), simdjson::SUCCESS);
+    std::string_view msg_content{};
+    ASSERT_EQ(doc["choices"].at(0)["message"]["content"].get_string().get(msg_content),
+              simdjson::SUCCESS);
+    EXPECT_EQ(msg_content, "Running.\n");
+    simdjson::dom::array tcs;
+    ASSERT_EQ(doc["choices"].at(0)["message"]["tool_calls"].get_array().get(tcs),
+              simdjson::SUCCESS);
+    ASSERT_EQ(tcs.size(), 2u);
+    std::string_view fr{};
+    ASSERT_EQ(doc["choices"].at(0)["finish_reason"].get_string().get(fr), simdjson::SUCCESS);
+    EXPECT_EQ(fr, "tool_calls");
+  }
+}
+
+TEST(PromptToolShimTest, DerivesSessionStableSipHashNonceAcrossTurnsAndKeys) {
+  using namespace lexweir::pipeline;
+
+  constexpr std::uint64_t k0 = 0x0706050403020100ULL;
+  constexpr std::uint64_t k1 = 0x0f0e0d0c0b0a0908ULL;
+
+  static constexpr std::string_view kTurn1 = R"({
+    "model": "gemini-web",
+    "messages": [
+      {"role": "system", "content": "You are a coding assistant."},
+      {"role": "user", "content": "Inspect src/policy/agent_router.cpp"}
+    ]
+  })";
+  static constexpr std::string_view kTurn2 = R"({
+    "model": "gemini-web",
+    "messages": [
+      {"role": "system", "content": "You are a coding assistant."},
+      {"role": "user", "content": "Inspect src/policy/agent_router.cpp"},
+      {"role": "assistant", "content": "Reading file.", "tool_calls": [{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{}"}}]},
+      {"role": "tool", "tool_call_id": "call_1", "content": "file contents"}
+    ]
+  })";
+  static constexpr std::string_view kTurn3 = R"({
+    "model": "gemini-web",
+    "messages": [
+      {"role": "system", "content": "You are a coding assistant."},
+      {"role": "user", "content": "Inspect src/policy/agent_router.cpp"},
+      {"role": "assistant", "content": "Reading file."},
+      {"role": "tool", "tool_call_id": "call_1", "content": "file contents"},
+      {"role": "user", "content": "Now check tests/policy/agent_router_test.cpp"}
+    ]
+  })";
+  static constexpr std::string_view kOtherSession = R"({
+    "model": "gemini-web",
+    "messages": [
+      {"role": "system", "content": "You are a coding assistant."},
+      {"role": "user", "content": "Refactor src/core/arena.cpp"}
+    ]
+  })";
+
+  std::array<char, 4> n1{};
+  std::array<char, 4> n2{};
+  std::array<char, 4> n3{};
+  std::array<char, 4> n_other{};
+  std::array<char, 4> n_diff_key{};
+  {
+    ScopedZeroHeapCheck zero_heap;
+    n1 = derive_session_tool_nonce(k0, k1, kTurn1);
+    n2 = derive_session_tool_nonce(k0, k1, kTurn2);
+    n3 = derive_session_tool_nonce(k0, k1, kTurn3);
+    n_other = derive_session_tool_nonce(k0, k1, kOtherSession);
+    n_diff_key = derive_session_tool_nonce(k0 ^ 0x123456789abcdef0ULL, k1, kTurn1);
+    EXPECT_EQ(zero_heap.count(), 0u);
+  }
+
+  auto is_lower_hex = [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+  };
+  for (char c : n1) {
+    EXPECT_TRUE(is_lower_hex(c));
+  }
+
+  EXPECT_EQ(std::string_view(n1.data(), 4), std::string_view(n2.data(), 4));
+  EXPECT_EQ(std::string_view(n1.data(), 4), std::string_view(n3.data(), 4));
+  EXPECT_TRUE(std::string_view(n1.data(), 4) != std::string_view(n_other.data(), 4));
+  EXPECT_TRUE(std::string_view(n1.data(), 4) != std::string_view(n_diff_key.data(), 4));
+}
+
 int main() {
   return lexweir::guards::harness::run_all_tests();
 }
