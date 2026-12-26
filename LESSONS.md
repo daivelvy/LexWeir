@@ -81,6 +81,13 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Assert mutually exclusive `--proxy` + `--clear-proxy` returns exit code `2`, `clear_proxy = true` clears `"proxy": ""` and issues `GET /admin/api/proxies` + `DELETE /admin/api/proxies/<id>` against a loopback stub sidecar, and a >4096-byte cookie (`OSID` + `__Secure-1PSID`) imports without 1024-byte truncation.
 - `Seen 1×` (2026-12-25)
 
+### Never use `IFS=$'\t'` for nullable fields in shell `read` loops, and isolate loop input on a dedicated FD (`read -u 3`)
+
+- **Why & Evidence**: During live nightly audit of PR #23 via `scripts/agent/review_prep.sh`, `print(f"{num}\t{sha}\t{','.join(hits)}\t{title}")` emitted two adjacent tabs (`\t\t`) whenever a PR touched zero Maintainer Stop-Line files. Because POSIX / Bash `read` classifies `\t` as **IFS whitespace**, adjacent tabs collapsed into one delimiter, shifting `PR_TITLE` into `STOP_HITS`, blanking `title` to `""`, and splitting comma-containing PR titles into bogus `stop_line_hits` entries in `pr-<num>-summary.json`. In addition, iterating `while read ... <<< "$PENDING_LIST"` on FD 0 allowed child commands inside the loop to consume remaining pending PR lines from `stdin`, and passing full `gh pr list` JSON on `sys.argv` risked macOS `ARG_MAX` (`E2BIG`) failures.
+- **How to Test**:
+  - Delimit structured shell-loop records with a non-whitespace character (`\x1f`, `IFS=$'\x1f'`), iterate over FD 3 (`while IFS=$'\x1f' read -r -u 3 ...; do ... done 3<<< "$PENDING_LIST"`) while binding `</dev/null` on child commands, pass large JSON payloads via environment variables, and run `bash scripts/agent/review_prep_test.sh` (asserting empty `STOP_HITS` + comma-containing title + child `stdin` drain across multiple PRs).
+- `Seen 1×` (2026-12-26)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*

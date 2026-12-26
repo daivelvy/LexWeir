@@ -60,11 +60,11 @@ else
   PRS_JSON="$(gh pr list --state open --limit 50 --json number,title,isDraft,headRefOid,headRefName,comments,files)"
 fi
 
-PENDING_LIST="$(python3 - "$FORCE" "$PRS_JSON" <<'PY'
-import json, re, sys
+PENDING_LIST="$(PRS_JSON="$PRS_JSON" python3 - "$FORCE" <<'PY'
+import json, os, re, sys
 
 force = sys.argv[1] == "1"
-prs = json.loads(sys.argv[2])
+prs = json.loads(os.environ["PRS_JSON"])
 stop_patterns = [
     re.compile(r"^vcpkg\.json$"),
     re.compile(r"(^|/)CMakeLists\.txt$"),
@@ -73,8 +73,9 @@ stop_patterns = [
     re.compile(r"^docs/rfcs/"),
     re.compile(r"^docs/code-standards\.md$"),
 ]
+sep = "\x1f"
 
-for pr in sorted(prs, key=lambda x: int(x["number"])): 
+for pr in sorted(prs, key=lambda x: int(x["number"])):
     if pr.get("isDraft"):
         continue
     num = int(pr["number"])
@@ -86,8 +87,14 @@ for pr in sorted(prs, key=lambda x: int(x["number"])):
         continue
     files = [f.get("path", "") for f in (pr.get("files") or [])]
     hits = [p for p in files if any(pat.search(p) for pat in stop_patterns)]
-    title = (pr.get("title") or "").replace("\t", " ").replace("\n", " ")
-    print(f"{num}\t{sha}\t{','.join(hits)}\t{title}")
+    title = (
+        (pr.get("title") or "")
+        .replace("\x1f", " ")
+        .replace("\t", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+    print(f"{num}{sep}{sha}{sep}{','.join(hits)}{sep}{title}")
 PY
 )"
 
@@ -98,24 +105,24 @@ if [[ -z "$PENDING_LIST" ]]; then
 fi
 
 COUNT=0
-while IFS=$'\t' read -r PR_NUM HEAD_SHA STOP_HITS PR_TITLE; do
+while IFS=$'\x1f' read -r -u 3 PR_NUM HEAD_SHA STOP_HITS PR_TITLE; do
   [[ -z "$PR_NUM" ]] && continue
   COUNT=$((COUNT + 1))
 
   WT_DIR="/tmp/lexweir-review-wt-pr-${PR_NUM}-$$"
   ACTIVE_WT="$WT_DIR"
-  git fetch origin "pull/${PR_NUM}/head" >/dev/null 2>&1
-  git worktree add --detach "$WT_DIR" FETCH_HEAD >/dev/null 2>&1
+  git fetch origin "pull/${PR_NUM}/head" </dev/null >/dev/null 2>&1
+  git worktree add --detach "$WT_DIR" FETCH_HEAD </dev/null >/dev/null 2>&1
 
   ABLATION_LOG="${OUT_DIR}/pr-${PR_NUM}-ablation.log"
   CTEST_LOG="${OUT_DIR}/pr-${PR_NUM}-ctest.log"
   SUMMARY_JSON="${OUT_DIR}/pr-${PR_NUM}-summary.json"
 
   set +e
-  (cd "$WT_DIR" && bash tests/guards/ablation_verify.sh) >"$ABLATION_LOG" 2>&1
+  (cd "$WT_DIR" && bash tests/guards/ablation_verify.sh </dev/null) >"$ABLATION_LOG" 2>&1
   ABLATION_RC=$?
 
-  (cd "$WT_DIR" && cmake -S . -B build-guards -DLEXWEIR_GUARDS_ONLY=ON && cmake --build build-guards && ctest --test-dir build-guards --output-on-failure) >"$CTEST_LOG" 2>&1
+  (cd "$WT_DIR" && cmake -S . -B build-guards -DLEXWEIR_GUARDS_ONLY=ON </dev/null && cmake --build build-guards </dev/null && ctest --test-dir build-guards --output-on-failure </dev/null) >"$CTEST_LOG" 2>&1
   CTEST_RC=$?
   set -e
 
@@ -140,6 +147,6 @@ with open(out_path, "w", encoding="utf-8") as f:
 PY
 
   echo "PR=#${PR_NUM} SHA=${HEAD_SHA} ABLATION_RC=${ABLATION_RC} CTEST_RC=${CTEST_RC} STOP_HITS=${STOP_HITS:-none} SUMMARY=${SUMMARY_JSON}"
-done <<< "$PENDING_LIST"
+done 3<<< "$PENDING_LIST"
 
 echo "PENDING_PRS=${COUNT}"
