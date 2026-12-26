@@ -10,17 +10,19 @@ LexWeir isolates browser session mechanics (`__Secure-1PSID` / `__Secure-1PSIDTS
 
 Because text-only web chat endpoints lack deterministic native Function Calling across model tiers, `PromptToolShimHook` (`ToolMode::kXmlShim`) transparently bridges tool schemas and XML tags inside `L1A` memory.
 
-## 2. Nonce-Guarded Request Rewriting & Multi-Part Content Extraction
+## 2. Nonce-Guarded Request Rewriting, Multi-Part Content Extraction & Reasoning Mapping
 
 - Generates a per-session 4-hex nonce (`<lexw_call_xxxx>` / `</lexw_call_xxxx>` / `<lexw_result_xxxx>`) so repository source files or untrusted web text containing static XML tags cannot spoof tool invocations.
 - Extracts text from both plain string `"..."` and OpenAI multi-part content arrays (`[{"type":"text","text":"..."}]`) across `system`, `assistant`, and `tool` messages so ZCode's multi-part prompts never lose context.
 - Compiles `tools` schemas into a compact system instruction suffix, folds prior `assistant.tool_calls` and `role: "tool"` turns into plain-text nonce blocks, and strips top-level `tools`, `tool_choice`, and `parallel_tool_calls`.
+- Applies `OpenAiRequestRewriteOptions` (`override_model`, `reasoning_override_model`, `reasoning_model_suffix`, `reasoning_effort_max`) in both `PromptToolShimHook` (`tool_mode: xml_shim`) and `OpenAiRequestRewriteHook` (same-protocol `tool_mode: native`). When `override_model` is empty and a request has no `reasoning_effort`, `OpenAiRequestRewriteHook` takes a zero-parse, zero-copy fast path.
 
-## 3. Dual-Mode Response Handling (SSE Streaming & Non-Streaming JSON)
+## 3. Dual-Mode Response Handling (SSE Streaming, Non-Streaming JSON & Reasoning Stream Preservation)
 
 - **Auto-Detected SSE Streaming (`ResponseFormat::kSse`, `XmlToolTagInterceptFsm`)**:
   - **`kStreamingText` & `kMatchingOpenTag`**: Holds at most 15 bytes in `hold_buf_` when `<` appears at a chunk boundary. Any mismatch (such as C++ `#include <iostream>` or `std::vector<std::pair<int, std::string>>`) immediately flushes the held prefix verbatim with zero dropped characters.
   - **`kCapturingToolPayload` (64KB cap)**: Accumulates bytes until `</lexw_call_xxxx>`, validates `"name"` and `"arguments"` via pre-allocated `simdjson`, and emits OpenAI `delta.tool_calls` frames (which chain directly into `ProtocolBridgeHook` for `Claude Code`). Malformed JSON or `>64KB` payloads downgrade safely to plain text.
+  - **Lossless Reasoning & Usage Forwarding (0 Steady-State Heap Allocs)**: Preserves `delta.reasoning_content` and `delta.reasoning` in order via `emit_openai_reasoning_chunk` (allocated solely in `ChunkArena`) even when an upstream chunk combines reasoning with `delta.content` or `finish_reason`, and preserves `usage` (including `completion_tokens_details.reasoning_tokens`) across both finish and inline-usage chunks.
   - **EOF Flush & `finish_reason` Override**: Flushes any truncated prefix on stream EOF and rewrites `"finish_reason": "stop"` to `"tool_calls"` whenever `emitted_tool_calls > 0`.
 - **Non-Streaming JSON (`ResponseFormat::kNonStreamJson`, e.g. ZCode `Test model` Probe)**:
-  - When the first non-whitespace byte of a `200 OK` response is `{`, buffers up to `max_json_document_bytes` and either forwards plain chat completions verbatim or rewrites embedded `<lexw_call_xxxx>` blocks inside `choices[0].message.content` into `choices[0].message.tool_calls` with `"finish_reason": "tool_calls"`.
+  - When the first non-whitespace byte of a `200 OK` response is `{`, buffers up to `max_json_document_bytes` and either forwards plain chat completions verbatim or rewrites embedded `<lexw_call_xxxx>` blocks inside `choices[0].message.content` into `choices[0].message.tool_calls` with `"finish_reason": "tool_calls"`, preserving `choices[0].message.reasoning_content`, `choices[0].message.reasoning`, and top-level `usage` (including `completion_tokens_details.reasoning_tokens`) in both direct JSON and synthetic-SSE (`emit_non_stream_as_sse`) modes.

@@ -88,6 +88,15 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Delimit structured shell-loop records with a non-whitespace character (`\x1f`, `IFS=$'\x1f'`), iterate over FD 3 (`while IFS=$'\x1f' read -r -u 3 ...; do ... done 3<<< "$PENDING_LIST"`) while binding `</dev/null` on child commands, pass large JSON payloads via environment variables, and run `bash scripts/agent/review_prep_test.sh` (asserting empty `STOP_HITS` + comma-containing title + child `stdin` drain across multiple PRs).
 - `Seen 1×` (2026-12-26)
 
+### Apply route model/`reasoning_effort` mapping on same-protocol OpenAI routes and preserve `reasoning_content`/`reasoning` + `usage` inside `PromptToolShimHook`
+
+- **Why & Evidence**: When ZCode sent `reasoning_effort: "xhigh"` over same-protocol `OpenAI Chat -> OpenAI Chat` routes (`tool_mode: native` or `xml_shim`), two silent regressions occurred:
+  1. `GatewayServer` only forwarded `override_model` to `ProtocolBridgeHook` (cross-protocol), completely ignoring `override_model` and `reasoning_effort` normalization on same-protocol `OpenAI -> OpenAI` routes (and missing `default` route fallback).
+  2. `PromptToolShimHook` dropped `delta.reasoning_content` / `delta.reasoning` whenever an SSE frame also carried `delta.content` or `finish_reason`, dropped `usage` on content-only frames, and dropped `message.reasoning_content` / `message.reasoning` when rewriting non-streaming JSON responses to attach `tool_calls` (or converting non-streaming JSON to synthetic SSE). In addition, built-in `gemini-web2api-go` `v4.37.0` (`web_channel`) does not support extended `xhigh` thinking overrides, requiring explicit route-level mapping (`reasoning_override_model`, `reasoning_model_suffix`, `reasoning_effort_max`) for external `processSession`-capable Web2API upstreams.
+- **How to Test**:
+  - Assert `OpenAiRequestRewriteHook` maps `xhigh -> high` + `@think=high` / `-thinking` while keeping plain requests on a zero-copy fast path, and assert `PromptToolShimHook` preserves `reasoning_content`, `reasoning`, `tool_calls`, and `usage.completion_tokens_details.reasoning_tokens` across SSE (with `ScopedZeroHeapCheck == 0`) and non-streaming JSON in `tests/pipeline/tool_prompt_shim_test.cpp` and `tests/net/gateway_e2e_test.cpp`.
+- `Seen 1×` (2026-12-26)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*

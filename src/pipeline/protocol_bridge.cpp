@@ -937,10 +937,14 @@ void ProtocolBridgeHook::process_openai_sse_line(
     simdjson::dom::element delta;
     if (choice["delta"].get(delta) == simdjson::SUCCESS &&
         delta.type() == simdjson::dom::element_type::OBJECT) {
-      // 1. Thinking / reasoning_content delta
+      // 1. Thinking / reasoning_content (or reasoning) delta
       std::string_view reasoning{};
-      if (delta["reasoning_content"].get_string().get(reasoning) == simdjson::SUCCESS &&
-          !reasoning.empty()) {
+      const bool has_reasoning =
+          (delta["reasoning_content"].get_string().get(reasoning) == simdjson::SUCCESS &&
+           !reasoning.empty()) ||
+          (delta["reasoning"].get_string().get(reasoning) == simdjson::SUCCESS &&
+           !reasoning.empty());
+      if (has_reasoning) {
         if (oai_to_anth_.active_kind != OpenAiToAnthropicStreamFsm::BlockKind::kThinking) {
           close_active_anthropic_block(out);
           oai_to_anth_.active_block_idx = oai_to_anth_.next_block_idx++;

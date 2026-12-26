@@ -14,13 +14,54 @@
 - **Gemini CLI**: `/agent/gemini/v1beta/models/{m}:streamGenerateContent?alt=sse` (`kGeminiGenerate`).
 - **Query String Invariant**: Query strings (such as `?alt=sse` and `?beta=true`) are preserved byte-for-byte when joining `UpstreamEndpointPolicy::base_path_prefix` with the stripped subpath.
 
-## 2. Atomic `SIGHUP` RCU Hot-Reload (`TestBrokenFileIsKept`)
+## 2. Atomic `SIGHUP` RCU Hot-Reload (`TestBrokenFileIsKept`) & Reasoning Route Mapping
 
 `parse_gateway_policy_yaml` and `RcuGatewayPolicyManager::reload_from_yaml` parse `policy.yaml` (`listen`, `upstreams`, `routes`) off-thread and enforce strict enum and referential integrity checks:
 
 - Every `routes[].default_upstream` must match an existing `upstreams[].id`.
-- On any syntax error, out-of-range port, invalid enum (`protocol`, `tool_mode`, `trust_tier`, `auth_mode`), or dangling upstream reference, `reload_from_yaml` reports the exact 1-indexed `error_line` and **preserves the previous immutable `RuntimeGatewayPolicy` snapshot**.
+- `RuntimeGatewayPolicy::resolve_route_for_agent(agent)` resolves the exact `AgentRouteBinding` (falling back to `agent: default` / `kOpenAiGeneric`) so both upstream selection and request-side model/reasoning rewrites apply consistently across `tool_mode: native` and `tool_mode: xml_shim`.
+- Optional per-route reasoning & model mapping fields (`routes[]`):
+  - `override_model`: Unconditionally overrides request `model` (applies to both cross-protocol and same-protocol `OpenAI Chat -> OpenAI Chat` routes).
+  - `reasoning_override_model`: Overrides `model` **only** when the request carries an active `reasoning_effort` (non-empty and not `none`/`off`/`disabled`), taking precedence over `override_model` (e.g. `gemini-3.1-pro-thinking`).
+  - `reasoning_model_suffix`: Appends a suffix to the effective `model` (if not already present) **only** when active `reasoning_effort` is present (e.g. `@think=high` or `-thinking`).
+  - `reasoning_effort_max` (`low | medium | high | xhigh`): Clamps higher client efforts (such as ZCode's `xhigh`) down to the upstream's supported ceiling (e.g. `high`) without downgrading lower efforts (`medium`) or mutating non-thinking requests.
+- On any syntax error, out-of-range port, invalid enum (`protocol`, `tool_mode`, `trust_tier`, `auth_mode`, `reasoning_effort_max`), or dangling upstream reference, `reload_from_yaml` reports the exact 1-indexed `error_line` and **preserves the previous immutable `RuntimeGatewayPolicy` snapshot**.
 - In-flight SSE streams retain their `std::shared_ptr<const RuntimeGatewayPolicy>` until stream completion with zero data-plane mutexes.
+
+### Example: Built-in `gemini-web` vs. External High-Thinking Web2API Upstream
+
+```yaml
+upstreams:
+  # Built-in gemini-web2api-go v4.37.0 (web_channel; standard model names, XML tool shim)
+  - id: local_gemini_web
+    plugin: gemini-web
+    host: 127.0.0.1
+    port: 4982
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: xml_shim
+    trust_tier: web_session_sidecar
+    auth_mode: replace
+
+  # External compatible Web2API supporting processSession High thinking (@think=high / reasoning_effort: high)
+  - id: external_web2api_high
+    host: 127.0.0.1
+    port: 8888
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: web_session_sidecar
+    auth_mode: replace
+
+routes:
+  - agent: zcode
+    default_upstream: external_web2api_high
+    override_model: gemini-3.1-pro
+    reasoning_model_suffix: "@think=high"
+    reasoning_effort_max: high
+```
 
 ## 3. Security Fences (`fail_closed`)
 

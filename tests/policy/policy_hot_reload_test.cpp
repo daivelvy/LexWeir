@@ -141,6 +141,64 @@ routes:
   EXPECT_EQ(in_flight_snapshot->resolve_upstream_for_agent(AgentId::kZCode)->id, "local_gemini_web");
 }
 
+TEST(PolicyHotReload, ParsesAndValidatesReasoningRouteMappingFields) {
+  using namespace lexweir::policy;
+  static constexpr std::string_view kValidReasoningYaml = R"(
+upstreams:
+  - id: external_web2api
+    host: 127.0.0.1
+    port: 8888
+    tls: false
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: web_session_sidecar
+    auth_mode: replace
+routes:
+  - agent: zcode
+    default_upstream: external_web2api
+    override_model: gemini-3.1-pro
+    reasoning_model_suffix: "@think=high"
+    reasoning_effort_max: high
+  - agent: default
+    default_upstream: external_web2api
+    reasoning_override_model: gemini-3.1-pro-thinking
+    reasoning_effort_max: high
+)";
+
+  const auto res = parse_gateway_policy_yaml(kValidReasoningYaml, 1);
+  ASSERT_TRUE(res.ok) << res.error_message;
+  ASSERT_TRUE(res.policy != nullptr);
+
+  const auto* zcode_route = res.policy->resolve_route_for_agent(AgentId::kZCode);
+  ASSERT_TRUE(zcode_route != nullptr);
+  EXPECT_EQ(zcode_route->override_model, "gemini-3.1-pro");
+  EXPECT_EQ(zcode_route->reasoning_model_suffix, "@think=high");
+  EXPECT_EQ(zcode_route->reasoning_effort_max, "high");
+
+  // Unlisted agent falls back to default route binding
+  const auto* codex_route = res.policy->resolve_route_for_agent(AgentId::kCodexCli);
+  ASSERT_TRUE(codex_route != nullptr);
+  EXPECT_EQ(codex_route->reasoning_override_model, "gemini-3.1-pro-thinking");
+  EXPECT_EQ(codex_route->reasoning_effort_max, "high");
+
+  // Invalid reasoning_effort_max fails with exact line diagnostic
+  static constexpr std::string_view kBadEffortYaml = R"(
+upstreams:
+  - id: external_web2api
+    host: 127.0.0.1
+    port: 8888
+    tls: false
+routes:
+  - agent: zcode
+    default_upstream: external_web2api
+    reasoning_effort_max: ultra_mega
+)";
+  const auto bad = parse_gateway_policy_yaml(kBadEffortYaml, 2);
+  EXPECT_FALSE(bad.ok);
+  EXPECT_TRUE(bad.error_line > 0u);
+  EXPECT_TRUE(bad.error_message.find("reasoning_effort_max") != std::string::npos);
+}
+
 int main() {
   return lexweir::guards::harness::run_all_tests();
 }

@@ -422,12 +422,16 @@ void GatewayServer::serve_client_connection(
     const policy::RouteDecision route_dec = policy::evaluate_agent_route(
         effective_listen_host, req.target, hdr_views, req.body, *target_up);
 
+    const policy::AgentRouteBinding* route_binding =
+        policy_snap->resolve_route_for_agent(route_dec.agent);
     std::string override_model;
-    for (const auto& rb : policy_snap->routes) {
-      if (rb.agent == route_dec.agent) {
-        override_model = rb.override_model;
-        break;
-      }
+    pipeline::OpenAiRequestRewriteOptions rewrite_opts{};
+    if (route_binding != nullptr) {
+      override_model = route_binding->override_model;
+      rewrite_opts.override_model = route_binding->override_model;
+      rewrite_opts.reasoning_override_model = route_binding->reasoning_override_model;
+      rewrite_opts.reasoning_model_suffix = route_binding->reasoning_model_suffix;
+      rewrite_opts.reasoning_effort_max = route_binding->reasoning_effort_max;
     }
 
     if (!route_dec.allowed) {
@@ -509,12 +513,17 @@ void GatewayServer::serve_client_connection(
     pipeline::PassThroughHook passthrough_hook;
     std::optional<pipeline::ProtocolBridgeHook> bridge_hook;
     std::optional<pipeline::PromptToolShimHook> shim_hook;
+    std::optional<pipeline::OpenAiRequestRewriteHook> rewrite_hook;
     std::optional<ChainedBridgeAndShimHook> chained_hook;
 
     pipeline::PipelineHook* active_hook = &passthrough_hook;
     if (needs_proto_bridge && needs_xml_shim) {
       bridge_hook.emplace(ingress, egress, override_model, dynamic_doc_cap);
-      shim_hook.emplace(generate_random_hex_nonce(), dynamic_doc_cap, /*emit_non_stream_as_sse=*/true);
+      shim_hook.emplace(
+          generate_random_hex_nonce(),
+          dynamic_doc_cap,
+          /*emit_non_stream_as_sse=*/true,
+          rewrite_opts);
       chained_hook.emplace(*bridge_hook, *shim_hook);
       active_hook = &(*chained_hook);
       bridged_requests_.fetch_add(1, std::memory_order_relaxed);
@@ -523,8 +532,18 @@ void GatewayServer::serve_client_connection(
       active_hook = &(*bridge_hook);
       bridged_requests_.fetch_add(1, std::memory_order_relaxed);
     } else if (needs_xml_shim) {
-      shim_hook.emplace(generate_random_hex_nonce(), dynamic_doc_cap, /*emit_non_stream_as_sse=*/false);
+      shim_hook.emplace(
+          generate_random_hex_nonce(),
+          dynamic_doc_cap,
+          /*emit_non_stream_as_sse=*/false,
+          rewrite_opts);
       active_hook = &(*shim_hook);
+    } else if (is_json_post &&
+               ingress == pipeline::IngressProto::kOpenAiChat &&
+               egress == pipeline::EgressProto::kOpenAiChat &&
+               rewrite_opts.has_any_rewrite()) {
+      rewrite_hook.emplace(rewrite_opts, dynamic_doc_cap);
+      active_hook = &(*rewrite_hook);
     }
 
     const ProxyTransactionStats tx = forward_parsed_http_transaction(

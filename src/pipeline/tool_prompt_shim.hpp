@@ -58,6 +58,58 @@ struct XmlToolTagInterceptFsm {
   void configure_nonce(std::array<char, 4> hex_nonce) noexcept;
 };
 
+struct OpenAiRequestRewriteOptions {
+  std::string_view override_model{};
+  std::string_view reasoning_override_model{};
+  std::string_view reasoning_model_suffix{};
+  std::string_view reasoning_effort_max{};
+
+  [[nodiscard]] constexpr bool has_any_rewrite() const noexcept {
+    return !override_model.empty() || !reasoning_override_model.empty() ||
+           !reasoning_model_suffix.empty() || !reasoning_effort_max.empty();
+  }
+};
+
+// Lightweight pure I/O-free L1A PipelineHook for same-protocol OpenAI Chat
+// (`tool_mode: native`) routes that need model override or reasoning_effort
+// normalization/model mapping. Takes a zero-parse, zero-copy fast path for
+// ordinary requests without reasoning_effort when override_model is empty, and
+// passes all response chunks (including reasoning_content / usage) zero-copy.
+class OpenAiRequestRewriteHook final : public PipelineHook {
+ public:
+  explicit OpenAiRequestRewriteHook(
+      OpenAiRequestRewriteOptions rewrite_opts,
+      std::size_t max_json_document_bytes = 256 * 1024);
+
+  [[nodiscard]] TransformResult on_request_body(
+      std::span<const std::byte> request_body,
+      core::SessionArena& session_arena,
+      core::ChunkArena& chunk_arena) noexcept override;
+
+  [[nodiscard]] TransformResult on_response_chunk(
+      std::span<const std::byte> upstream_chunk,
+      core::SessionArena& /*session_arena*/,
+      core::ChunkArena& /*chunk_arena*/) noexcept override {
+    return TransformResult{upstream_chunk, false, true, {}};
+  }
+
+  [[nodiscard]] TransformResult on_response_end(
+      core::SessionArena& /*session_arena*/,
+      core::ChunkArena& /*chunk_arena*/) noexcept override {
+    return TransformResult{{}, false, true, {}};
+  }
+
+ private:
+  std::string override_model_{};
+  std::string reasoning_override_model_{};
+  std::string reasoning_model_suffix_{};
+  std::string reasoning_effort_max_{};
+  std::size_t max_json_doc_bytes_{256 * 1024};
+  simdjson::dom::parser parser_{};
+  simdjson::dom::document doc_{};
+  bool parser_ready_{false};
+};
+
 // Pure I/O-free L1A PipelineHook adding native OpenAI tool_calls capability to
 // text-only Web LLM sidecars (tool_mode: xml_shim). Supports both SSE streaming
 // (`stream: true`) and non-streaming JSON (`stream: false`, e.g. ZCode "Test model")
@@ -67,7 +119,8 @@ class PromptToolShimHook final : public PipelineHook {
   explicit PromptToolShimHook(
       std::array<char, 4> session_hex_nonce = {'a', '7', 'f', '2'},
       std::size_t max_json_document_bytes = 256 * 1024,
-      bool emit_non_stream_as_sse = false);
+      bool emit_non_stream_as_sse = false,
+      OpenAiRequestRewriteOptions rewrite_opts = {});
 
   [[nodiscard]] TransformResult on_request_body(
       std::span<const std::byte> request_body,
@@ -112,6 +165,12 @@ class PromptToolShimHook final : public PipelineHook {
                                       std::string_view model_name,
                                       ArenaJsonWriter& out) noexcept;
 
+  void emit_openai_reasoning_chunk(std::string_view chunk_id,
+                                   std::string_view model_name,
+                                   std::string_view reasoning_content,
+                                   std::string_view reasoning,
+                                   ArenaJsonWriter& out) noexcept;
+
   void emit_openai_text_chunk(std::string_view chunk_id,
                               std::string_view model_name,
                               std::string_view text,
@@ -130,6 +189,10 @@ class PromptToolShimHook final : public PipelineHook {
   std::array<char, 4> nonce_;
   std::size_t max_json_doc_bytes_{256 * 1024};
   bool emit_non_stream_as_sse_{false};
+  std::string override_model_{};
+  std::string reasoning_override_model_{};
+  std::string reasoning_model_suffix_{};
+  std::string reasoning_effort_max_{};
   XmlToolTagInterceptFsm fsm_{};
   // Pre-allocated 64KB tool JSON capture storage so steady-state chunk calls do 0 heap allocs
   std::vector<char> payload_capture_buf_{};
