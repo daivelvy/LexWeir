@@ -2,17 +2,29 @@
 
 LexWeir follows a **pure Magpie multi-contributor / parallel-agent engineering cadence** combined with **John Lakos physical C++20 levelization**. Read this guide before claiming a task card, opening a parallel worktree, or reviewing a Pull Request.
 
+## 0. Non-Negotiable Workflow Discipline (No Ad-Hoc / Free-Form Coding)
+
+Every contributor and Coding Agent MUST strictly follow this end-to-end workflow—bypassing steps or improvising outside the contract is forbidden:
+
+1. **No Issue, No Coding**: Do not start implementing from an ad-hoc prompt without a tracked GitHub Issue created from [`.github/ISSUE_TEMPLATE/agent-task.md`](../.github/ISSUE_TEMPLATE/agent-task.md).
+2. **Standardized Claim & Worktree**: Always claim an Issue and create its isolated worktree via `bash scripts/agent/claim_issue.sh [--issue <num>]` (`../lexweir-issue-<num>`, branch `feat/issue-<num>-<slug>`). Never edit directly on `main` or invent ad-hoc worktree paths/branch names.
+3. **Strict Scope Discipline**: Implement only what the claimed Issue specifies; never refactor unrelated files, expand scope, or weaken guard rules.
+4. **Hard Stop on Maintainer Stop-Lines**: If a task hits any Maintainer Stop-Line in Section 3 without explicit Maintainer authorization, stop immediately, comment the blocker on the Issue, add `needs-human-review`, and wait.
+5. **Full PR & Review Closure**: Do not leave finished work as uncommitted local diffs. Commit, run the full verification loop, push, and open a PR with all 6 required evidences (`Closes #<num>` + synchronized `docs/subsystems/*.md`). Never push directly to `main` or self-merge; merge only after CI + `/lexweir-pr-reviewer` audit via SHA-locked `gh pr merge --match-head-commit <sha>`.
+
 ## 1. Parallel Worktree Isolation (Never Share One Working Tree)
 
 When multiple developers—or multiple Coding Agents (`ZCode`, `Claude Code`, `Codex`, `Gemini CLI`) on one workstation—work concurrently:
 
 1. **One GitHub Issue = One Git Worktree + One Feature Branch**:
    - Never run two concurrent coding sessions inside the same checkout directory (prevents one session from staging or overwriting another session's files).
-   - Pick an Issue labeled `ready`, swap label to `in-progress`, and spawn an isolated worktree from `main`:
+   - Use `scripts/agent/claim_issue.sh` to atomically pick an Issue labeled `ready`, swap label to `in-progress`, and spawn an isolated worktree from `origin/main`:
 
      ```bash
-     gh issue edit <num> --remove-label ready --add-label in-progress
-     git worktree add ../lexweir-issue-<num> -b feat/issue-<num>-short-name main
+     bash scripts/agent/claim_issue.sh [--issue <num>]
+     # Equivalent manual steps:
+     # gh issue edit <num> --remove-label ready --add-label in-progress
+     # git worktree add ../lexweir-issue-<num> -b feat/issue-<num>-short-name origin/main
      ```
 
 2. **Header-First Interface Locking (`L0`–`L4` Decoupling)**:
