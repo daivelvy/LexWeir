@@ -26,6 +26,9 @@
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#if defined(__APPLE__) || defined(__linux__)
+#include <termios.h>
+#endif
 #include <thread>
 #include <unistd.h>
 
@@ -428,6 +431,295 @@ struct LoopbackHttpResponse {
   return ok;
 }
 
+static constexpr std::size_t kMaxCookieInputBytes = 65536;
+
+void trim_cookie_input_inplace(std::string& s) {
+  std::size_t start = 0;
+  while (start < s.size() &&
+         (static_cast<unsigned char>(s[start]) <= 0x20 ||
+          static_cast<unsigned char>(s[start]) == 0x7F)) {
+    ++start;
+  }
+  std::size_t end = s.size();
+  while (end > start &&
+         (static_cast<unsigned char>(s[end - 1]) <= 0x20 ||
+          static_cast<unsigned char>(s[end - 1]) == 0x7F)) {
+    --end;
+  }
+  if (start == 0 && end == s.size()) {
+    return;
+  }
+  std::string trimmed(s.data() + start, end - start);
+  core::secure_zero(s.data(), s.size());
+  s = std::move(trimmed);
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+class TermiosRawLineGuard {
+ public:
+  explicit TermiosRawLineGuard(int fd) noexcept : fd_(fd) {
+    if (::tcgetattr(fd_, &orig_) != 0) {
+      return;
+    }
+    struct termios raw = orig_;
+    raw.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    if (::tcsetattr(fd_, TCSANOW, &raw) == 0) {
+      active_ = true;
+    }
+  }
+
+  TermiosRawLineGuard(const TermiosRawLineGuard&) = delete;
+  TermiosRawLineGuard& operator=(const TermiosRawLineGuard&) = delete;
+
+  ~TermiosRawLineGuard() noexcept {
+    if (active_) {
+      (void)::tcsetattr(fd_, TCSANOW, &orig_);
+    }
+  }
+
+ private:
+  int fd_{-1};
+  struct termios orig_{};
+  bool active_{false};
+};
+#endif
+
+[[nodiscard]] bool read_cookie_from_stdin(std::string& out,
+                                          std::string& error_out) {
+  out.clear();
+#if defined(__APPLE__) || defined(__linux__)
+  if (::isatty(STDIN_FILENO) != 0) {
+    TermiosRawLineGuard guard(STDIN_FILENO);
+    char ch = 0;
+    for (;;) {
+      const ssize_t n = ::read(STDIN_FILENO, &ch, 1);
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        std::fputc('\n', stderr);
+        core::secure_zero(out.data(), out.size());
+        out.clear();
+        error_out = std::string("failed reading cookie from terminal: ") +
+                    std::strerror(errno);
+        return false;
+      }
+      if (n == 0 || ch == '\n' || ch == '\r' || ch == 0x04) {
+        break;
+      }
+      if (ch == 0x03) {
+        std::fputc('\n', stderr);
+        core::secure_zero(out.data(), out.size());
+        out.clear();
+        error_out = "cookie input canceled by user";
+        return false;
+      }
+      if (out.size() >= kMaxCookieInputBytes) {
+        std::fputc('\n', stderr);
+        core::secure_zero(out.data(), out.size());
+        out.clear();
+        error_out = "cookie input exceeds 65536-byte safety limit";
+        return false;
+      }
+      out.push_back(ch);
+    }
+    std::fputc('\n', stderr);
+    trim_cookie_input_inplace(out);
+    return true;
+  }
+#endif
+
+  std::array<char, 4096> buf{};
+  while (std::cin.read(buf.data(), static_cast<std::streamsize>(buf.size())) ||
+         std::cin.gcount() > 0) {
+    const auto n = static_cast<std::size_t>(std::cin.gcount());
+    if (out.size() + n > kMaxCookieInputBytes) {
+      core::secure_zero(buf.data(), buf.size());
+      core::secure_zero(out.data(), out.size());
+      out.clear();
+      error_out = "cookie input exceeds 65536-byte safety limit";
+      return false;
+    }
+    out.append(buf.data(), n);
+  }
+  core::secure_zero(buf.data(), buf.size());
+  trim_cookie_input_inplace(out);
+  return true;
+}
+
+[[nodiscard]] bool read_cookie_from_clipboard(std::string& out,
+                                              std::string& error_out) {
+  out.clear();
+#if defined(__APPLE__)
+  int pipefd[2]{-1, -1};
+  if (::pipe(pipefd) != 0) {
+    error_out = std::string("pipe failed: ") + std::strerror(errno);
+    return false;
+  }
+  (void)::fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+  (void)::fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+
+  posix_spawn_file_actions_t actions;
+  if (posix_spawn_file_actions_init(&actions) != 0) {
+    (void)::close(pipefd[0]);
+    (void)::close(pipefd[1]);
+    error_out = "posix_spawn_file_actions_init failed";
+    return false;
+  }
+
+  int act_rc = posix_spawn_file_actions_addopen(
+      &actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+  if (act_rc == 0) {
+    act_rc = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+  }
+  if (act_rc == 0) {
+    act_rc = posix_spawn_file_actions_addopen(
+        &actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  }
+  if (act_rc == 0) {
+    act_rc = posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+  }
+  if (act_rc == 0) {
+    act_rc = posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+  }
+  if (act_rc != 0) {
+    posix_spawn_file_actions_destroy(&actions);
+    (void)::close(pipefd[0]);
+    (void)::close(pipefd[1]);
+    error_out = "posix_spawn_file_actions setup failed for /usr/bin/pbpaste";
+    return false;
+  }
+
+  char prog[] = "/usr/bin/pbpaste";
+  char* argv_ptrs[] = {prog, nullptr};
+  pid_t pid = -1;
+  const int spawn_rc = ::posix_spawn(
+      &pid, prog, &actions, nullptr, argv_ptrs, environ);
+  posix_spawn_file_actions_destroy(&actions);
+  (void)::close(pipefd[1]);
+
+  if (spawn_rc != 0 || pid <= 0) {
+    (void)::close(pipefd[0]);
+    error_out = std::string("failed to spawn /usr/bin/pbpaste: ") +
+                std::strerror(spawn_rc);
+    return false;
+  }
+
+  std::array<char, 4096> buf{};
+  bool too_large = false;
+  for (;;) {
+    const ssize_t n = ::read(pipefd[0], buf.data(), buf.size());
+    if (n > 0) {
+      const auto un = static_cast<std::size_t>(n);
+      if (out.size() + un > kMaxCookieInputBytes) {
+        too_large = true;
+        break;
+      }
+      out.append(buf.data(), un);
+      continue;
+    }
+    if (n == 0) {
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    break;
+  }
+  core::secure_zero(buf.data(), buf.size());
+  (void)::close(pipefd[0]);
+
+  int wstatus = 0;
+  while (::waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
+  }
+
+  if (too_large) {
+    core::secure_zero(out.data(), out.size());
+    out.clear();
+    error_out = "clipboard cookie exceeds 65536-byte safety limit";
+    return false;
+  }
+  if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+    core::secure_zero(out.data(), out.size());
+    out.clear();
+    error_out = "/usr/bin/pbpaste exited with an error";
+    return false;
+  }
+  trim_cookie_input_inplace(out);
+  return true;
+#else
+  error_out =
+      "--clipboard is only supported on macOS (/usr/bin/pbpaste); "
+      "use --cookie-file <file> or pipe stdin instead";
+  return false;
+#endif
+}
+
+[[nodiscard]] bool is_safe_proxy_id(std::string_view id) noexcept {
+  if (id.empty() || id.size() > 128) {
+    return false;
+  }
+  for (unsigned char c : id) {
+    if (!(std::isalnum(c) || c == '-' || c == '_')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void clear_sidecar_proxies_if_running(std::uint16_t sidecar_port,
+                                      std::string_view admin_token) {
+  const std::uint16_t port = (sidecar_port == 0) ? 4982 : sidecar_port;
+  const auto list_res = loopback_http_request(
+      port, "GET", "/admin/api/proxies", admin_token, {}, 5000);
+  if (!list_res.connected || list_res.status != 200) {
+    return;
+  }
+
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  if (parser.parse(list_res.body).get(doc) != simdjson::SUCCESS) {
+    return;
+  }
+
+  simdjson::dom::array arr;
+  bool has_arr = (doc.get_array().get(arr) == simdjson::SUCCESS);
+  if (!has_arr) {
+    has_arr = (doc["proxies"].get_array().get(arr) == simdjson::SUCCESS) ||
+              (doc["data"].get_array().get(arr) == simdjson::SUCCESS) ||
+              (doc["items"].get_array().get(arr) == simdjson::SUCCESS);
+  }
+  if (!has_arr) {
+    return;
+  }
+
+  for (simdjson::dom::element item : arr) {
+    std::string id_str;
+    std::uint64_t u64 = 0;
+    std::int64_t i64 = 0;
+    std::string_view sv{};
+    if (item["id"].get_uint64().get(u64) == simdjson::SUCCESS) {
+      id_str = std::to_string(u64);
+    } else if (item["id"].get_int64().get(i64) == simdjson::SUCCESS && i64 >= 0) {
+      id_str = std::to_string(i64);
+    } else if (item["id"].get_string().get(sv) == simdjson::SUCCESS) {
+      id_str.assign(sv);
+    }
+    if (!is_safe_proxy_id(id_str)) {
+      continue;
+    }
+    (void)loopback_http_request(
+        port,
+        "DELETE",
+        "/admin/api/proxies/" + id_str,
+        admin_token,
+        {},
+        5000);
+  }
+}
+
 }  // namespace
 
 PinnedPluginReleaseAsset current_platform_gemini_web_asset() noexcept {
@@ -551,7 +843,12 @@ bool ensure_plugin_runtime_files(const std::string& plugin_dir,
                                  std::uint16_t sidecar_port,
                                  std::string_view proxy_url,
                                  ManagedPluginSecrets& secrets_out,
-                                 std::string& error_out) {
+                                 std::string& error_out,
+                                 bool clear_proxy) {
+  if (clear_proxy && !proxy_url.empty()) {
+    error_out = "cannot combine --proxy and --clear-proxy";
+    return false;
+  }
   if (!validate_proxy_url_arg(proxy_url, error_out)) {
     return false;
   }
@@ -567,18 +864,25 @@ bool ensure_plugin_runtime_files(const std::string& plugin_dir,
   }
 
   const std::string cfg_path = (root / "config.json").string();
-  std::string effective_proxy(proxy_url);
-  if (effective_proxy.empty()) {
+  std::string effective_proxy(clear_proxy ? std::string_view{} : proxy_url);
+  bool effective_strict_model = false;
+  {
     std::ifstream cifs(cfg_path, std::ios::binary);
     if (cifs.is_open()) {
       std::string craw((std::istreambuf_iterator<char>(cifs)),
                        std::istreambuf_iterator<char>());
       simdjson::dom::parser cp;
       simdjson::dom::element cdoc;
-      std::string_view psv{};
-      if (cp.parse(craw).get(cdoc) == simdjson::SUCCESS &&
-          cdoc["proxy"].get_string().get(psv) == simdjson::SUCCESS) {
-        effective_proxy.assign(psv);
+      if (cp.parse(craw).get(cdoc) == simdjson::SUCCESS) {
+        std::string_view psv{};
+        if (!clear_proxy && effective_proxy.empty() &&
+            cdoc["proxy"].get_string().get(psv) == simdjson::SUCCESS) {
+          effective_proxy.assign(psv);
+        }
+        bool saved_strict = false;
+        if (cdoc["strict_model"].get_bool().get(saved_strict) == simdjson::SUCCESS) {
+          effective_strict_model = saved_strict;
+        }
       }
       core::secure_zero(craw.data(), craw.size());
     }
@@ -592,7 +896,9 @@ bool ensure_plugin_runtime_files(const std::string& plugin_dir,
   cfg_json.append(",\n  \"db_path\": ");
   json_append_escaped(cfg_json, db_path);
   cfg_json.append(",\n  \"admin_enabled\": true,\n  \"impersonate\": \"chrome_146\",\n");
-  cfg_json.append("  \"strict_model\": true,\n  \"request_timeout_sec\": 180,\n");
+  cfg_json.append("  \"strict_model\": ");
+  cfg_json.append(effective_strict_model ? "true" : "false");
+  cfg_json.append(",\n  \"request_timeout_sec\": 180,\n");
   cfg_json.append("  \"per_ip_concurrent\": 8,\n  \"per_ip_rpm\": 60,\n  \"per_ip_rph\": 240,\n");
   cfg_json.append("  \"proxy\": ");
   json_append_escaped(cfg_json, effective_proxy);
@@ -640,6 +946,10 @@ bool verify_installed_gemini_web_binary(
 
 bool install_gemini_web_plugin(const PluginInstallOptions& opts,
                                std::string& error_out) {
+  if (opts.clear_proxy && !opts.proxy_url.empty()) {
+    error_out = "cannot combine --proxy and --clear-proxy";
+    return false;
+  }
   if (!validate_proxy_url_arg(opts.proxy_url, error_out)) {
     return false;
   }
@@ -658,8 +968,11 @@ bool install_gemini_web_plugin(const PluginInstallOptions& opts,
 
   ManagedPluginSecrets secrets{};
   if (!ensure_plugin_runtime_files(
-          dir, opts.sidecar_port, opts.proxy_url, secrets, error_out)) {
+          dir, opts.sidecar_port, opts.proxy_url, secrets, error_out, opts.clear_proxy)) {
     return false;
+  }
+  if (opts.clear_proxy) {
+    clear_sidecar_proxies_if_running(opts.sidecar_port, secrets.admin_token);
   }
 
   std::string existing_bin;
@@ -1095,6 +1408,10 @@ bool login_gemini_web_plugin(const PluginLoginOptions& opts,
     error_out = "--authuser must be between 0 and 9";
     return false;
   }
+  if (opts.clear_proxy && !opts.proxy_url.empty()) {
+    error_out = "cannot combine --proxy and --clear-proxy";
+    return false;
+  }
   if (!validate_proxy_url_arg(opts.proxy_url, error_out)) {
     return false;
   }
@@ -1106,7 +1423,7 @@ bool login_gemini_web_plugin(const PluginLoginOptions& opts,
       opts.plugin_dir.empty() ? resolve_gemini_web_plugin_dir() : opts.plugin_dir;
   ManagedPluginSecrets secrets{};
   if (!ensure_plugin_runtime_files(
-          dir, opts.sidecar_port, opts.proxy_url, secrets, error_out)) {
+          dir, opts.sidecar_port, opts.proxy_url, secrets, error_out, opts.clear_proxy)) {
     return false;
   }
 
@@ -1124,7 +1441,9 @@ bool login_gemini_web_plugin(const PluginLoginOptions& opts,
     return false;
   }
 
-  if (!opts.proxy_url.empty()) {
+  if (opts.clear_proxy) {
+    clear_sidecar_proxies_if_running(opts.sidecar_port, secrets.admin_token);
+  } else if (!opts.proxy_url.empty()) {
     std::string pbody = "{\"name\":\"lexweir-proxy\",\"url\":";
     json_append_escaped(pbody, opts.proxy_url);
     pbody.append(",\"enabled\":true}");
@@ -1258,13 +1577,14 @@ int print_gemini_web_plugin_status(const std::string& plugin_dir,
 }
 
 int run_plugin_cli_command(int argc, char** argv) {
-  if (argc < 3) {
+  if (argc < 3 || std::string_view(argv[2]) == "--help" ||
+      std::string_view(argv[2]) == "-h") {
     std::puts(
         "Usage:\n"
-        "  lexweir plugin install gemini-web [--proxy <proxy_url>] [--from-file <bin>]\n"
-        "  lexweir plugin login   gemini-web [--cookie-file <file>] [--authuser 0..9] [--proxy <proxy_url>]\n"
+        "  lexweir plugin install gemini-web [--proxy <proxy_url> | --clear-proxy] [--from-file <bin>]\n"
+        "  lexweir plugin login   gemini-web [--clipboard | --cookie-file <file>] [--authuser 0..9] [--proxy <proxy_url> | --clear-proxy]\n"
         "  lexweir plugin status  [gemini-web]");
-    return 2;
+    return (argc < 3) ? 2 : 0;
   }
 
   const std::string_view action(argv[2]);
@@ -1284,9 +1604,15 @@ int run_plugin_cli_command(int argc, char** argv) {
       const std::string_view arg(argv[i]);
       if (arg == "--proxy" && i + 1 < argc) {
         opts.proxy_url = argv[++i];
+      } else if (arg == "--clear-proxy") {
+        opts.clear_proxy = true;
       } else if (arg == "--from-file" && i + 1 < argc) {
         opts.local_archive_path = argv[++i];
       }
+    }
+    if (opts.clear_proxy && !opts.proxy_url.empty()) {
+      std::fputs("[lexweir plugin install] Error: cannot combine --proxy and --clear-proxy\n", stderr);
+      return 2;
     }
     std::string err;
     if (!install_gemini_web_plugin(opts, err)) {
@@ -1312,16 +1638,21 @@ int run_plugin_cli_command(int argc, char** argv) {
     }
     PluginLoginOptions opts{};
     std::string cookie_file_path;
+    bool use_clipboard = false;
     for (int i = 4; i < argc; ++i) {
       const std::string_view arg(argv[i]);
       if (arg == "--cookie-file" && i + 1 < argc) {
         cookie_file_path = argv[++i];
+      } else if (arg == "--clipboard") {
+        use_clipboard = true;
       } else if (arg == "--cookie" && i + 1 < argc) {
         char* raw_arg = argv[++i];
         opts.raw_cookie.assign(raw_arg);
         core::secure_zero(raw_arg, std::strlen(raw_arg));
       } else if (arg == "--proxy" && i + 1 < argc) {
         opts.proxy_url = argv[++i];
+      } else if (arg == "--clear-proxy") {
+        opts.clear_proxy = true;
       } else if (arg == "--label" && i + 1 < argc) {
         opts.label = argv[++i];
       } else if (arg == "--authuser" && i + 1 < argc) {
@@ -1329,6 +1660,7 @@ int run_plugin_cli_command(int argc, char** argv) {
         int parsed = -1;
         auto [p, ec] = std::from_chars(av.data(), av.data() + av.size(), parsed);
         if (ec != std::errc{} || p != av.data() + av.size() || parsed < 0 || parsed > 9) {
+          core::secure_zero(opts.raw_cookie.data(), opts.raw_cookie.size());
           std::fputs("[lexweir plugin login] Error: --authuser must be 0..9\n", stderr);
           return 2;
         }
@@ -1336,9 +1668,23 @@ int run_plugin_cli_command(int argc, char** argv) {
       }
     }
 
-    if (!cookie_file_path.empty()) {
+    if (opts.clear_proxy && !opts.proxy_url.empty()) {
+      core::secure_zero(opts.raw_cookie.data(), opts.raw_cookie.size());
+      std::fputs("[lexweir plugin login] Error: cannot combine --proxy and --clear-proxy\n", stderr);
+      return 2;
+    }
+
+    if (use_clipboard) {
+      std::string clip_err;
+      if (!read_cookie_from_clipboard(opts.raw_cookie, clip_err)) {
+        core::secure_zero(opts.raw_cookie.data(), opts.raw_cookie.size());
+        std::fprintf(stderr, "[lexweir plugin login] Error: %s\n", clip_err.c_str());
+        return 1;
+      }
+    } else if (!cookie_file_path.empty()) {
       std::error_code ec;
       if (!std::filesystem::is_regular_file(cookie_file_path, ec) || ec) {
+        core::secure_zero(opts.raw_cookie.data(), opts.raw_cookie.size());
         std::fprintf(stderr,
                      "[lexweir plugin login] Error: --cookie-file '%s' is not a regular file\n",
                      cookie_file_path.c_str());
@@ -1347,13 +1693,20 @@ int run_plugin_cli_command(int argc, char** argv) {
       std::ifstream ifs(cookie_file_path, std::ios::binary);
       opts.raw_cookie.assign((std::istreambuf_iterator<char>(ifs)),
                              std::istreambuf_iterator<char>());
+      trim_cookie_input_inplace(opts.raw_cookie);
     } else if (opts.raw_cookie.empty()) {
       std::fputs(
           "[lexweir plugin login] Sign in to Gemini Web in an incognito browser tab,\n"
           "open DevTools Network, click any Gemini Web request, copy the full 'cookie' header\n"
-          "(must include OSID and __Secure-1PSID), paste below, and press Enter:\n> ",
+          "(must include OSID and __Secure-1PSID), paste below (hidden), and press Enter\n"
+          "(or pass --clipboard on macOS):\n> ",
           stderr);
-      std::getline(std::cin, opts.raw_cookie);
+      std::string read_err;
+      if (!read_cookie_from_stdin(opts.raw_cookie, read_err)) {
+        core::secure_zero(opts.raw_cookie.data(), opts.raw_cookie.size());
+        std::fprintf(stderr, "[lexweir plugin login] Error: %s\n", read_err.c_str());
+        return 1;
+      }
     }
 
     std::vector<std::string> models;

@@ -46,6 +46,7 @@ struct PluginInstallOptions {
   std::string plugin_dir;          // Defaults to resolve_gemini_web_plugin_dir()
   std::string local_archive_path;  // Optional offline binary path (still SHA-256 verified!)
   std::string proxy_url;           // Optional proxy for download & sidecar config
+  bool clear_proxy{false};         // Explicitly clear persisted proxy config & sidecar proxy pool
   std::uint16_t sidecar_port{4982};
   std::string expected_sha256_override;  // Only set in unit tests with synthetic binaries
 };
@@ -55,6 +56,7 @@ struct PluginLoginOptions {
   std::string raw_cookie;
   std::string label{"default"};
   std::string proxy_url;
+  bool clear_proxy{false};
   int auth_user{0};
   std::uint16_t sidecar_port{4982};
   std::string custom_binary_override;  // Optional unit-test sidecar binary override
@@ -73,7 +75,8 @@ struct PluginLoginOptions {
                                                std::uint16_t sidecar_port,
                                                std::string_view proxy_url,
                                                ManagedPluginSecrets& secrets_out,
-                                               std::string& error_out);
+                                               std::string& error_out,
+                                               bool clear_proxy = false);
 
 [[nodiscard]] bool install_gemini_web_plugin(const PluginInstallOptions& opts,
                                              std::string& error_out);

@@ -1,11 +1,20 @@
 #include "cli/plugin_manager.hpp"
 #include "guard_test_harness.hpp"
 
+#include <arpa/inet.h>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <netinet/in.h>
+#include <poll.h>
 #include <string>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -74,7 +83,7 @@ TEST(PluginManagerTest, EnforcesPinnedSha256VerificationAndDeletesTamperedBinari
     const std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
                                std::istreambuf_iterator<char>());
     EXPECT_TRUE(cfg_text.find("\"host\": \"127.0.0.1\"") != std::string::npos);
-    EXPECT_TRUE(cfg_text.find("\"strict_model\": true") != std::string::npos);
+    EXPECT_TRUE(cfg_text.find("\"strict_model\": false") != std::string::npos);
   }
 
   std::error_code ec;
@@ -169,6 +178,226 @@ routes:
   std::filesystem::create_directory_symlink(real_sub, sym_sub);
   ManagedPluginSecrets sec{};
   EXPECT_FALSE(ensure_plugin_runtime_files(sym_sub, 4982, {}, sec, err));
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(PluginManagerTest, StrictModelDefaultsFalseAndPreservesExplicitTrue) {
+  using namespace lexweir::cli;
+
+  const std::string dir = make_temp_plugin_dir("strict_model");
+  ManagedPluginSecrets sec{};
+  std::string err;
+
+  ASSERT_TRUE(ensure_plugin_runtime_files(dir, 4982, {}, sec, err));
+  {
+    std::ifstream cfg_in(dir + "/config.json");
+    const std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
+                               std::istreambuf_iterator<char>());
+    EXPECT_TRUE(cfg_text.find("\"strict_model\": false") != std::string::npos);
+  }
+
+  // Explicitly enable strict_model in config.json and verify preservation across re-sync.
+  {
+    std::ifstream cfg_in(dir + "/config.json");
+    std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
+                         std::istreambuf_iterator<char>());
+    const std::size_t pos = cfg_text.find("\"strict_model\": false");
+    ASSERT_TRUE(pos != std::string::npos);
+    cfg_text.replace(pos, std::strlen("\"strict_model\": false"), "\"strict_model\": true");
+    std::ofstream cfg_out(dir + "/config.json", std::ios::binary | std::ios::trunc);
+    cfg_out << cfg_text;
+  }
+
+  ASSERT_TRUE(ensure_plugin_runtime_files(dir, 4982, {}, sec, err));
+  {
+    std::ifstream cfg_in(dir + "/config.json");
+    const std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
+                               std::istreambuf_iterator<char>());
+    EXPECT_TRUE(cfg_text.find("\"strict_model\": true") != std::string::npos);
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(PluginManagerTest, ClearProxyClearsConfigAndSidecarPoolAndImportsLargeCookie) {
+  using namespace lexweir::cli;
+
+  // Reject mutually exclusive --proxy and --clear-proxy with exit code 2.
+  {
+    char arg0[] = "lexweir";
+    char arg1[] = "plugin";
+    char arg2[] = "install";
+    char arg3[] = "gemini-web";
+    char arg4[] = "--proxy";
+    char arg5[] = "http://127.0.0.1:7890";
+    char arg6[] = "--clear-proxy";
+    char* argv_install[] = {arg0, arg1, arg2, arg3, arg4, arg5, arg6, nullptr};
+    EXPECT_EQ(run_plugin_cli_command(7, argv_install), 2);
+
+    char arg2_login[] = "login";
+    char* argv_login[] = {arg0, arg1, arg2_login, arg3, arg4, arg5, arg6, nullptr};
+    EXPECT_EQ(run_plugin_cli_command(7, argv_login), 2);
+  }
+
+  const std::string dir = make_temp_plugin_dir("clear_proxy_large_cookie");
+  ManagedPluginSecrets sec{};
+  std::string err;
+
+  // 1. Persist a proxy first and confirm it is written into config.json.
+  ASSERT_TRUE(ensure_plugin_runtime_files(
+      dir, 4982, "http://127.0.0.1:7890", sec, err, false));
+  {
+    std::ifstream cfg_in(dir + "/config.json");
+    const std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
+                               std::istreambuf_iterator<char>());
+    EXPECT_TRUE(cfg_text.find("\"proxy\": \"http://127.0.0.1:7890\"") != std::string::npos);
+  }
+  EXPECT_FALSE(ensure_plugin_runtime_files(
+      dir, 4982, "http://127.0.0.1:7890", sec, err, true));
+
+  // 2. Start a loopback stub sidecar server to verify proxy cleanup + >4096B cookie import.
+  const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_TRUE(listen_fd >= 0);
+  int yes = 1;
+  (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(::listen(listen_fd, 16), 0);
+
+  socklen_t addr_len = sizeof(addr);
+  ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len), 0);
+  const std::uint16_t stub_port = ntohs(addr.sin_port);
+
+  std::atomic<bool> stop_stub{false};
+  std::atomic<bool> saw_get_proxies{false};
+  std::atomic<bool> saw_del_proxy_1{false};
+  std::atomic<bool> saw_del_proxy_2{false};
+  std::atomic<std::size_t> cookie_post_body_len{0};
+  std::string captured_cookie_body;
+
+  std::thread stub_thread([&]() {
+    while (!stop_stub.load(std::memory_order_relaxed)) {
+      pollfd pfd{};
+      pfd.fd = listen_fd;
+      pfd.events = POLLIN;
+      const int pr = ::poll(&pfd, 1, 50);
+      if (pr <= 0) {
+        continue;
+      }
+      const int cfd = ::accept(listen_fd, nullptr, nullptr);
+      if (cfd < 0) {
+        continue;
+      }
+
+      std::string raw_req;
+      raw_req.reserve(8192);
+      char buf[4096];
+      std::size_t header_end = std::string::npos;
+      std::size_t content_length = 0;
+      for (;;) {
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+          break;
+        }
+        raw_req.append(buf, static_cast<std::size_t>(n));
+        if (header_end == std::string::npos) {
+          header_end = raw_req.find("\r\n\r\n");
+          if (header_end != std::string::npos) {
+            const std::string_view hdrs(raw_req.data(), header_end);
+            const std::size_t cl_pos = hdrs.find("Content-Length:");
+            if (cl_pos != std::string_view::npos) {
+              std::size_t p = cl_pos + std::strlen("Content-Length:");
+              while (p < hdrs.size() && (hdrs[p] == ' ' || hdrs[p] == '\t')) {
+                ++p;
+              }
+              content_length = static_cast<std::size_t>(std::strtoull(hdrs.data() + p, nullptr, 10));
+            }
+          }
+        }
+        if (header_end != std::string::npos &&
+            raw_req.size() >= header_end + 4 + content_length) {
+          break;
+        }
+      }
+
+      const std::size_t line_end = raw_req.find("\r\n");
+      const std::string req_line =
+          (line_end == std::string::npos) ? raw_req : raw_req.substr(0, line_end);
+      std::string resp_body = "{}";
+      if (req_line.rfind("GET /v1/models ", 0) == 0) {
+        resp_body = "{\"data\":[{\"id\":\"gemini-4-neon\"}]}";
+      } else if (req_line.rfind("GET /admin/api/proxies ", 0) == 0) {
+        saw_get_proxies.store(true, std::memory_order_relaxed);
+        resp_body =
+            "{\"proxies\":[{\"id\":1,\"url\":\"http://127.0.0.1:7890\"},"
+            "{\"id\":\"p2\",\"url\":\"http://127.0.0.1:7891\"}]}";
+      } else if (req_line.rfind("DELETE /admin/api/proxies/1 ", 0) == 0) {
+        saw_del_proxy_1.store(true, std::memory_order_relaxed);
+        resp_body = "{\"deleted\":true}";
+      } else if (req_line.rfind("DELETE /admin/api/proxies/p2 ", 0) == 0) {
+        saw_del_proxy_2.store(true, std::memory_order_relaxed);
+        resp_body = "{\"deleted\":true}";
+      } else if (req_line.rfind("POST /admin/api/cookies ", 0) == 0) {
+        if (header_end != std::string::npos) {
+          captured_cookie_body = raw_req.substr(header_end + 4, content_length);
+          cookie_post_body_len.store(captured_cookie_body.size(), std::memory_order_relaxed);
+        }
+        resp_body = "{\"ok\":true}";
+      }
+
+      const std::string resp =
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+          "Content-Length: " + std::to_string(resp_body.size()) + "\r\n\r\n" + resp_body;
+      (void)::send(cfd, resp.data(), resp.size(), 0);
+      (void)::close(cfd);
+    }
+  });
+
+  // 3. Construct a >5000-byte cookie containing __Secure-1PSID and OSID.
+  const std::string pad(4950, 'x');
+  const std::string large_cookie =
+      "SID=1; PAD=" + pad + "; __Secure-1PSID=psid_5k_token; OSID=osid_5k_token";
+  ASSERT_TRUE(large_cookie.size() > 5000u);
+  ASSERT_TRUE(validate_gemini_web_cookie_header(large_cookie, err));
+
+  PluginLoginOptions login_opts{};
+  login_opts.plugin_dir = dir;
+  login_opts.raw_cookie = large_cookie;
+  login_opts.clear_proxy = true;
+  login_opts.sidecar_port = stub_port;
+  login_opts.custom_binary_override = "/bin/true";
+
+  std::vector<std::string> models;
+  const bool ok = login_gemini_web_plugin(login_opts, models, err);
+
+  stop_stub.store(true, std::memory_order_relaxed);
+  stub_thread.join();
+  (void)::close(listen_fd);
+
+  ASSERT_TRUE(ok);
+  ASSERT_EQ(models.size(), 1u);
+  EXPECT_EQ(models[0], "gemini-4-neon");
+  EXPECT_TRUE(saw_get_proxies.load());
+  EXPECT_TRUE(saw_del_proxy_1.load());
+  EXPECT_TRUE(saw_del_proxy_2.load());
+  EXPECT_TRUE(cookie_post_body_len.load() > 5000u);
+  EXPECT_TRUE(captured_cookie_body.find("OSID=osid_5k_token") != std::string::npos);
+  EXPECT_TRUE(captured_cookie_body.find("__Secure-1PSID=psid_5k_token") != std::string::npos);
+
+  {
+    std::ifstream cfg_in(dir + "/config.json");
+    const std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
+                               std::istreambuf_iterator<char>());
+    EXPECT_TRUE(cfg_text.find("\"proxy\": \"\"") != std::string::npos);
+    EXPECT_TRUE(cfg_text.find("127.0.0.1:7890") == std::string::npos);
+  }
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);

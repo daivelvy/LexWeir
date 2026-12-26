@@ -424,8 +424,8 @@ int main(int argc, char** argv) {
 
   std::puts(
       "Usage:\n"
-      "  lexweir plugin install gemini-web [--proxy <proxy_url>] [--from-file <bin>]\n"
-      "  lexweir plugin login   gemini-web [--cookie <cookie_or_file>] [--authuser 0..9]\n"
+      "  lexweir plugin install gemini-web [--proxy <proxy_url> | --clear-proxy] [--from-file <bin>]\n"
+      "  lexweir plugin login   gemini-web [--clipboard | --cookie-file <file>] [--authuser 0..9] [--proxy <proxy_url> | --clear-proxy]\n"
       "  lexweir plugin status  [gemini-web]\n"
       "  lexweir serve [-c <policy.yaml>] [--port 3425] [--sidecar 127.0.0.1:4982]\n"
       "  lexweir wrap  [-c <policy.yaml>] [--sidecar 127.0.0.1:4982] -- <agent-cmd> [args...]\n"
