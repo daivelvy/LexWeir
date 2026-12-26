@@ -4,7 +4,7 @@
 listen:
   host: 127.0.0.1
   port: 3425
-  workers: 2
+  workers: 4
 
 upstreams:
   - id: local_gemini_web
@@ -14,7 +14,7 @@ upstreams:
     tls: false
     base_path_prefix: /v1
     protocol: openai_chat
-    tool_mode: xml_shim
+    tool_mode: native
     trust_tier: web_session_sidecar
     auth_mode: replace
 

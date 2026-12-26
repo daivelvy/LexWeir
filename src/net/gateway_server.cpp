@@ -194,10 +194,14 @@ void write_http_json_response(int fd,
 
 GatewayServer::GatewayServer(policy::RcuGatewayPolicyManager& policy_mgr,
                              UpstreamPool::DialCallback custom_dialer,
-                             int io_timeout_ms)
+                             int io_timeout_ms,
+                             int keepalive_idle_timeout_ms)
     : policy_mgr_(policy_mgr),
       custom_dialer_(std::move(custom_dialer)),
-      io_timeout_ms_(io_timeout_ms) {}
+      io_timeout_ms_(io_timeout_ms),
+      keepalive_idle_timeout_ms_(keepalive_idle_timeout_ms > 0
+                                     ? keepalive_idle_timeout_ms
+                                     : io_timeout_ms) {}
 
 GatewayServer::~GatewayServer() { stop(); }
 
@@ -337,7 +341,7 @@ void GatewayServer::serve_client_connection(
     HttpRequestParser req_parser;
     std::array<std::byte, 8192> io_buf{};
     while (!req_parser.message_complete()) {
-      const auto rd = read_some_raw_fd(client_fd, io_buf, io_timeout_ms_);
+      const auto rd = read_some_raw_fd(client_fd, io_buf, keepalive_idle_timeout_ms_);
       if (rd.status != StreamIoStatus::kOk) {
         return;
       }

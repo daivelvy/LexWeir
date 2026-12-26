@@ -78,44 +78,6 @@ void handle_daemon_sighup(int /*sig*/) noexcept { g_reload_policy = 1; }
   return true;
 }
 
-[[nodiscard]] std::string make_default_gemini_web_policy_yaml(
-    std::string_view sidecar_host,
-    std::uint16_t sidecar_port,
-    std::uint16_t listen_port,
-    bool use_managed_plugin) {
-  std::string y;
-  y.reserve(600);
-  y.append("listen:\n  host: 127.0.0.1\n  port: ");
-  y.append(std::to_string(listen_port == 0 ? 3425 : listen_port));
-  y.append("\n  workers: 2\n\nupstreams:\n  - id: local_gemini_web\n");
-  if (use_managed_plugin) {
-    y.append("    plugin: gemini-web\n");
-  }
-  y.append("    host: ");
-  y.append(sidecar_host);
-  y.append("\n    port: ");
-  y.append(std::to_string(sidecar_port));
-  y.append(
-      "\n    tls: false\n"
-      "    base_path_prefix: /v1\n"
-      "    protocol: openai_chat\n"
-      "    tool_mode: xml_shim\n"
-      "    trust_tier: web_session_sidecar\n"
-      "    auth_mode: ");
-  y.append(use_managed_plugin ? "replace\n\n" : "none\n\n");
-  y.append(
-      "routes:\n"
-      "  - agent: zcode\n"
-      "    default_upstream: local_gemini_web\n"
-      "  - agent: claude\n"
-      "    default_upstream: local_gemini_web\n"
-      "  - agent: codex\n"
-      "    default_upstream: local_gemini_web\n"
-      "  - agent: default\n"
-      "    default_upstream: local_gemini_web\n");
-  return y;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -170,7 +132,7 @@ int main(int argc, char** argv) {
         return 1;
       }
     } else {
-      yaml_content = make_default_gemini_web_policy_yaml(
+      yaml_content = lexweir::cli::make_default_gemini_web_policy_yaml(
           sidecar_host,
           sidecar_port,
           port_override == 0 ? 3425 : port_override,
@@ -350,7 +312,7 @@ int main(int argc, char** argv) {
         return 1;
       }
     } else {
-      yaml_content = make_default_gemini_web_policy_yaml(
+      yaml_content = lexweir::cli::make_default_gemini_web_policy_yaml(
           sidecar_host, sidecar_port, 3425, !explicit_external_sidecar);
     }
 
