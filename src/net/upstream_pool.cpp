@@ -1,9 +1,12 @@
 #include "net/upstream_pool.hpp"
 
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
 
+#include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <netdb.h>
@@ -41,6 +44,197 @@ namespace {
 #endif
 }
 
+constexpr const char* kNoSigpipeBioName = "lexweir_nosigpipe_socket";
+
+[[nodiscard]] int get_bio_fd(BIO* b) noexcept {
+  if (b == nullptr || BIO_get_init(b) == 0) {
+    return -1;
+  }
+  return static_cast<int>(reinterpret_cast<std::intptr_t>(BIO_get_data(b)));
+}
+
+int nosigpipe_bio_create(BIO* b) {
+  if (b == nullptr) {
+    return 0;
+  }
+  BIO_set_init(b, 0);
+  BIO_set_shutdown(b, BIO_NOCLOSE);
+  BIO_set_data(b, reinterpret_cast<void*>(static_cast<std::intptr_t>(-1)));
+  BIO_clear_flags(b, BIO_FLAGS_RWS | BIO_FLAGS_SHOULD_RETRY | BIO_FLAGS_IN_EOF);
+  return 1;
+}
+
+int nosigpipe_bio_destroy(BIO* b) {
+  if (b == nullptr) {
+    return 0;
+  }
+  if (BIO_get_shutdown(b) != 0) {
+    if (BIO_get_init(b) != 0) {
+      const int fd = get_bio_fd(b);
+      if (fd >= 0) {
+        (void)::close(fd);
+      }
+    }
+    BIO_set_init(b, 0);
+    BIO_set_data(b, reinterpret_cast<void*>(static_cast<std::intptr_t>(-1)));
+  }
+  return 1;
+}
+
+int nosigpipe_bio_read(BIO* b, char* out, int outl) {
+  if (b == nullptr || out == nullptr || outl <= 0) {
+    return 0;
+  }
+  const int fd = get_bio_fd(b);
+  if (fd < 0) {
+    return -1;
+  }
+  errno = 0;
+  const ssize_t ret = ::recv(fd, out, static_cast<std::size_t>(outl), 0);
+  BIO_clear_retry_flags(b);
+  if (ret <= 0) {
+    if (ret == 0) {
+      BIO_set_flags(b, BIO_FLAGS_IN_EOF);
+      return 0;
+    }
+    const int saved_errno = errno;
+    if (BIO_sock_non_fatal_error(saved_errno) != 0 || saved_errno == EINTR ||
+        saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) {
+      BIO_set_retry_read(b);
+    }
+    errno = saved_errno;
+    return -1;
+  }
+  return static_cast<int>(ret);
+}
+
+int nosigpipe_bio_write(BIO* b, const char* in, int inl) {
+  if (b == nullptr || in == nullptr || inl <= 0) {
+    return 0;
+  }
+  const int fd = get_bio_fd(b);
+  if (fd < 0) {
+    return -1;
+  }
+  errno = 0;
+  const ssize_t ret =
+      ::send(fd, in, static_cast<std::size_t>(inl), send_flags_nosigpipe());
+  BIO_clear_retry_flags(b);
+  if (ret <= 0) {
+    const int saved_errno = errno;
+    if (ret < 0 &&
+        (BIO_sock_non_fatal_error(saved_errno) != 0 || saved_errno == EINTR ||
+         saved_errno == EAGAIN || saved_errno == EWOULDBLOCK)) {
+      BIO_set_retry_write(b);
+    }
+    errno = saved_errno;
+    return static_cast<int>(ret);
+  }
+  return static_cast<int>(ret);
+}
+
+int nosigpipe_bio_puts(BIO* b, const char* str) {
+  if (str == nullptr) {
+    return 0;
+  }
+  return nosigpipe_bio_write(b, str, static_cast<int>(std::strlen(str)));
+}
+
+long nosigpipe_bio_ctrl(BIO* b, int cmd, long num, void* ptr) {
+  if (b == nullptr) {
+    return 0;
+  }
+  switch (cmd) {
+    case BIO_C_SET_FD: {
+      if (BIO_get_shutdown(b) != 0 && BIO_get_init(b) != 0) {
+        const int prev_fd = get_bio_fd(b);
+        if (prev_fd >= 0) {
+          (void)::close(prev_fd);
+        }
+      }
+      const int new_fd = (ptr != nullptr) ? *static_cast<int*>(ptr) : -1;
+      BIO_set_data(b, reinterpret_cast<void*>(static_cast<std::intptr_t>(new_fd)));
+      BIO_set_shutdown(b, static_cast<int>(num));
+      BIO_set_init(b, new_fd >= 0 ? 1 : 0);
+      BIO_clear_flags(b, BIO_FLAGS_IN_EOF);
+      return 1;
+    }
+    case BIO_C_GET_FD: {
+      if (BIO_get_init(b) == 0) {
+        return -1;
+      }
+      const int fd = get_bio_fd(b);
+      if (ptr != nullptr) {
+        *static_cast<int*>(ptr) = fd;
+      }
+      return static_cast<long>(fd);
+    }
+    case BIO_CTRL_GET_CLOSE:
+      return static_cast<long>(BIO_get_shutdown(b));
+    case BIO_CTRL_SET_CLOSE:
+      BIO_set_shutdown(b, static_cast<int>(num));
+      return 1;
+    case BIO_CTRL_DUP:
+    case BIO_CTRL_FLUSH:
+      return 1;
+    case BIO_CTRL_EOF:
+      return (BIO_test_flags(b, BIO_FLAGS_IN_EOF) != 0) ? 1 : 0;
+    case BIO_CTRL_PENDING:
+    case BIO_CTRL_WPENDING:
+      return 0;
+    default:
+      return 0;
+  }
+}
+
+// Immortal lock-free process-wide BIO_METHOD singleton (zero mutexes / zero
+// __cxa_guard_acquire locks). Never freed at static-destruction time so live
+// SSL* objects on other threads can never observe a destroyed BIO_METHOD*.
+std::atomic<BIO_METHOD*> g_nosigpipe_bio_method{nullptr};
+
+[[nodiscard]] BIO_METHOD* create_nosigpipe_bio_method() noexcept {
+  const int idx = BIO_get_new_index();
+  if (idx < 0) {
+    return nullptr;
+  }
+  BIO_METHOD* m = BIO_meth_new(
+      idx | BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR, kNoSigpipeBioName);
+  if (m == nullptr) {
+    return nullptr;
+  }
+  if (BIO_meth_set_write(m, &nosigpipe_bio_write) != 1 ||
+      BIO_meth_set_read(m, &nosigpipe_bio_read) != 1 ||
+      BIO_meth_set_puts(m, &nosigpipe_bio_puts) != 1 ||
+      BIO_meth_set_ctrl(m, &nosigpipe_bio_ctrl) != 1 ||
+      BIO_meth_set_create(m, &nosigpipe_bio_create) != 1 ||
+      BIO_meth_set_destroy(m, &nosigpipe_bio_destroy) != 1) {
+    BIO_meth_free(m);
+    return nullptr;
+  }
+  return m;
+}
+
+[[nodiscard]] BIO_METHOD* nosigpipe_socket_bio_method() noexcept {
+  BIO_METHOD* existing = g_nosigpipe_bio_method.load(std::memory_order_acquire);
+  if (existing != nullptr) {
+    return existing;
+  }
+  BIO_METHOD* candidate = create_nosigpipe_bio_method();
+  if (candidate == nullptr) {
+    return nullptr;
+  }
+  BIO_METHOD* expected = nullptr;
+  if (g_nosigpipe_bio_method.compare_exchange_strong(
+          expected,
+          candidate,
+          std::memory_order_acq_rel,
+          std::memory_order_acquire)) {
+    return candidate;
+  }
+  BIO_meth_free(candidate);
+  return expected;
+}
+
 }  // namespace
 
 void configure_stream_fd_nonblocking_nosigpipe(int fd) noexcept {
@@ -59,6 +253,30 @@ void configure_stream_fd_nonblocking_nosigpipe(int fd) noexcept {
   const int one = 1;
   (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+}
+
+bool attach_nosigpipe_socket_bio(SSL* ssl, int fd) noexcept {
+  if (ssl == nullptr || fd < 0) {
+    return false;
+  }
+#if defined(SO_NOSIGPIPE)
+  const int one = 1;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  BIO_METHOD* method = nosigpipe_socket_bio_method();
+  if (method == nullptr) {
+    return false;
+  }
+  BIO* bio = BIO_new(method);
+  if (bio == nullptr) {
+    return false;
+  }
+  if (BIO_set_fd(bio, fd, BIO_NOCLOSE) != 1) {
+    BIO_free(bio);
+    return false;
+  }
+  SSL_set_bio(ssl, bio, bio);
+  return true;
 }
 
 StreamIoStatus write_all_raw_fd(int fd,
@@ -124,6 +342,18 @@ StreamReadResult read_some_raw_fd(int fd,
 // ------------------------------------------------------------------------------
 // UpstreamConnection
 // ------------------------------------------------------------------------------
+bool UpstreamConnection::uses_nosigpipe_tls_bio() const noexcept {
+  if (ssl_ == nullptr) {
+    return false;
+  }
+  BIO* wbio = SSL_get_wbio(ssl_);
+  if (wbio == nullptr) {
+    return false;
+  }
+  const char* name = BIO_method_name(wbio);
+  return name != nullptr && std::strcmp(name, kNoSigpipeBioName) == 0;
+}
+
 bool UpstreamConnection::is_idle_alive() const noexcept {
   if (fd_ < 0) {
     return false;
@@ -227,6 +457,7 @@ StreamReadResult UpstreamConnection::read_some(std::span<std::byte> buffer,
 
 void UpstreamConnection::close_now() noexcept {
   if (ssl_ != nullptr) {
+    ERR_clear_error();
     (void)SSL_shutdown(ssl_);
     SSL_free(ssl_);
     ssl_ = nullptr;
@@ -368,10 +599,10 @@ UpstreamPool::AcquireResult UpstreamPool::acquire(const UpstreamTargetSpec& spec
     SSL_set_verify(ssl, SSL_VERIFY_NONE, nullptr);
   }
 
-  if (SSL_set_fd(ssl, fd) != 1) {
+  if (!attach_nosigpipe_socket_bio(ssl, fd)) {
     SSL_free(ssl);
     (void)::close(fd);
-    return AcquireResult{{}, false, "ssl_set_fd_failed"};
+    return AcquireResult{{}, false, "ssl_bio_attach_failed"};
   }
 
   for (;;) {

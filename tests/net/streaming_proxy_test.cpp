@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <memory_resource>
@@ -138,6 +139,119 @@ std::string make_chunk_frame(std::string_view payload) {
   out.append("\r\n");
   return out;
 }
+
+volatile std::sig_atomic_t g_sigpipe_signals_caught = 0;
+
+void record_sigpipe_signal(int) {
+  g_sigpipe_signals_caught = g_sigpipe_signals_caught + 1;
+}
+
+struct ScopedSigpipeTrap {
+  struct sigaction prev_{};
+  bool installed_{false};
+
+  ScopedSigpipeTrap() noexcept {
+    g_sigpipe_signals_caught = 0;
+    struct sigaction sa {};
+    sa.sa_handler = &record_sigpipe_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    installed_ = (::sigaction(SIGPIPE, &sa, &prev_) == 0);
+  }
+
+  ~ScopedSigpipeTrap() {
+    if (installed_) {
+      (void)::sigaction(SIGPIPE, &prev_, nullptr);
+    }
+  }
+
+  ScopedSigpipeTrap(const ScopedSigpipeTrap&) = delete;
+  ScopedSigpipeTrap& operator=(const ScopedSigpipeTrap&) = delete;
+};
+
+struct EphemeralTlsTestContext {
+  EVP_PKEY* pkey{nullptr};
+  X509* cert{nullptr};
+  SSL_CTX* server_ctx{nullptr};
+  SSL_CTX* client_ctx{nullptr};
+
+  bool init(const char* hostname) {
+    EVP_PKEY_CTX* kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
+    if (kctx == nullptr || EVP_PKEY_keygen_init(kctx) <= 0 ||
+        EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, 2048) <= 0 ||
+        EVP_PKEY_keygen(kctx, &pkey) <= 0) {
+      if (kctx != nullptr) {
+        EVP_PKEY_CTX_free(kctx);
+      }
+      return false;
+    }
+    EVP_PKEY_CTX_free(kctx);
+
+    cert = X509_new();
+    if (cert == nullptr) {
+      return false;
+    }
+    X509_set_version(cert, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
+    X509_gmtime_adj(X509_get_notBefore(cert), -60);
+    X509_gmtime_adj(X509_get_notAfter(cert), 3600);
+    X509_set_pubkey(cert, pkey);
+
+    X509_NAME* subj = X509_NAME_new();
+    if (subj == nullptr) {
+      return false;
+    }
+    X509_NAME_add_entry_by_txt(
+        subj, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(hostname), -1, -1, 0);
+    X509_set_subject_name(cert, subj);
+    X509_set_issuer_name(cert, subj);
+    X509_NAME_free(subj);
+
+    X509V3_CTX v3ctx;
+    X509V3_set_ctx_nodb(&v3ctx);
+    X509V3_set_ctx(&v3ctx, cert, cert, nullptr, nullptr, 0);
+    const std::string san_value = std::string("DNS:") + hostname;
+    X509_EXTENSION* san_ext = X509V3_EXT_conf_nid(
+        nullptr, &v3ctx, NID_subject_alt_name, san_value.c_str());
+    if (san_ext == nullptr) {
+      return false;
+    }
+    X509_add_ext(cert, san_ext, -1);
+    X509_EXTENSION_free(san_ext);
+    if (X509_sign(cert, pkey, EVP_sha256()) <= 0) {
+      return false;
+    }
+
+    server_ctx = SSL_CTX_new(TLS_server_method());
+    client_ctx = SSL_CTX_new(TLS_client_method());
+    if (server_ctx == nullptr || client_ctx == nullptr) {
+      return false;
+    }
+    SSL_CTX_set_min_proto_version(server_ctx, TLS1_3_VERSION);
+    SSL_CTX_set_min_proto_version(client_ctx, TLS1_3_VERSION);
+    if (SSL_CTX_use_certificate(server_ctx, cert) != 1 ||
+        SSL_CTX_use_PrivateKey(server_ctx, pkey) != 1) {
+      return false;
+    }
+    X509_STORE_add_cert(SSL_CTX_get_cert_store(client_ctx), cert);
+    return true;
+  }
+
+  ~EphemeralTlsTestContext() {
+    if (client_ctx != nullptr) {
+      SSL_CTX_free(client_ctx);
+    }
+    if (server_ctx != nullptr) {
+      SSL_CTX_free(server_ctx);
+    }
+    if (cert != nullptr) {
+      X509_free(cert);
+    }
+    if (pkey != nullptr) {
+      EVP_PKEY_free(pkey);
+    }
+  }
+};
 
 }  // namespace
 
@@ -548,75 +662,39 @@ TEST(StreamingProxyCoreTest, VerifiesOpenSslTls13SniHandshakeAndFailClosed502Res
   }
 
   // 2. Real OpenSSL TLS 1.3 handshake + SNI + SAN hostname verification over socketpair!
-  EVP_PKEY* pkey = nullptr;
-  EVP_PKEY_CTX* kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
-  ASSERT_TRUE(kctx != nullptr);
-  ASSERT_TRUE(EVP_PKEY_keygen_init(kctx) > 0);
-  ASSERT_TRUE(EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, 2048) > 0);
-  ASSERT_TRUE(EVP_PKEY_keygen(kctx, &pkey) > 0);
-  EVP_PKEY_CTX_free(kctx);
-
-  X509* cert = X509_new();
-  ASSERT_TRUE(cert != nullptr);
-  X509_set_version(cert, 2);
-  ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
-  X509_gmtime_adj(X509_get_notBefore(cert), -60);
-  X509_gmtime_adj(X509_get_notAfter(cert), 3600);
-  X509_set_pubkey(cert, pkey);
-
-  X509_NAME* subj = X509_NAME_new();
-  ASSERT_TRUE(subj != nullptr);
-  X509_NAME_add_entry_by_txt(
-      subj, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("tls-up.lexweir.internal"), -1, -1, 0);
-  X509_set_subject_name(cert, subj);
-  X509_set_issuer_name(cert, subj);
-  X509_NAME_free(subj);
-
-  X509V3_CTX v3ctx;
-  X509V3_set_ctx_nodb(&v3ctx);
-  X509V3_set_ctx(&v3ctx, cert, cert, nullptr, nullptr, 0);
-  X509_EXTENSION* san_ext = X509V3_EXT_conf_nid(
-      nullptr, &v3ctx, NID_subject_alt_name, "DNS:tls-up.lexweir.internal");
-  ASSERT_TRUE(san_ext != nullptr);
-  X509_add_ext(cert, san_ext, -1);
-  X509_EXTENSION_free(san_ext);
-  ASSERT_TRUE(X509_sign(cert, pkey, EVP_sha256()) > 0);
-
-  SSL_CTX* server_ctx = SSL_CTX_new(TLS_server_method());
-  SSL_CTX* client_ctx = SSL_CTX_new(TLS_client_method());
-  ASSERT_TRUE(server_ctx != nullptr && client_ctx != nullptr);
-  SSL_CTX_set_min_proto_version(server_ctx, TLS1_3_VERSION);
-  SSL_CTX_set_min_proto_version(client_ctx, TLS1_3_VERSION);
-  ASSERT_EQ(SSL_CTX_use_certificate(server_ctx, cert), 1);
-  ASSERT_EQ(SSL_CTX_use_PrivateKey(server_ctx, pkey), 1);
-  X509_STORE_add_cert(SSL_CTX_get_cert_store(client_ctx), cert);
+  EphemeralTlsTestContext tls_ctx;
+  ASSERT_TRUE(tls_ctx.init("tls-up.lexweir.internal"));
 
   int tls_pair[2]{-1, -1};
   ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, tls_pair), 0);
   std::string observed_sni;
 
   std::thread tls_server([&]() {
-    SSL* srv = SSL_new(server_ctx);
-    SSL_set_fd(srv, tls_pair[1]);
-    if (SSL_accept(srv) == 1) {
-      const char* sni = SSL_get_servername(srv, TLSEXT_NAMETYPE_host_name);
-      if (sni != nullptr) {
-        observed_sni = sni;
+    SSL* srv = SSL_new(tls_ctx.server_ctx);
+    if (srv != nullptr && attach_nosigpipe_socket_bio(srv, tls_pair[1])) {
+      if (SSL_accept(srv) == 1) {
+        const char* sni = SSL_get_servername(srv, TLSEXT_NAMETYPE_host_name);
+        if (sni != nullptr) {
+          observed_sni = sni;
+        }
+        char rbuf[512]{};
+        (void)SSL_read(srv, rbuf, sizeof(rbuf));
+        static constexpr std::string_view kTlsResp =
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nTLS_OK";
+        (void)SSL_write(srv, kTlsResp.data(), static_cast<int>(kTlsResp.size()));
       }
-      char rbuf[512]{};
-      (void)SSL_read(srv, rbuf, sizeof(rbuf));
-      static constexpr std::string_view kTlsResp =
-          "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nTLS_OK";
-      (void)SSL_write(srv, kTlsResp.data(), static_cast<int>(kTlsResp.size()));
+      (void)SSL_shutdown(srv);
     }
-    SSL_shutdown(srv);
     SSL_free(srv);
     ::close(tls_pair[1]);
   });
 
   UpstreamPool tls_pool([&](const UpstreamTargetSpec&, int) { return tls_pair[0]; });
-  UpstreamTargetSpec tls_spec{
-      "tls-up.lexweir.internal", 443, /*use_tls=*/true, /*verify_peer_cert=*/true, client_ctx};
+  UpstreamTargetSpec tls_spec{"tls-up.lexweir.internal",
+                              443,
+                              /*use_tls=*/true,
+                              /*verify_peer_cert=*/true,
+                              tls_ctx.client_ctx};
 
   int down[2]{-1, -1};
   ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, down), 0);
@@ -642,14 +720,155 @@ TEST(StreamingProxyCoreTest, VerifiesOpenSslTls13SniHandshakeAndFailClosed502Res
   ::close(down[0]);
   tls_server.join();
 
-  SSL_CTX_free(client_ctx);
-  SSL_CTX_free(server_ctx);
-  X509_free(cert);
-  EVP_PKEY_free(pkey);
-
   ASSERT_TRUE(tls_st.ok);
   EXPECT_EQ(tls_st.status_code, 200);
   EXPECT_EQ(observed_sni, "tls-up.lexweir.internal");
+}
+
+TEST(StreamingProxyCoreTest, TlsWriteAndShutdownAgainstAbruptlyClosedPeerNeverRaisesSigpipe) {
+  using namespace lexweir::net;
+
+  ScopedSigpipeTrap sigpipe_trap;
+  ASSERT_TRUE(sigpipe_trap.installed_);
+
+  EphemeralTlsTestContext tls_ctx;
+  ASSERT_TRUE(tls_ctx.init("tls-up.lexweir.internal"));
+
+  struct ScopedPeerThreadGuard {
+    std::atomic<bool>* release_flag{nullptr};
+    int* client_fd{nullptr};
+    SSL** client_ssl{nullptr};
+    std::thread* peer_thread{nullptr};
+
+    ScopedPeerThreadGuard(std::atomic<bool>* release,
+                          int* fd,
+                          SSL** ssl,
+                          std::thread* th) noexcept
+        : release_flag(release), client_fd(fd), client_ssl(ssl), peer_thread(th) {}
+
+    ~ScopedPeerThreadGuard() {
+      if (release_flag != nullptr) {
+        release_flag->store(true, std::memory_order_release);
+      }
+      if (client_ssl != nullptr && *client_ssl != nullptr) {
+        SSL_free(*client_ssl);
+        *client_ssl = nullptr;
+      }
+      if (client_fd != nullptr && *client_fd >= 0) {
+        ::close(*client_fd);
+        *client_fd = -1;
+      }
+      if (peer_thread != nullptr && peer_thread->joinable()) {
+        peer_thread->join();
+      }
+    }
+
+    ScopedPeerThreadGuard(const ScopedPeerThreadGuard&) = delete;
+    ScopedPeerThreadGuard& operator=(const ScopedPeerThreadGuard&) = delete;
+  };
+
+  // Part A: Raw socketpair (NO pre-configured SO_NOSIGPIPE) using attach_nosigpipe_socket_bio.
+  // Exercises both SSL_write and direct SSL_shutdown on an abruptly closed peer socket.
+  for (int mode = 0; mode < 2; ++mode) {
+    g_sigpipe_signals_caught = 0;
+    int raw_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, raw_pair), 0);
+    std::atomic<bool> client_connected{false};
+    SSL* cli = nullptr;
+
+    std::thread abrupt_server([&]() {
+      SSL* srv = SSL_new(tls_ctx.server_ctx);
+      if (srv != nullptr && attach_nosigpipe_socket_bio(srv, raw_pair[1])) {
+        (void)SSL_accept(srv);
+      }
+      while (!client_connected.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      // Abruptly drop peer socket without TLS close_notify!
+      SSL_free(srv);
+      ::close(raw_pair[1]);
+    });
+    ScopedPeerThreadGuard peer_guard{
+        &client_connected, &raw_pair[0], &cli, &abrupt_server};
+
+    cli = SSL_new(tls_ctx.client_ctx);
+    ASSERT_TRUE(cli != nullptr);
+    ASSERT_TRUE(attach_nosigpipe_socket_bio(cli, raw_pair[0]));
+    EXPECT_EQ(SSL_get_fd(cli), raw_pair[0]);
+    ASSERT_EQ(SSL_set_tlsext_host_name(cli, "tls-up.lexweir.internal"), 1);
+    ASSERT_EQ(SSL_connect(cli), 1);
+    client_connected.store(true, std::memory_order_release);
+    abrupt_server.join();
+
+    if (mode == 0) {
+      static constexpr std::string_view kPayload = "GET /sigpipe-probe HTTP/1.1\r\n\r\n";
+      const int wr = SSL_write(cli, kPayload.data(), static_cast<int>(kPayload.size()));
+      EXPECT_TRUE(wr <= 0);
+    }
+    (void)SSL_shutdown(cli);
+    SSL_free(cli);
+    cli = nullptr;
+    ::close(raw_pair[0]);
+    raw_pair[0] = -1;
+    EXPECT_EQ(g_sigpipe_signals_caught, 0)
+        << "attach_nosigpipe_socket_bio allowed SIGPIPE during mode=" << mode;
+  }
+
+  // Part B: UpstreamPool::acquire -> UpstreamConnection::write_all & close_now against
+  // an abruptly closed TLS 1.3 peer (both write-then-close and direct SSL_shutdown close).
+  for (int mode = 0; mode < 2; ++mode) {
+    g_sigpipe_signals_caught = 0;
+    int pool_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, pool_pair), 0);
+    std::atomic<bool> client_acquired{false};
+    int unowned_client_fd = pool_pair[0];
+
+    std::thread abrupt_upstream([&]() {
+      SSL* srv = SSL_new(tls_ctx.server_ctx);
+      if (srv != nullptr && attach_nosigpipe_socket_bio(srv, pool_pair[1])) {
+        (void)SSL_accept(srv);
+      }
+      while (!client_acquired.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      SSL_free(srv);
+      ::close(pool_pair[1]);
+    });
+    ScopedPeerThreadGuard peer_guard{
+        &client_acquired, &unowned_client_fd, nullptr, &abrupt_upstream};
+
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) {
+      const int fd = unowned_client_fd;
+      unowned_client_fd = -1;
+      return fd;
+    });
+    UpstreamTargetSpec spec{"tls-up.lexweir.internal",
+                            443,
+                            /*use_tls=*/true,
+                            /*verify_peer_cert=*/true,
+                            tls_ctx.client_ctx};
+    auto acq = pool.acquire(spec, 5000);
+    client_acquired.store(true, std::memory_order_release);
+    abrupt_upstream.join();
+
+    ASSERT_TRUE(acq.conn.valid()) << acq.error_reason;
+    ASSERT_TRUE(acq.conn.is_tls());
+    EXPECT_TRUE(acq.conn.uses_nosigpipe_tls_bio())
+        << "UpstreamPool TLS connections must use MSG_NOSIGNAL/SO_NOSIGPIPE custom BIO, not SSL_set_fd!";
+
+    if (mode == 0) {
+      static constexpr std::string_view kReq = "POST /v1/chat/completions HTTP/1.1\r\n\r\n";
+      const auto st = acq.conn.write_all(
+          std::span<const std::byte>(
+              reinterpret_cast<const std::byte*>(kReq.data()), kReq.size()),
+          2000);
+      EXPECT_EQ(st, StreamIoStatus::kPeerClosedOrError);
+    }
+    acq.conn.close_now();
+    EXPECT_FALSE(acq.conn.valid());
+    EXPECT_EQ(g_sigpipe_signals_caught, 0)
+        << "UpstreamConnection TLS teardown/write raised SIGPIPE during mode=" << mode;
+  }
 }
 
 int main() {

@@ -66,6 +66,7 @@ class UpstreamConnection {
   [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
   [[nodiscard]] int native_fd() const noexcept { return fd_; }
   [[nodiscard]] bool is_tls() const noexcept { return ssl_ != nullptr; }
+  [[nodiscard]] bool uses_nosigpipe_tls_bio() const noexcept;
 
   // Non-blocking liveness probe before reusing an idle Keep-Alive connection.
   [[nodiscard]] bool is_idle_alive() const noexcept;
@@ -94,6 +95,13 @@ class UpstreamConnection {
                                                 int timeout_ms) noexcept;
 
 void configure_stream_fd_nonblocking_nosigpipe(int fd) noexcept;
+
+// Attaches a POSIX stream socket FD to an OpenSSL SSL* via a custom socket BIO
+// that uses ::send(..., MSG_NOSIGNAL) where supported (Linux) and sets SO_NOSIGPIPE
+// where supported (macOS/BSD), preventing SIGPIPE termination on SSL_connect,
+// SSL_write, and SSL_shutdown without requiring global SIG_IGN.
+// Uses BIO_NOCLOSE (caller retains ownership of fd, matching SSL_set_fd).
+[[nodiscard]] bool attach_nosigpipe_socket_bio(SSL* ssl, int fd) noexcept;
 
 // Worker-thread-local dual-mode (Plaintext HTTP / OpenSSL TLS 1.3) Keep-Alive pool.
 // Zero synchronization primitives (Shared-Nothing hot-path architecture).
