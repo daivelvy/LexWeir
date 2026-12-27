@@ -44,11 +44,11 @@ struct ManagedPluginSecrets {
 
 struct PluginInstallOptions {
   std::string plugin_dir;          // Defaults to resolve_gemini_web_plugin_dir()
-  std::string local_archive_path;  // Optional offline binary path (still SHA-256 verified!)
+  std::string local_archive_path;  // Optional offline .tar.gz archive or binary (still SHA-256 verified!)
   std::string proxy_url;           // Optional proxy for download & sidecar config
-  bool clear_proxy{false};         // Explicitly clear persisted proxy config & sidecar proxy pool
+  bool clear_proxy{false};         // Explicitly clear persisted proxy config & running sidecar proxy
   std::uint16_t sidecar_port{4982};
-  std::string expected_sha256_override;  // Only set in unit tests with synthetic binaries
+  std::string expected_sha256_override;  // Only set in unit tests with synthetic archives/binaries
 };
 
 struct PluginLoginOptions {
@@ -97,12 +97,14 @@ struct PluginLoginOptions {
                                            std::vector<std::string>& unlocked_models_out,
                                            std::string& error_out);
 
-[[nodiscard]] int print_gemini_web_plugin_status(const std::string& plugin_dir,
-                                                 std::uint16_t sidecar_port);
+[[nodiscard]] int print_gemini_web_plugin_status(
+    const std::string& plugin_dir,
+    std::uint16_t sidecar_port,
+    std::string_view expected_sha256_override = {});
 
 // RAII Subprocess Supervisor for managed local sidecar plugins (`plugin: gemini-web`).
-// Passes internal credentials via sanitized child environment (`API_KEY` / `ADMIN_TOKEN`)
-// rather than `argv` so secrets never appear in `ps aux` / `/proc/<pid>/cmdline`.
+// Passes internal credentials via sanitized child environment (`PROXY_API_KEY` /
+// `ADMIN_PASSWORD`) rather than `argv` so secrets never appear in `ps aux` / `/proc/<pid>/cmdline`.
 class ManagedSidecarSupervisor {
  public:
   ManagedSidecarSupervisor() = default;
@@ -138,8 +140,9 @@ class ManagedSidecarSupervisor {
   std::string plugin_dir_;
   std::string binary_path_;
   std::string config_path_;
-  std::string db_path_;
+  std::string auth_dir_;
   std::string log_path_;
+  std::string proxy_url_;
   std::string expected_sha256_override_;
   ManagedPluginSecrets secrets_;
   std::uint16_t port_{4982};

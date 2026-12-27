@@ -107,12 +107,16 @@ void handle_daemon_sighup(int /*sig*/) noexcept { g_reload_policy = 1; }
       "routes:\n"
       "  - agent: zcode\n"
       "    default_upstream: local_gemini_web\n"
+      "    reasoning_effort_max: high\n"
       "  - agent: claude\n"
       "    default_upstream: local_gemini_web\n"
+      "    reasoning_effort_max: high\n"
       "  - agent: codex\n"
       "    default_upstream: local_gemini_web\n"
+      "    reasoning_effort_max: high\n"
       "  - agent: default\n"
-      "    default_upstream: local_gemini_web\n");
+      "    default_upstream: local_gemini_web\n"
+      "    reasoning_effort_max: high\n");
   return y;
 }
 
@@ -424,7 +428,7 @@ int main(int argc, char** argv) {
 
   std::puts(
       "Usage:\n"
-      "  lexweir plugin install gemini-web [--proxy <proxy_url> | --clear-proxy] [--from-file <bin>]\n"
+      "  lexweir plugin install gemini-web [--proxy <proxy_url> | --clear-proxy] [--from-file <tar.gz|bin>]\n"
       "  lexweir plugin login   gemini-web [--clipboard | --cookie-file <file>] [--authuser 0..9] [--proxy <proxy_url> | --clear-proxy]\n"
       "  lexweir plugin status  [gemini-web]\n"
       "  lexweir serve [-c <policy.yaml>] [--port 3425] [--sidecar 127.0.0.1:4982]\n"
