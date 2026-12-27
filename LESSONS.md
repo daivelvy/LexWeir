@@ -126,6 +126,14 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Assert Firefox multi-line Cookie + `curl`/`curl.exe` normalization into `POST /api/accounts/import/cookie`, `read_raw_multiline_paste_from_fd` multi-line drain + `65536B` cap, `workers: 4` default policy, and offline `install --clear-proxy` temporary sidecar sync (`tests/cli/plugin_manager_test.cpp`).
 - `Seen 1×` (2026-12-27)
 
+### Never bind OpenSSL TLS sockets via `SSL_set_fd` (`BIO_s_socket`); attach a `MSG_NOSIGNAL`/`SO_NOSIGPIPE` socket BIO so Linux `SSL_write`/`SSL_shutdown` cannot raise `SIGPIPE`
+
+- **Why & Evidence**: Enabling full 12/12 CTest execution on GitHub Actions `ubuntu-latest` (PR #37) crashed `lexweir.net.streaming_proxy_core` with `SIGPIPE***Exception`. `configure_stream_fd_nonblocking_nosigpipe` only sets `SO_NOSIGPIPE` under `#if defined(SO_NOSIGPIPE)` (macOS/BSD only; absent on Linux). While plaintext `write_all_raw_fd` passed `MSG_NOSIGNAL` to `::send`, OpenSSL's `SSL_set_fd` (`BIO_s_socket`) called raw `write()` without `MSG_NOSIGNAL`, killing processes without global `SIG_IGN` whenever `SSL_write` or `SSL_shutdown` raced a peer closing on `Connection: close`.
+- **How to Test**:
+  - Bind every `SSL*` socket through `lexweir::net::attach_nosigpipe_socket_bio` (custom `BIO_METHOD` using `::send(..., MSG_NOSIGNAL)` on Linux and `SO_NOSIGPIPE` on macOS/BSD, zero `<mutex>`, zero per-write heap) instead of `SSL_set_fd`.
+  - Assert `UpstreamConnection::uses_nosigpipe_tls_bio() == true` and verify via a `sigaction(SIGPIPE, ...)` counter that both `SSL_write` and direct `SSL_shutdown` against an abruptly closed `socketpair` peer trigger `0` `SIGPIPE` signals and return `StreamIoStatus::kPeerClosedOrError` (`tests/net/streaming_proxy_test.cpp`).
+- `Seen 1×` (2026-12-27)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*
