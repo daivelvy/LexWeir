@@ -37,7 +37,10 @@ extern char** environ;
 namespace lexweir::cli {
 namespace {
 
-static constexpr std::string_view kPinnedGeminiWebVersion = "v4.37.0";
+static constexpr std::string_view kPinnedGeminiWebVersion = "v0.2.4";
+static constexpr std::string_view kInstalledBinaryName = "gemini-web2api";
+static constexpr std::string_view kLegacyBinaryName = "gemini-web2api-go";
+static constexpr std::string_view kInstallManifestName = "gemini-web2api.manifest.json";
 
 [[nodiscard]] std::string build_release_asset_endpoint(std::string_view asset_name) {
   std::string u;
@@ -45,7 +48,7 @@ static constexpr std::string_view kPinnedGeminiWebVersion = "v4.37.0";
   u.append("https");
   u.append("://");
   u.append("github");
-  u.append(".com/zexadev/gemini-web2api-go/releases/download/");
+  u.append(".com/Mag1cFall/Gemini-Web2API/releases/download/");
   u.append(kPinnedGeminiWebVersion);
   u.push_back('/');
   u.append(asset_name);
@@ -270,8 +273,22 @@ void json_append_escaped(std::string& out, std::string_view sv) {
 struct LoopbackHttpResponse {
   bool connected{false};
   std::uint16_t status{0};
+  std::vector<net::HttpHeader> headers;
   std::string body;
 };
+
+[[nodiscard]] bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
 
 [[nodiscard]] LoopbackHttpResponse loopback_http_request(
     std::uint16_t port,
@@ -279,7 +296,8 @@ struct LoopbackHttpResponse {
     std::string_view path,
     std::string_view bearer_token,
     std::string_view json_body,
-    int timeout_ms = 5000) {
+    int timeout_ms = 5000,
+    std::string_view cookie_header = {}) {
   LoopbackHttpResponse res{};
   net::UpstreamPool pool;
   net::UpstreamTargetSpec spec;
@@ -295,7 +313,7 @@ struct LoopbackHttpResponse {
   res.connected = true;
 
   std::string req;
-  req.reserve(256 + json_body.size());
+  req.reserve(256 + json_body.size() + cookie_header.size());
   req.append(method);
   req.push_back(' ');
   req.append(path);
@@ -305,6 +323,11 @@ struct LoopbackHttpResponse {
   if (!bearer_token.empty()) {
     req.append("Authorization: Bearer ");
     req.append(bearer_token);
+    req.append("\r\n");
+  }
+  if (!cookie_header.empty()) {
+    req.append("Cookie: ");
+    req.append(cookie_header);
     req.append("\r\n");
   }
   if (!json_body.empty()) {
@@ -350,6 +373,7 @@ struct LoopbackHttpResponse {
   }
 
   res.status = parser.status_code();
+  res.headers = parser.headers();
   res.body = std::move(acc.body);
   return res;
 }
@@ -386,6 +410,37 @@ struct LoopbackHttpResponse {
   return h == "127.0.0.1" || h == "localhost" || h == "::1";
 }
 
+[[nodiscard]] bool try_load_existing_plugin_secrets(const std::string& plugin_dir,
+                                                    ManagedPluginSecrets& secrets_out) {
+  const std::filesystem::path secrets_path = std::filesystem::path(plugin_dir) / "secrets.json";
+  struct stat st {};
+  if (::lstat(secrets_path.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+    return false;
+  }
+  std::ifstream ifs(secrets_path, std::ios::binary);
+  if (!ifs.is_open()) {
+    return false;
+  }
+  std::string raw((std::istreambuf_iterator<char>(ifs)),
+                  std::istreambuf_iterator<char>());
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  std::string_view ak{};
+  std::string_view at{};
+  bool loaded = false;
+  if (parser.parse(raw).get(doc) == simdjson::SUCCESS &&
+      doc["api_key"].get_string().get(ak) == simdjson::SUCCESS &&
+      (doc["admin_password"].get_string().get(at) == simdjson::SUCCESS ||
+       doc["admin_token"].get_string().get(at) == simdjson::SUCCESS) &&
+      ak.size() >= 16 && at.size() >= 16) {
+    secrets_out.api_key.assign(ak);
+    secrets_out.admin_token.assign(at);
+    loaded = true;
+  }
+  core::secure_zero(raw.data(), raw.size());
+  return loaded;
+}
+
 // Loads or creates 0600 secrets.json without touching config.json (used during
 // side-effect-safe policy token binding on SIGHUP reloads).
 [[nodiscard]] bool load_or_create_plugin_secrets(const std::string& plugin_dir,
@@ -396,34 +451,16 @@ struct LoopbackHttpResponse {
     return false;
   }
   const std::string secrets_path = (root / "secrets.json").string();
-  {
-    std::ifstream ifs(secrets_path, std::ios::binary);
-    if (ifs.is_open()) {
-      std::string raw((std::istreambuf_iterator<char>(ifs)),
-                      std::istreambuf_iterator<char>());
-      simdjson::dom::parser parser;
-      simdjson::dom::element doc;
-      std::string_view ak{};
-      std::string_view at{};
-      if (parser.parse(raw).get(doc) == simdjson::SUCCESS &&
-          doc["api_key"].get_string().get(ak) == simdjson::SUCCESS &&
-          doc["admin_token"].get_string().get(at) == simdjson::SUCCESS &&
-          ak.size() >= 16 && at.size() >= 16) {
-        secrets_out.api_key.assign(ak);
-        secrets_out.admin_token.assign(at);
-        core::secure_zero(raw.data(), raw.size());
-        (void)::chmod(secrets_path.c_str(), 0600);
-        return true;
-      }
-      core::secure_zero(raw.data(), raw.size());
-    }
+  if (try_load_existing_plugin_secrets(plugin_dir, secrets_out)) {
+    (void)::chmod(secrets_path.c_str(), 0600);
+    return true;
   }
 
   secrets_out.api_key = "sk-lexw-sidecar-" + generate_csprng_hex(16);
   secrets_out.admin_token = "adm-lexw-" + generate_csprng_hex(16);
   std::string sec_json = "{\n  \"api_key\": ";
   json_append_escaped(sec_json, secrets_out.api_key);
-  sec_json.append(",\n  \"admin_token\": ");
+  sec_json.append(",\n  \"admin_password\": ");
   json_append_escaped(sec_json, secrets_out.admin_token);
   sec_json.append("\n}\n");
   const bool ok = write_atomic_0600_file(secrets_path, sec_json, error_out);
@@ -657,67 +694,397 @@ class TermiosRawLineGuard {
 #endif
 }
 
-[[nodiscard]] bool is_safe_proxy_id(std::string_view id) noexcept {
-  if (id.empty() || id.size() > 128) {
+[[nodiscard]] bool extract_gw_admin_cookie(const std::vector<net::HttpHeader>& headers,
+                                           std::string& cookie_out) {
+  cookie_out.clear();
+  for (const auto& h : headers) {
+    if (!ascii_iequals(h.name, "set-cookie")) {
+      continue;
+    }
+    std::string_view v = h.value;
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) {
+      v.remove_prefix(1);
+    }
+    const std::size_t semi = v.find(';');
+    if (semi != std::string_view::npos) {
+      v = v.substr(0, semi);
+    }
+    static constexpr std::string_view kPrefix = "gw_admin=";
+    if (v.size() > kPrefix.size() && v.substr(0, kPrefix.size()) == kPrefix) {
+      cookie_out.assign(v);
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool admin_login_cookie(std::uint16_t sidecar_port,
+                                      std::string_view admin_password,
+                                      std::string& cookie_out,
+                                      std::string& error_out) {
+  cookie_out.clear();
+  const std::uint16_t port = (sidecar_port == 0) ? 4982 : sidecar_port;
+  std::string body = "{\"username\":\"admin\",\"password\":";
+  json_append_escaped(body, admin_password);
+  body.push_back('}');
+
+  const auto res = loopback_http_request(
+      port, "POST", "/api/auth/login", {}, body, 5000);
+  core::secure_zero(body.data(), body.size());
+
+  if (!res.connected) {
+    error_out = "failed connecting to sidecar admin API on 127.0.0.1:" +
+                std::to_string(port);
     return false;
   }
-  for (unsigned char c : id) {
-    if (!(std::isalnum(c) || c == '-' || c == '_')) {
-      return false;
-    }
+  if (res.status != 200) {
+    error_out = "sidecar admin login failed (HTTP " + std::to_string(res.status) +
+                "): " + res.body;
+    return false;
+  }
+  if (!extract_gw_admin_cookie(res.headers, cookie_out)) {
+    error_out = "sidecar admin login succeeded but omitted gw_admin session cookie";
+    return false;
   }
   return true;
 }
 
-void clear_sidecar_proxies_if_running(std::uint16_t sidecar_port,
-                                      std::string_view admin_token) {
+void sync_sidecar_proxy_if_running(std::uint16_t sidecar_port,
+                                   std::string_view admin_password,
+                                   std::string_view proxy_url) {
   const std::uint16_t port = (sidecar_port == 0) ? 4982 : sidecar_port;
-  const auto list_res = loopback_http_request(
-      port, "GET", "/admin/api/proxies", admin_token, {}, 5000);
-  if (!list_res.connected || list_res.status != 200) {
+  std::string admin_cookie;
+  std::string login_err;
+  if (!admin_login_cookie(port, admin_password, admin_cookie, login_err)) {
     return;
   }
 
-  simdjson::dom::parser parser;
-  simdjson::dom::element doc;
-  if (parser.parse(list_res.body).get(doc) != simdjson::SUCCESS) {
-    return;
+  std::string pbody = "{\"proxy\":";
+  json_append_escaped(pbody, proxy_url);
+  pbody.push_back('}');
+  (void)loopback_http_request(
+      port, "PUT", "/api/config", {}, pbody, 5000, admin_cookie);
+  core::secure_zero(pbody.data(), pbody.size());
+  core::secure_zero(admin_cookie.data(), admin_cookie.size());
+}
+
+[[nodiscard]] bool read_persisted_proxy_from_config(const std::string& plugin_dir,
+                                                    std::string& proxy_out) {
+  proxy_out.clear();
+  const std::filesystem::path cfg_path = std::filesystem::path(plugin_dir) / "config.json";
+  struct stat st {};
+  if (::lstat(cfg_path.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+    return false;
+  }
+  std::ifstream cifs(cfg_path, std::ios::binary);
+  if (!cifs.is_open()) {
+    return false;
+  }
+  std::string craw((std::istreambuf_iterator<char>(cifs)),
+                   std::istreambuf_iterator<char>());
+  simdjson::dom::parser cp;
+  simdjson::dom::element cdoc;
+  std::string_view psv{};
+  bool ok = false;
+  if (cp.parse(craw).get(cdoc) == simdjson::SUCCESS &&
+      cdoc["proxy"].get_string().get(psv) == simdjson::SUCCESS) {
+    proxy_out.assign(psv);
+    ok = true;
+  }
+  core::secure_zero(craw.data(), craw.size());
+  return ok;
+}
+
+[[nodiscard]] bool run_subprocess_capture_stdout(const std::vector<std::string>& args,
+                                                 std::string& stdout_out,
+                                                 int& exit_code_out,
+                                                 std::size_t max_bytes = 262144) {
+  stdout_out.clear();
+  exit_code_out = -1;
+  if (args.empty()) {
+    return false;
   }
 
-  simdjson::dom::array arr;
-  bool has_arr = (doc.get_array().get(arr) == simdjson::SUCCESS);
-  if (!has_arr) {
-    has_arr = (doc["proxies"].get_array().get(arr) == simdjson::SUCCESS) ||
-              (doc["data"].get_array().get(arr) == simdjson::SUCCESS) ||
-              (doc["items"].get_array().get(arr) == simdjson::SUCCESS);
+  int pipefd[2]{-1, -1};
+  if (::pipe(pipefd) != 0) {
+    return false;
   }
-  if (!has_arr) {
-    return;
+  (void)::fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+  (void)::fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+
+  posix_spawn_file_actions_t actions;
+  if (posix_spawn_file_actions_init(&actions) != 0) {
+    (void)::close(pipefd[0]);
+    (void)::close(pipefd[1]);
+    return false;
   }
 
-  for (simdjson::dom::element item : arr) {
-    std::string id_str;
-    std::uint64_t u64 = 0;
-    std::int64_t i64 = 0;
-    std::string_view sv{};
-    if (item["id"].get_uint64().get(u64) == simdjson::SUCCESS) {
-      id_str = std::to_string(u64);
-    } else if (item["id"].get_int64().get(i64) == simdjson::SUCCESS && i64 >= 0) {
-      id_str = std::to_string(i64);
-    } else if (item["id"].get_string().get(sv) == simdjson::SUCCESS) {
-      id_str.assign(sv);
-    }
-    if (!is_safe_proxy_id(id_str)) {
+  int act_rc = posix_spawn_file_actions_addopen(
+      &actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+  if (act_rc == 0) {
+    act_rc = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+  }
+  if (act_rc == 0) {
+    act_rc = posix_spawn_file_actions_addopen(
+        &actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  }
+  if (act_rc == 0) {
+    act_rc = posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+  }
+  if (act_rc == 0) {
+    act_rc = posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+  }
+  if (act_rc != 0) {
+    posix_spawn_file_actions_destroy(&actions);
+    (void)::close(pipefd[0]);
+    (void)::close(pipefd[1]);
+    return false;
+  }
+
+  std::vector<char*> argv_ptrs;
+  argv_ptrs.reserve(args.size() + 1);
+  for (const auto& s : args) {
+    argv_ptrs.push_back(const_cast<char*>(s.c_str()));
+  }
+  argv_ptrs.push_back(nullptr);
+
+  pid_t pid = -1;
+  const int spawn_rc = ::posix_spawnp(
+      &pid, argv_ptrs[0], &actions, nullptr, argv_ptrs.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  (void)::close(pipefd[1]);
+
+  if (spawn_rc != 0 || pid <= 0) {
+    (void)::close(pipefd[0]);
+    return false;
+  }
+
+  std::array<char, 4096> buf{};
+  bool too_large = false;
+  for (;;) {
+    const ssize_t n = ::read(pipefd[0], buf.data(), buf.size());
+    if (n > 0) {
+      const auto un = static_cast<std::size_t>(n);
+      if (stdout_out.size() + un > max_bytes) {
+        too_large = true;
+        break;
+      }
+      stdout_out.append(buf.data(), un);
       continue;
     }
-    (void)loopback_http_request(
-        port,
-        "DELETE",
-        "/admin/api/proxies/" + id_str,
-        admin_token,
-        {},
-        5000);
+    if (n == 0) {
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    break;
   }
+  (void)::close(pipefd[0]);
+
+  int wstatus = 0;
+  while (::waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
+  }
+  if (too_large) {
+    stdout_out.clear();
+    return false;
+  }
+  if (WIFEXITED(wstatus)) {
+    exit_code_out = WEXITSTATUS(wstatus);
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool file_has_gzip_magic(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  unsigned char magic[2]{0, 0};
+  const ssize_t n = ::read(fd, magic, sizeof(magic));
+  (void)::close(fd);
+  return n == 2 && magic[0] == 0x1Fu && magic[1] == 0x8Bu;
+}
+
+[[nodiscard]] bool is_safe_tar_member_path(std::string_view member) noexcept {
+  if (member.empty() || member.size() > 512) {
+    return false;
+  }
+  if (member.front() == '/' || member.front() == '-') {
+    return false;
+  }
+  for (unsigned char c : member) {
+    if (c < 0x20 || c == 0x7F || c == '\\') {
+      return false;
+    }
+  }
+  std::size_t pos = 0;
+  while (pos < member.size()) {
+    const std::size_t slash = member.find('/', pos);
+    const std::string_view seg = (slash == std::string_view::npos)
+                                     ? member.substr(pos)
+                                     : member.substr(pos, slash - pos);
+    if (seg == "..") {
+      return false;
+    }
+    if (slash == std::string_view::npos) {
+      break;
+    }
+    pos = slash + 1;
+  }
+  return true;
+}
+
+[[nodiscard]] bool extract_verified_tar_gz_binary(const std::string& archive_path,
+                                                  const std::filesystem::path& bin_dir,
+                                                  std::string_view expected_asset_filename,
+                                                  const std::string& dest_tmp_bin,
+                                                  std::string& error_out) {
+  std::error_code ec;
+  const std::string tar_bin =
+      std::filesystem::is_regular_file("/usr/bin/tar", ec) ? "/usr/bin/tar" : "tar";
+
+  std::string listing;
+  int list_rc = -1;
+  if (!run_subprocess_capture_stdout(
+          {tar_bin, "-tzf", archive_path}, listing, list_rc) ||
+      list_rc != 0) {
+    error_out = "failed listing .tar.gz archive members (tar exit=" +
+                std::to_string(list_rc) + ")";
+    return false;
+  }
+
+  std::string expected_prefix;
+  static constexpr std::string_view kTarGzExt = ".tar.gz";
+  if (expected_asset_filename.size() > kTarGzExt.size() &&
+      expected_asset_filename.substr(expected_asset_filename.size() - kTarGzExt.size()) ==
+          kTarGzExt) {
+    expected_prefix.assign(
+        expected_asset_filename.substr(0, expected_asset_filename.size() - kTarGzExt.size()));
+  }
+  const std::string expected_nested =
+      expected_prefix.empty() ? std::string()
+                              : (expected_prefix + "/" + std::string(kInstalledBinaryName));
+
+  std::string matched_member;
+  std::size_t pos = 0;
+  while (pos < listing.size()) {
+    const std::size_t nl = listing.find('\n', pos);
+    std::string_view line = (nl == std::string_view::npos)
+                                ? std::string_view(listing).substr(pos)
+                                : std::string_view(listing).substr(pos, nl - pos);
+    pos = (nl == std::string_view::npos) ? listing.size() : (nl + 1);
+    if (!line.empty() && line.back() == '\r') {
+      line.remove_suffix(1);
+    }
+    if (line.empty()) {
+      continue;
+    }
+    if (!is_safe_tar_member_path(line)) {
+      error_out = "refusing unsafe tar archive member path '" + std::string(line) + "'";
+      return false;
+    }
+
+    std::string_view normalized = line;
+    while (normalized.rfind("./", 0) == 0) {
+      normalized.remove_prefix(2);
+    }
+    if (!normalized.empty() && normalized.back() == '/') {
+      continue;
+    }
+
+    const bool exact_nested = !expected_nested.empty() && normalized == expected_nested;
+    const bool exact_root = (normalized == kInstalledBinaryName);
+    bool single_subdir_match = false;
+    if (!exact_nested && !exact_root) {
+      const std::size_t slash = normalized.find('/');
+      if (slash != std::string_view::npos &&
+          normalized.find('/', slash + 1) == std::string_view::npos &&
+          normalized.substr(slash + 1) == kInstalledBinaryName) {
+        single_subdir_match = true;
+      }
+    }
+    if (exact_nested || exact_root || single_subdir_match) {
+      if (!matched_member.empty()) {
+        error_out = "tar archive contains ambiguous multiple gemini-web2api binaries";
+        return false;
+      }
+      matched_member.assign(line);
+    }
+  }
+
+  if (matched_member.empty()) {
+    error_out = "tar archive does not contain expected 'gemini-web2api' binary";
+    return false;
+  }
+
+  const std::filesystem::path stage_dir =
+      bin_dir / (".stage." + generate_csprng_hex(8));
+  if (!ensure_dir_0700(stage_dir, error_out)) {
+    return false;
+  }
+
+  const int ext_rc = run_subprocess_blocking(
+      {tar_bin, "-xzf", archive_path, "-C", stage_dir.string(), "--", matched_member});
+  if (ext_rc != 0) {
+    std::filesystem::remove_all(stage_dir, ec);
+    error_out = "tar extraction failed (exit=" + std::to_string(ext_rc) + ")";
+    return false;
+  }
+
+  // Verify every component inside stage_dir is non-symlink and target is regular file.
+  std::filesystem::path cur = stage_dir;
+  std::string_view rem(matched_member);
+  while (rem.rfind("./", 0) == 0) {
+    rem.remove_prefix(2);
+  }
+  std::size_t cpos = 0;
+  while (cpos < rem.size()) {
+    const std::size_t slash = rem.find('/', cpos);
+    const bool is_last = (slash == std::string_view::npos);
+    const std::string_view part = is_last ? rem.substr(cpos) : rem.substr(cpos, slash - cpos);
+    cur /= std::string(part);
+    struct stat st {};
+    if (::lstat(cur.c_str(), &st) != 0) {
+      std::filesystem::remove_all(stage_dir, ec);
+      error_out = "extracted path missing: " + cur.string();
+      return false;
+    }
+    if (S_ISLNK(st.st_mode)) {
+      std::filesystem::remove_all(stage_dir, ec);
+      error_out = "refusing symlink extracted from tar archive: " + cur.string();
+      return false;
+    }
+    if (st.st_uid != ::geteuid()) {
+      std::filesystem::remove_all(stage_dir, ec);
+      error_out = "extracted archive entry has unexpected owner: " + cur.string();
+      return false;
+    }
+    if (is_last) {
+      if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
+        std::filesystem::remove_all(stage_dir, ec);
+        error_out = "extracted gemini-web2api entry is not a non-empty regular file";
+        return false;
+      }
+      break;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+      std::filesystem::remove_all(stage_dir, ec);
+      error_out = "extracted parent path is not a directory: " + cur.string();
+      return false;
+    }
+    cpos = slash + 1;
+  }
+
+  if (::rename(cur.c_str(), dest_tmp_bin.c_str()) != 0) {
+    std::filesystem::remove_all(stage_dir, ec);
+    error_out = "failed moving extracted binary to '" + dest_tmp_bin +
+                "': " + std::strerror(errno);
+    return false;
+  }
+  std::filesystem::remove_all(stage_dir, ec);
+  return true;
 }
 
 }  // namespace
@@ -726,23 +1093,23 @@ PinnedPluginReleaseAsset current_platform_gemini_web_asset() noexcept {
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
   return PinnedPluginReleaseAsset{
       "darwin_arm64",
-      "gemini-web2api-go_v4.37.0_darwin_arm64",
-      "8bcadf9a398c14c20663e7712ccf652775f4a84dacedccdcbf7db92ac6e91f82"};
+      "gemini-web2api-v0.2.4-darwin-arm64.tar.gz",
+      "f96f9bb3fb87ef809173805d0b2ca5d2cf9f207cd81a8c726c42c8de7733bdf8"};
 #elif defined(__APPLE__) && defined(__x86_64__)
   return PinnedPluginReleaseAsset{
       "darwin_amd64",
-      "gemini-web2api-go_v4.37.0_darwin_amd64",
-      "6c5088aa96e4839f3a0d59080b01e333d3d87aa199ff99c8f4b734872042d265"};
+      "gemini-web2api-v0.2.4-darwin-amd64.tar.gz",
+      "0b9bd7a376d1a00bbcc0c61cad03f063f74086747ceeb2ffae1a1645a920907e"};
 #elif defined(__linux__) && (defined(__aarch64__) || defined(__arm64__))
   return PinnedPluginReleaseAsset{
       "linux_arm64",
-      "gemini-web2api-go_v4.37.0_linux_arm64",
-      "e74831b860992c975e861d42a6d2938216d64becfd9513843ce08481399ab80c"};
+      "gemini-web2api-v0.2.4-linux-arm64.tar.gz",
+      "3a8ff1b2206d7bcbf5aacd36a312cb99ad28107f4395965ab281edd52e81bbf8"};
 #elif defined(__linux__) && defined(__x86_64__)
   return PinnedPluginReleaseAsset{
       "linux_amd64",
-      "gemini-web2api-go_v4.37.0_linux_amd64",
-      "4a5c6d8545cf8c0ac96d8a2f9278a3719a2aa469c935137bc9af3cb13c8b0afa"};
+      "gemini-web2api-v0.2.4-linux-amd64.tar.gz",
+      "2db1f240a6b5c9984fcaaf8939d50e3230161fcd65aa7b886a7b5b13e432856c"};
 #else
   return PinnedPluginReleaseAsset{{}, {}, {}};
 #endif
@@ -855,6 +1222,7 @@ bool ensure_plugin_runtime_files(const std::string& plugin_dir,
   const std::filesystem::path root(plugin_dir);
   if (!ensure_dir_0700(root, error_out) ||
       !ensure_dir_0700(root / "bin", error_out) ||
+      !ensure_dir_0700(root / "auth", error_out) ||
       !ensure_dir_0700(root / "data", error_out) ||
       !ensure_dir_0700(root / "logs", error_out)) {
     return false;
@@ -865,44 +1233,26 @@ bool ensure_plugin_runtime_files(const std::string& plugin_dir,
 
   const std::string cfg_path = (root / "config.json").string();
   std::string effective_proxy(clear_proxy ? std::string_view{} : proxy_url);
-  bool effective_strict_model = false;
-  {
-    std::ifstream cifs(cfg_path, std::ios::binary);
-    if (cifs.is_open()) {
-      std::string craw((std::istreambuf_iterator<char>(cifs)),
-                       std::istreambuf_iterator<char>());
-      simdjson::dom::parser cp;
-      simdjson::dom::element cdoc;
-      if (cp.parse(craw).get(cdoc) == simdjson::SUCCESS) {
-        std::string_view psv{};
-        if (!clear_proxy && effective_proxy.empty() &&
-            cdoc["proxy"].get_string().get(psv) == simdjson::SUCCESS) {
-          effective_proxy.assign(psv);
-        }
-        bool saved_strict = false;
-        if (cdoc["strict_model"].get_bool().get(saved_strict) == simdjson::SUCCESS) {
-          effective_strict_model = saved_strict;
-        }
-      }
-      core::secure_zero(craw.data(), craw.size());
-    }
+  if (!clear_proxy && effective_proxy.empty()) {
+    (void)read_persisted_proxy_from_config(plugin_dir, effective_proxy);
   }
 
-  const std::string db_path = (root / "data" / "gemini.db").string();
+  const std::uint16_t eff_port = (sidecar_port == 0) ? 4982 : sidecar_port;
+  const std::string listen_addr = "127.0.0.1:" + std::to_string(eff_port);
+  const std::string auth_dir = (root / "auth").string();
   std::string cfg_json;
   cfg_json.reserve(512);
-  cfg_json.append("{\n  \"host\": \"127.0.0.1\",\n  \"port\": ");
-  cfg_json.append(std::to_string(sidecar_port == 0 ? 4982 : sidecar_port));
-  cfg_json.append(",\n  \"db_path\": ");
-  json_append_escaped(cfg_json, db_path);
-  cfg_json.append(",\n  \"admin_enabled\": true,\n  \"impersonate\": \"chrome_146\",\n");
-  cfg_json.append("  \"strict_model\": ");
-  cfg_json.append(effective_strict_model ? "true" : "false");
-  cfg_json.append(",\n  \"request_timeout_sec\": 180,\n");
-  cfg_json.append("  \"per_ip_concurrent\": 8,\n  \"per_ip_rpm\": 60,\n  \"per_ip_rph\": 240,\n");
-  cfg_json.append("  \"proxy\": ");
+  cfg_json.append("{\n  \"backend\": \"gemini-web2api\",\n  \"version\": ");
+  json_append_escaped(cfg_json, kPinnedGeminiWebVersion);
+  cfg_json.append(",\n  \"host\": \"127.0.0.1\",\n  \"port\": ");
+  cfg_json.append(std::to_string(eff_port));
+  cfg_json.append(",\n  \"listen_addr\": ");
+  json_append_escaped(cfg_json, listen_addr);
+  cfg_json.append(",\n  \"auth_dir\": ");
+  json_append_escaped(cfg_json, auth_dir);
+  cfg_json.append(",\n  \"open_ui\": false,\n  \"save_history\": false,\n  \"proxy\": ");
   json_append_escaped(cfg_json, effective_proxy);
-  cfg_json.append(",\n  \"log_requests\": true\n}\n");
+  cfg_json.append("\n}\n");
 
   const bool ok = write_atomic_0600_file(cfg_path, cfg_json, error_out);
   core::secure_zero(cfg_json.data(), cfg_json.size());
@@ -916,27 +1266,78 @@ bool verify_installed_gemini_web_binary(
     std::string& binary_path_out,
     std::string& error_out) {
   const auto asset = current_platform_gemini_web_asset();
-  const std::string_view expected =
+  const std::string_view expected_archive_sha =
       expected_sha256_override.empty() ? asset.expected_sha256_hex
                                        : expected_sha256_override;
-  if (expected.empty()) {
-    error_out = "unsupported OS/CPU architecture for prebuilt gemini-web2api-go";
+  if (expected_archive_sha.empty()) {
+    error_out = "unsupported OS/CPU architecture for prebuilt gemini-web2api";
     return false;
   }
 
-  const std::filesystem::path bin_path =
-      std::filesystem::path(plugin_dir) / "bin" / "gemini-web2api-go";
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(bin_path, ec) || ec) {
+  const std::filesystem::path bin_dir = std::filesystem::path(plugin_dir) / "bin";
+  const std::filesystem::path bin_path = bin_dir / std::string(kInstalledBinaryName);
+  struct stat bin_st {};
+  if (::lstat(bin_path.c_str(), &bin_st) != 0 || S_ISLNK(bin_st.st_mode) ||
+      !S_ISREG(bin_st.st_mode) || bin_st.st_uid != ::geteuid()) {
     error_out = "plugin binary not installed at '" + bin_path.string() + "'";
     return false;
   }
 
-  const std::string actual_sha = compute_file_sha256_hex(bin_path.string());
-  if (!constant_time_sha256_eq(actual_sha, expected)) {
+  const std::string actual_bin_sha = compute_file_sha256_hex(bin_path.string());
+  if (actual_bin_sha.size() != 64) {
+    error_out = "failed computing SHA-256 on '" + bin_path.string() + "'";
+    return false;
+  }
+
+  // Direct match when expected_sha256_override is the binary's own digest.
+  if (!expected_sha256_override.empty() &&
+      constant_time_sha256_eq(actual_bin_sha, expected_sha256_override)) {
+    binary_path_out = bin_path.string();
+    return true;
+  }
+
+  // Otherwise verify against the 0600 install manifest binding archive_sha256 -> binary_sha256.
+  const std::filesystem::path manifest_path = bin_dir / std::string(kInstallManifestName);
+  struct stat man_st {};
+  if (::lstat(manifest_path.c_str(), &man_st) != 0 || S_ISLNK(man_st.st_mode) ||
+      !S_ISREG(man_st.st_mode) || man_st.st_uid != ::geteuid()) {
+    error_out = "missing or invalid install manifest at '" + manifest_path.string() + "'";
+    return false;
+  }
+
+  std::ifstream mifs(manifest_path, std::ios::binary);
+  if (!mifs.is_open()) {
+    error_out = "cannot read install manifest '" + manifest_path.string() + "'";
+    return false;
+  }
+  const std::string mraw((std::istreambuf_iterator<char>(mifs)),
+                         std::istreambuf_iterator<char>());
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  std::string_view m_ver{};
+  std::string_view m_arch_sha{};
+  std::string_view m_bin_sha{};
+  if (parser.parse(mraw).get(doc) != simdjson::SUCCESS ||
+      doc["version"].get_string().get(m_ver) != simdjson::SUCCESS ||
+      doc["archive_sha256"].get_string().get(m_arch_sha) != simdjson::SUCCESS ||
+      doc["binary_sha256"].get_string().get(m_bin_sha) != simdjson::SUCCESS) {
+    error_out = "corrupted install manifest at '" + manifest_path.string() + "'";
+    return false;
+  }
+
+  if (m_ver != kPinnedGeminiWebVersion) {
+    error_out = "installed gemini-web2api version mismatch (expected " +
+                std::string(kPinnedGeminiWebVersion) + ", got " + std::string(m_ver) + ")";
+    return false;
+  }
+  if (!constant_time_sha256_eq(m_arch_sha, expected_archive_sha)) {
+    error_out = "archive SHA-256 mismatch in manifest (expected " +
+                std::string(expected_archive_sha) + ", got " + std::string(m_arch_sha) + ")";
+    return false;
+  }
+  if (!constant_time_sha256_eq(actual_bin_sha, m_bin_sha)) {
     error_out = "SHA-256 mismatch on '" + bin_path.string() + "' (expected " +
-                std::string(expected) + ", got " +
-                (actual_sha.empty() ? "<read-error>" : actual_sha) + ")";
+                std::string(m_bin_sha) + ", got " + actual_bin_sha + ")";
     return false;
   }
 
@@ -962,7 +1363,7 @@ bool install_gemini_web_plugin(const PluginInstallOptions& opts,
           : std::string_view(opts.expected_sha256_override);
 
   if (expected_sha.empty()) {
-    error_out = "unsupported platform for gemini-web2api-go v4.37.0";
+    error_out = "unsupported platform for Mag1cFall/Gemini-Web2API v0.2.4";
     return false;
   }
 
@@ -972,7 +1373,9 @@ bool install_gemini_web_plugin(const PluginInstallOptions& opts,
     return false;
   }
   if (opts.clear_proxy) {
-    clear_sidecar_proxies_if_running(opts.sidecar_port, secrets.admin_token);
+    sync_sidecar_proxy_if_running(opts.sidecar_port, secrets.admin_token, {});
+  } else if (!opts.proxy_url.empty()) {
+    sync_sidecar_proxy_if_running(opts.sidecar_port, secrets.admin_token, opts.proxy_url);
   }
 
   std::string existing_bin;
@@ -980,22 +1383,26 @@ bool install_gemini_web_plugin(const PluginInstallOptions& opts,
   if (opts.local_archive_path.empty() &&
       verify_installed_gemini_web_binary(
           dir, expected_sha, existing_bin, verify_err)) {
+    // Ensure any stale legacy binary is removed so old/new backends cannot conflict.
+    const std::filesystem::path legacy_bin =
+        std::filesystem::path(dir) / "bin" / std::string(kLegacyBinaryName);
+    (void)::unlink(legacy_bin.c_str());
     return true;
   }
 
   const std::filesystem::path bin_dir = std::filesystem::path(dir) / "bin";
-  const std::string dest_bin = (bin_dir / "gemini-web2api-go").string();
-  const std::string tmp_bin =
-      dest_bin + ".part." + generate_csprng_hex(8);
+  const std::string dest_bin = (bin_dir / std::string(kInstalledBinaryName)).string();
+  const std::string tmp_archive =
+      dest_bin + ".archive." + generate_csprng_hex(8);
 
-  // Pre-create tmp_bin exclusively with O_EXCL | O_NOFOLLOW to prevent symlink attacks!
+  // Pre-create tmp_archive exclusively with O_EXCL | O_NOFOLLOW to prevent symlink attacks!
   {
     const int tfd = ::open(
-        tmp_bin.c_str(),
+        tmp_archive.c_str(),
         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
         0600);
     if (tfd < 0) {
-      error_out = "failed creating exclusive temp binary '" + tmp_bin +
+      error_out = "failed creating exclusive temp archive '" + tmp_archive +
                   "': " + std::strerror(errno);
       return false;
     }
@@ -1006,12 +1413,12 @@ bool install_gemini_web_plugin(const PluginInstallOptions& opts,
     std::error_code ec;
     std::filesystem::copy_file(
         opts.local_archive_path,
-        tmp_bin,
+        tmp_archive,
         std::filesystem::copy_options::overwrite_existing,
         ec);
     if (ec) {
-      (void)::unlink(tmp_bin.c_str());
-      error_out = "failed copying local binary '" + opts.local_archive_path +
+      (void)::unlink(tmp_archive.c_str());
+      error_out = "failed copying local archive '" + opts.local_archive_path +
                   "': " + ec.message();
       return false;
     }
@@ -1020,7 +1427,7 @@ bool install_gemini_web_plugin(const PluginInstallOptions& opts,
         build_release_asset_endpoint(asset.asset_filename);
 
     std::fprintf(stderr,
-                 "[lexweir plugin] Downloading gemini-web2api-go %.*s (%.*s)...\n",
+                 "[lexweir plugin] Downloading Mag1cFall/Gemini-Web2API %.*s (%.*s)...\n",
                  static_cast<int>(kPinnedGeminiWebVersion.size()),
                  kPinnedGeminiWebVersion.data(),
                  static_cast<int>(asset.platform_key.size()),
@@ -1037,26 +1444,43 @@ bool install_gemini_web_plugin(const PluginInstallOptions& opts,
       curl_args.push_back(opts.proxy_url);
     }
     curl_args.emplace_back("-o");
-    curl_args.push_back(tmp_bin);
+    curl_args.push_back(tmp_archive);
     curl_args.push_back(endpoint);
 
     const int rc = run_subprocess_blocking(curl_args);
     if (rc != 0) {
-      (void)::unlink(tmp_bin.c_str());
+      (void)::unlink(tmp_archive.c_str());
       error_out = "curl download failed (exit=" + std::to_string(rc) +
                   "); pass --proxy <proxy_url> if GitHub requires a proxy";
       return false;
     }
   }
 
-  const std::string actual_sha = compute_file_sha256_hex(tmp_bin);
-  if (!constant_time_sha256_eq(actual_sha, expected_sha)) {
-    (void)::unlink(tmp_bin.c_str());
+  const std::string actual_archive_sha = compute_file_sha256_hex(tmp_archive);
+  if (!constant_time_sha256_eq(actual_archive_sha, expected_sha)) {
+    (void)::unlink(tmp_archive.c_str());
     error_out = "SHA-256 verification FAILED (expected " +
                 std::string(expected_sha) + ", got " +
-                (actual_sha.empty() ? "<empty>" : actual_sha) +
+                (actual_archive_sha.empty() ? "<empty>" : actual_archive_sha) +
                 "); corrupted or tampered download deleted";
     return false;
+  }
+
+  const std::string tmp_bin = dest_bin + ".part." + generate_csprng_hex(8);
+  if (file_has_gzip_magic(tmp_archive)) {
+    const bool extracted = extract_verified_tar_gz_binary(
+        tmp_archive, bin_dir, asset.asset_filename, tmp_bin, error_out);
+    (void)::unlink(tmp_archive.c_str());
+    if (!extracted) {
+      (void)::unlink(tmp_bin.c_str());
+      return false;
+    }
+  } else {
+    if (::rename(tmp_archive.c_str(), tmp_bin.c_str()) != 0) {
+      error_out = "rename failed to '" + tmp_bin + "': " + std::strerror(errno);
+      (void)::unlink(tmp_archive.c_str());
+      return false;
+    }
   }
 
   if (::chmod(tmp_bin.c_str(), 0755) != 0) {
@@ -1064,11 +1488,42 @@ bool install_gemini_web_plugin(const PluginInstallOptions& opts,
     (void)::unlink(tmp_bin.c_str());
     return false;
   }
+
+  struct stat dst_st {};
+  if (::lstat(dest_bin.c_str(), &dst_st) == 0 && S_ISLNK(dst_st.st_mode)) {
+    (void)::unlink(tmp_bin.c_str());
+    error_out = "refusing to overwrite symlink at '" + dest_bin + "'";
+    return false;
+  }
+
+  const std::string installed_bin_sha = compute_file_sha256_hex(tmp_bin);
+  if (installed_bin_sha.size() != 64) {
+    (void)::unlink(tmp_bin.c_str());
+    error_out = "failed computing SHA-256 on extracted binary";
+    return false;
+  }
+
   if (::rename(tmp_bin.c_str(), dest_bin.c_str()) != 0) {
     error_out = "rename failed to '" + dest_bin + "': " + std::strerror(errno);
     (void)::unlink(tmp_bin.c_str());
     return false;
   }
+
+  std::string manifest_json = "{\n  \"version\": ";
+  json_append_escaped(manifest_json, kPinnedGeminiWebVersion);
+  manifest_json.append(",\n  \"archive_sha256\": ");
+  json_append_escaped(manifest_json, actual_archive_sha);
+  manifest_json.append(",\n  \"binary_sha256\": ");
+  json_append_escaped(manifest_json, installed_bin_sha);
+  manifest_json.append("\n}\n");
+  const std::string manifest_path = (bin_dir / std::string(kInstallManifestName)).string();
+  if (!write_atomic_0600_file(manifest_path, manifest_json, error_out)) {
+    return false;
+  }
+
+  // Remove legacy gemini-web2api-go binary if present so old/new processes cannot coexist.
+  const std::filesystem::path legacy_bin = bin_dir / std::string(kLegacyBinaryName);
+  (void)::unlink(legacy_bin.c_str());
 
 #if defined(__APPLE__)
   (void)run_subprocess_blocking(
@@ -1152,8 +1607,9 @@ bool ManagedSidecarSupervisor::start_for_policy(
   }
 
   config_path_ = (std::filesystem::path(plugin_dir_) / "config.json").string();
-  db_path_ = (std::filesystem::path(plugin_dir_) / "data" / "gemini.db").string();
+  auth_dir_ = (std::filesystem::path(plugin_dir_) / "auth").string();
   log_path_ = (std::filesystem::path(plugin_dir_) / "logs" / "sidecar.log").string();
+  (void)read_persisted_proxy_from_config(plugin_dir_, proxy_url_);
 
   if (!custom_binary_override.empty()) {
     using_custom_test_binary_ = true;
@@ -1182,11 +1638,17 @@ bool ManagedSidecarSupervisor::start_for_policy(
     }
   }
 
-  const auto existing =
-      loopback_http_request(port_, "GET", "/v1/models", secrets_.api_key, {}, 800);
-  if (existing.connected && existing.status == 200) {
-    active_ = true;
-    return true;
+  // Only reuse an already-running sidecar if it exposes Mag1cFall/Gemini-Web2API's
+  // /readyz probe (200 or 503) AND accepts our PROXY_API_KEY on /v1/models.
+  const auto ready_probe = loopback_http_request(port_, "GET", "/readyz", {}, {}, 800);
+  if (ready_probe.connected &&
+      (ready_probe.status == 200 || ready_probe.status == 503)) {
+    const auto existing =
+        loopback_http_request(port_, "GET", "/v1/models", secrets_.api_key, {}, 800);
+    if (existing.connected && existing.status == 200) {
+      active_ = true;
+      return true;
+    }
   }
 
   return spawn_once(error_out);
@@ -1253,6 +1715,18 @@ bool ManagedSidecarSupervisor::spawn_once(std::string& error_out) {
   if (act_rc == 0 && log_fd > STDERR_FILENO) {
     act_rc = posix_spawn_file_actions_addclose(&actions, log_fd);
   }
+#if defined(__APPLE__) && defined(__MAC_OS_X_VERSION_MIN_REQUIRED) &&          \
+    (__MAC_OS_X_VERSION_MIN_REQUIRED >= 260000)
+  if (act_rc == 0 && !plugin_dir_.empty()) {
+    act_rc = posix_spawn_file_actions_addchdir(&actions, plugin_dir_.c_str());
+  }
+#elif defined(__APPLE__) ||                                                     \
+    (defined(__linux__) && defined(__GLIBC__) &&                                \
+     (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29)))
+  if (act_rc == 0 && !plugin_dir_.empty()) {
+    act_rc = posix_spawn_file_actions_addchdir_np(&actions, plugin_dir_.c_str());
+  }
+#endif
   if (act_rc != 0) {
     posix_spawn_file_actions_destroy(&actions);
     (void)::close(log_fd);
@@ -1260,18 +1734,17 @@ bool ManagedSidecarSupervisor::spawn_once(std::string& error_out) {
     return false;
   }
 
-  // Pass ZERO credentials on argv (`ps aux` clean!). Both API_KEY and ADMIN_TOKEN
-  // are locked via sanitized child environment variables supported natively by
-  // gemini-web2api-go v4.37.0 (`internal/app/apikey.go` & `internal/app/app.go`).
-  const std::string port_str = std::to_string(port_);
+  // Pass ZERO credentials on argv (`ps aux` clean!). PROXY_API_KEY and ADMIN_PASSWORD
+  // are injected via sanitized child environment variables supported natively by
+  // Mag1cFall/Gemini-Web2API v0.2.4 headless CLI.
+  const std::string listen_addr = "127.0.0.1:" + std::to_string(port_);
   std::vector<std::string> args = {
       binary_path_,
-      "--config",
-      config_path_,
-      "--port",
-      port_str,
-      "--db",
-      db_path_};
+      "--listen",
+      listen_addr,
+      "--auth",
+      auth_dir_,
+      "--open-ui=false"};
 
   std::vector<char*> argv_ptrs;
   argv_ptrs.reserve(args.size() + 1);
@@ -1283,13 +1756,32 @@ bool ManagedSidecarSupervisor::spawn_once(std::string& error_out) {
   std::vector<std::string> child_env;
   for (char** ep = environ; ep != nullptr && *ep != nullptr; ++ep) {
     const std::string_view kv(*ep);
-    if (kv.rfind("API_KEY=", 0) == 0 || kv.rfind("ADMIN_TOKEN=", 0) == 0) {
+    if (kv.rfind("PROXY_API_KEY=", 0) == 0 ||
+        kv.rfind("ADMIN_AUTH_ENABLED=", 0) == 0 ||
+        kv.rfind("ADMIN_USERNAME=", 0) == 0 ||
+        kv.rfind("ADMIN_PASSWORD=", 0) == 0 ||
+        kv.rfind("GEMINI_SAVE_HISTORY=", 0) == 0 ||
+        kv.rfind("OPEN_UI=", 0) == 0 ||
+        kv.rfind("LISTEN_ADDR=", 0) == 0 ||
+        kv.rfind("GEMINI_AUTH_STATES=", 0) == 0 ||
+        kv.rfind("PROXY=", 0) == 0 ||
+        kv.rfind("API_KEY=", 0) == 0 ||
+        kv.rfind("ADMIN_TOKEN=", 0) == 0) {
       continue;
     }
     child_env.emplace_back(kv);
   }
-  child_env.push_back("API_KEY=" + secrets_.api_key);
-  child_env.push_back("ADMIN_TOKEN=" + secrets_.admin_token);
+  child_env.push_back("PROXY_API_KEY=" + secrets_.api_key);
+  child_env.push_back("ADMIN_AUTH_ENABLED=true");
+  child_env.push_back("ADMIN_USERNAME=admin");
+  child_env.push_back("ADMIN_PASSWORD=" + secrets_.admin_token);
+  child_env.push_back("GEMINI_SAVE_HISTORY=false");
+  child_env.push_back("OPEN_UI=false");
+  child_env.push_back("LISTEN_ADDR=" + listen_addr);
+  child_env.push_back("GEMINI_AUTH_STATES=" + auth_dir_);
+  if (!proxy_url_.empty()) {
+    child_env.push_back("PROXY=" + proxy_url_);
+  }
 
   std::vector<char*> envp_ptrs;
   envp_ptrs.reserve(child_env.size() + 1);
@@ -1329,8 +1821,9 @@ bool ManagedSidecarSupervisor::spawn_once(std::string& error_out) {
       return false;
     }
 
-    const auto probe = loopback_http_request(port_, "GET", "/", {}, {}, 400);
-    if (probe.connected && probe.status == 200) {
+    // /readyz returns 200 when accounts/guest sessions are ready and 503 before login.
+    const auto probe = loopback_http_request(port_, "GET", "/readyz", {}, {}, 400);
+    if (probe.connected && (probe.status == 200 || probe.status == 503)) {
       restart_attempts_ = 0;
       next_restart_at_ = {};
       return true;
@@ -1441,19 +1934,23 @@ bool login_gemini_web_plugin(const PluginLoginOptions& opts,
     return false;
   }
 
+  std::string admin_cookie;
+  if (!admin_login_cookie(
+          opts.sidecar_port, secrets.admin_token, admin_cookie, error_out)) {
+    return false;
+  }
+
   if (opts.clear_proxy) {
-    clear_sidecar_proxies_if_running(opts.sidecar_port, secrets.admin_token);
-  } else if (!opts.proxy_url.empty()) {
-    std::string pbody = "{\"name\":\"lexweir-proxy\",\"url\":";
-    json_append_escaped(pbody, opts.proxy_url);
-    pbody.append(",\"enabled\":true}");
+    std::string pbody = "{\"proxy\":\"\"}";
     (void)loopback_http_request(
-        opts.sidecar_port,
-        "POST",
-        "/admin/api/proxies",
-        secrets.admin_token,
-        pbody,
-        5000);
+        opts.sidecar_port, "PUT", "/api/config", {}, pbody, 5000, admin_cookie);
+    core::secure_zero(pbody.data(), pbody.size());
+  } else if (!opts.proxy_url.empty()) {
+    std::string pbody = "{\"proxy\":";
+    json_append_escaped(pbody, opts.proxy_url);
+    pbody.push_back('}');
+    (void)loopback_http_request(
+        opts.sidecar_port, "PUT", "/api/config", {}, pbody, 5000, admin_cookie);
     core::secure_zero(pbody.data(), pbody.size());
   }
 
@@ -1470,13 +1967,15 @@ bool login_gemini_web_plugin(const PluginLoginOptions& opts,
   const auto add_res = loopback_http_request(
       opts.sidecar_port,
       "POST",
-      "/admin/api/cookies",
-      secrets.admin_token,
+      "/api/accounts/import/cookie",
+      {},
       cbody,
-      10000);
+      10000,
+      admin_cookie);
   core::secure_zero(cbody.data(), cbody.size());
+  core::secure_zero(admin_cookie.data(), admin_cookie.size());
 
-  if (!add_res.connected || add_res.status != 200) {
+  if (!add_res.connected || (add_res.status != 200 && add_res.status != 201)) {
     error_out = "sidecar rejected cookie import (HTTP " +
                 std::to_string(add_res.status) + "): " + add_res.body;
     return false;
@@ -1502,15 +2001,16 @@ bool login_gemini_web_plugin(const PluginLoginOptions& opts,
 }
 
 int print_gemini_web_plugin_status(const std::string& plugin_dir,
-                                   std::uint16_t sidecar_port) {
+                                   std::uint16_t sidecar_port,
+                                   std::string_view expected_sha256_override) {
   const std::string dir =
       plugin_dir.empty() ? resolve_gemini_web_plugin_dir() : plugin_dir;
   std::string bin_path;
   std::string err;
   const bool verified =
-      verify_installed_gemini_web_binary(dir, {}, bin_path, err);
+      verify_installed_gemini_web_binary(dir, expected_sha256_override, bin_path, err);
 
-  std::printf("Plugin:        gemini-web (gemini-web2api-go %.*s)\n",
+  std::printf("Plugin:        gemini-web (Mag1cFall/Gemini-Web2API %.*s)\n",
               static_cast<int>(kPinnedGeminiWebVersion.size()),
               kPinnedGeminiWebVersion.data());
   std::printf("Data dir:      %s\n", dir.c_str());
@@ -1519,34 +2019,65 @@ int print_gemini_web_plugin_status(const std::string& plugin_dir,
                        : ("NOT INSTALLED (" + err + ")").c_str());
 
   ManagedPluginSecrets secrets{};
-  std::string sec_err;
-  const bool has_sec = load_or_create_plugin_secrets(dir, secrets, sec_err);
+  const bool has_sec = try_load_existing_plugin_secrets(dir, secrets);
 
-  const auto root_probe =
-      loopback_http_request(sidecar_port, "GET", "/", {}, {}, 800);
-  if (!root_probe.connected || root_probe.status != 200) {
+  const auto ready_probe =
+      loopback_http_request(sidecar_port, "GET", "/readyz", {}, {}, 800);
+  if (!ready_probe.connected ||
+      (ready_probe.status != 200 && ready_probe.status != 503)) {
     std::printf(
         "Daemon (:%u): stopped (starts automatically with 'lexweir serve' or 'lexweir wrap')\n",
         static_cast<unsigned>(sidecar_port));
     return verified ? 0 : 1;
   }
 
-  std::printf("Daemon (:%u): running (loopback 127.0.0.1)\n",
-              static_cast<unsigned>(sidecar_port));
+  std::printf("Daemon (:%u): running (loopback 127.0.0.1, readyz=%u)\n",
+              static_cast<unsigned>(sidecar_port),
+              static_cast<unsigned>(ready_probe.status));
+
+  bool printed_accounts = false;
+  {
+    simdjson::dom::parser p;
+    simdjson::dom::element d;
+    if (p.parse(ready_probe.body).get(d) == simdjson::SUCCESS) {
+      std::uint64_t accounts = 0;
+      std::uint64_t available = 0;
+      std::string_view ver{};
+      const bool has_acc = (d["accounts"].get_uint64().get(accounts) == simdjson::SUCCESS);
+      const bool has_avail = (d["available"].get_uint64().get(available) == simdjson::SUCCESS);
+      if (d["version"].get_string().get(ver) == simdjson::SUCCESS && !ver.empty()) {
+        std::printf("Runtime ver:   %.*s\n", static_cast<int>(ver.size()), ver.data());
+      }
+      if (has_acc || has_avail) {
+        std::printf("Accounts:      %llu available / %llu total\n",
+                    static_cast<unsigned long long>(available),
+                    static_cast<unsigned long long>(accounts));
+        printed_accounts = true;
+      }
+    }
+  }
+
   if (has_sec) {
-    const auto ck = loopback_http_request(
-        sidecar_port, "GET", "/admin/api/cookies", secrets.admin_token, {}, 1500);
-    if (ck.connected && ck.status == 200) {
-      simdjson::dom::parser p;
-      simdjson::dom::element d;
-      std::uint64_t total = 0;
-      std::uint64_t enabled = 0;
-      if (p.parse(ck.body).get(d) == simdjson::SUCCESS) {
-        (void)d["total"].get_uint64().get(total);
-        (void)d["enabled"].get_uint64().get(enabled);
-        std::printf("Cookie pool:   %llu enabled / %llu total\n",
-                    static_cast<unsigned long long>(enabled),
-                    static_cast<unsigned long long>(total));
+    if (!printed_accounts) {
+      std::string admin_cookie;
+      std::string login_err;
+      if (admin_login_cookie(sidecar_port, secrets.admin_token, admin_cookie, login_err)) {
+        const auto st_res = loopback_http_request(
+            sidecar_port, "GET", "/api/status", {}, {}, 1500, admin_cookie);
+        core::secure_zero(admin_cookie.data(), admin_cookie.size());
+        if (st_res.connected && st_res.status == 200) {
+          simdjson::dom::parser p;
+          simdjson::dom::element d;
+          if (p.parse(st_res.body).get(d) == simdjson::SUCCESS) {
+            std::uint64_t accounts = 0;
+            std::uint64_t available = 0;
+            (void)d["accounts"].get_uint64().get(accounts);
+            (void)d["available"].get_uint64().get(available);
+            std::printf("Accounts:      %llu available / %llu total\n",
+                        static_cast<unsigned long long>(available),
+                        static_cast<unsigned long long>(accounts));
+          }
+        }
       }
     }
     const auto mr = loopback_http_request(
@@ -1581,7 +2112,7 @@ int run_plugin_cli_command(int argc, char** argv) {
       std::string_view(argv[2]) == "-h") {
     std::puts(
         "Usage:\n"
-        "  lexweir plugin install gemini-web [--proxy <proxy_url> | --clear-proxy] [--from-file <bin>]\n"
+        "  lexweir plugin install gemini-web [--proxy <proxy_url> | --clear-proxy] [--from-file <tar.gz|bin>]\n"
         "  lexweir plugin login   gemini-web [--clipboard | --cookie-file <file>] [--authuser 0..9] [--proxy <proxy_url> | --clear-proxy]\n"
         "  lexweir plugin status  [gemini-web]");
     return (argc < 3) ? 2 : 0;

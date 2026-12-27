@@ -97,6 +97,13 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Assert `OpenAiRequestRewriteHook` maps `xhigh -> high` + `@think=high` / `-thinking` while keeping plain requests on a zero-copy fast path, and assert `PromptToolShimHook` preserves `reasoning_content`, `reasoning`, `tool_calls`, and `usage.completion_tokens_details.reasoning_tokens` across SSE (with `ScopedZeroHeapCheck == 0`) and non-streaming JSON in `tests/pipeline/tool_prompt_shim_test.cpp` and `tests/net/gateway_e2e_test.cpp`.
 - `Seen 1×` (2026-12-26)
 
+### Verify `.tar.gz` archive SHA-256 before `tar`, reject unsafe archive members, and bind extracted binaries via a `0600` manifest + `gw_admin` cookie auth
+
+- **Why & Evidence**: Migrating the managed `gemini-web` sidecar from raw single-file binaries (`gemini-web2api-go v4.37.0`) to `.tar.gz` headless CLI releases (`Mag1cFall/Gemini-Web2API v0.2.4`) introduced three subtle failure modes: (1) extracting a `.tar.gz` before verifying its pinned SHA-256 or without inspecting `tar -tzf` members exposes the plugin directory to `..` path traversal and symlink overwrites; (2) checking `GET /` instead of `GET /readyz` (200 ready / 503 pre-login) caused startup polling and pre-login status probes to fail before the first cookie was imported; and (3) leaving legacy `bin/gemini-web2api-go` alongside `bin/gemini-web2api` risked dual-process cookie rotation conflicts.
+- **How to Test**:
+  - Assert `.tar.gz` SHA-256 mismatch deletes the temp archive before `tar` runs, path-traversal (`../`) tar archives fail closed, extracted `bin/gemini-web2api` tampering fails `verify_installed_gemini_web_binary` via `gemini-web2api.manifest.json`, legacy `bin/gemini-web2api-go` is unlinked on install, `ManagedSidecarSupervisor` passes zero secrets on `argv` while injecting `PROXY_API_KEY` + `ADMIN_PASSWORD` via `envp`, and `login_gemini_web_plugin` authenticates via `POST /api/auth/login` (`gw_admin` cookie) -> `PUT /api/config` -> `POST /api/accounts/import/cookie` in `tests/cli/plugin_manager_test.cpp`.
+- `Seen 1×` (2026-12-27)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*

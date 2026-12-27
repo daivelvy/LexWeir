@@ -4,17 +4,22 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <netinet/in.h>
 #include <poll.h>
+#include <spawn.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+extern char** environ;
 
 namespace {
 
@@ -27,25 +32,89 @@ std::string make_temp_plugin_dir(std::string_view suffix) {
   return p;
 }
 
+int run_cmd(const std::vector<std::string>& args) {
+  std::vector<char*> argv;
+  argv.reserve(args.size() + 1);
+  for (const auto& s : args) {
+    argv.push_back(const_cast<char*>(s.c_str()));
+  }
+  argv.push_back(nullptr);
+  pid_t pid = -1;
+  if (::posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ) != 0) {
+    return -1;
+  }
+  int st = 0;
+  while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+  }
+  return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+std::uint16_t pick_free_loopback_port() {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    return 0;
+  }
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    (void)::close(fd);
+    return 0;
+  }
+  socklen_t len = sizeof(addr);
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+    (void)::close(fd);
+    return 0;
+  }
+  const std::uint16_t port = ntohs(addr.sin_port);
+  (void)::close(fd);
+  return port;
+}
+
 }  // namespace
 
-TEST(PluginManagerTest, EnforcesPinnedSha256VerificationAndDeletesTamperedBinaries) {
+TEST(PluginManagerTest, EnforcesPinnedSha256VerificationTarGzExtractionAndLegacyCleanup) {
   using namespace lexweir::cli;
 
-  const std::string dir = make_temp_plugin_dir("sha256");
-  const std::string fake_archive = dir + "/fake_sidecar_src.bin";
+  const std::string dir = make_temp_plugin_dir("sha256_targz");
+  const auto asset = current_platform_gemini_web_asset();
+  ASSERT_FALSE(asset.platform_key.empty());
+  ASSERT_EQ(asset.expected_sha256_hex.size(), 64u);
+  EXPECT_TRUE(asset.asset_filename.find("gemini-web2api-v0.2.4-") == 0);
+
+  // Build a synthetic .tar.gz matching the Mag1cFall/Gemini-Web2API v0.2.4 layout.
+  const std::string pkg_dir_name = std::string(
+      asset.asset_filename.substr(0, asset.asset_filename.size() - std::strlen(".tar.gz")));
+  const std::string stage_src = dir + "/src_pkg";
+  std::filesystem::create_directories(stage_src + "/" + pkg_dir_name);
+  const std::string inner_bin = stage_src + "/" + pkg_dir_name + "/gemini-web2api";
   {
-    std::ofstream ofs(fake_archive, std::ios::binary);
-    ofs << "#!/bin/sh\necho fake-gemini-web2api-go-v4.37.0\n";
+    std::ofstream ofs(inner_bin, std::ios::binary);
+    ofs << "#!/bin/sh\necho fake-Mag1cFall-Gemini-Web2API-v0.2.4\n";
   }
+  ASSERT_EQ(::chmod(inner_bin.c_str(), 0755), 0);
+
+  const std::string fake_archive = dir + "/" + std::string(asset.asset_filename);
+  ASSERT_EQ(run_cmd({"tar", "-czf", fake_archive, "-C", stage_src, pkg_dir_name}), 0);
 
   const std::string real_sha = compute_file_sha256_hex(fake_archive);
   ASSERT_EQ(real_sha.size(), 64u);
 
+  // Plant a legacy gemini-web2api-go binary to verify upgrade removes it.
+  const std::string install_root = dir + "/install_root";
+  std::filesystem::create_directories(install_root + "/bin");
+  const std::string legacy_bin = install_root + "/bin/gemini-web2api-go";
+  {
+    std::ofstream ofs(legacy_bin, std::ios::binary);
+    ofs << "#!/bin/sh\necho legacy-v4.37.0\n";
+  }
+  ASSERT_TRUE(std::filesystem::exists(legacy_bin));
+
   // 1. Tampered / mismatched SHA-256 MUST fail closed and leave zero installed binary!
   {
     PluginInstallOptions bad_opts{};
-    bad_opts.plugin_dir = dir + "/install_root";
+    bad_opts.plugin_dir = install_root;
     bad_opts.local_archive_path = fake_archive;
     bad_opts.expected_sha256_override =
         "0000000000000000000000000000000000000000000000000000000000000000";
@@ -53,13 +122,14 @@ TEST(PluginManagerTest, EnforcesPinnedSha256VerificationAndDeletesTamperedBinari
     std::string err;
     EXPECT_FALSE(install_gemini_web_plugin(bad_opts, err));
     EXPECT_TRUE(err.find("SHA-256") != std::string::npos);
-    EXPECT_FALSE(std::filesystem::exists(bad_opts.plugin_dir + "/bin/gemini-web2api-go"));
+    EXPECT_FALSE(std::filesystem::exists(install_root + "/bin/gemini-web2api"));
   }
 
-  // 2. Exact SHA-256 match installs executable (0755) + 0600 secrets.json + 127.0.0.1 config.json!
+  // 2. Exact SHA-256 match extracts bin/gemini-web2api (0755), writes manifest + 0600 secrets/config,
+  //    creates auth/ (0700), and removes legacy bin/gemini-web2api-go!
   {
     PluginInstallOptions ok_opts{};
-    ok_opts.plugin_dir = dir + "/install_root";
+    ok_opts.plugin_dir = install_root;
     ok_opts.local_archive_path = fake_archive;
     ok_opts.expected_sha256_override = real_sha;
 
@@ -68,23 +138,68 @@ TEST(PluginManagerTest, EnforcesPinnedSha256VerificationAndDeletesTamperedBinari
 
     std::string verified_bin;
     ASSERT_TRUE(verify_installed_gemini_web_binary(
-        ok_opts.plugin_dir, real_sha, verified_bin, err));
+        install_root, real_sha, verified_bin, err));
     EXPECT_TRUE(std::filesystem::exists(verified_bin));
+    EXPECT_TRUE(verified_bin.ends_with("/bin/gemini-web2api"));
+    EXPECT_FALSE(std::filesystem::exists(legacy_bin));
+    EXPECT_TRUE(std::filesystem::is_directory(install_root + "/auth"));
 
     struct stat st_sec {};
-    ASSERT_EQ(::stat((ok_opts.plugin_dir + "/secrets.json").c_str(), &st_sec), 0);
+    ASSERT_EQ(::stat((install_root + "/secrets.json").c_str(), &st_sec), 0);
     EXPECT_EQ(st_sec.st_mode & 0777, 0600);
 
     struct stat st_cfg {};
-    ASSERT_EQ(::stat((ok_opts.plugin_dir + "/config.json").c_str(), &st_cfg), 0);
+    ASSERT_EQ(::stat((install_root + "/config.json").c_str(), &st_cfg), 0);
     EXPECT_EQ(st_cfg.st_mode & 0777, 0600);
 
-    std::ifstream cfg_in(ok_opts.plugin_dir + "/config.json");
+    std::ifstream cfg_in(install_root + "/config.json");
     const std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
                                std::istreambuf_iterator<char>());
     EXPECT_TRUE(cfg_text.find("\"host\": \"127.0.0.1\"") != std::string::npos);
-    EXPECT_TRUE(cfg_text.find("\"strict_model\": false") != std::string::npos);
+    EXPECT_TRUE(cfg_text.find("\"open_ui\": false") != std::string::npos);
+    EXPECT_TRUE(cfg_text.find("\"save_history\": false") != std::string::npos);
+
+    // 3. Post-install binary tampering MUST fail verify_installed_gemini_web_binary!
+    {
+      std::ofstream tamper(verified_bin, std::ios::binary | std::ios::app);
+      tamper << "# tampered\n";
+    }
+    std::string dummy_bin;
+    EXPECT_FALSE(verify_installed_gemini_web_binary(
+        install_root, real_sha, dummy_bin, err));
+    EXPECT_TRUE(err.find("SHA-256") != std::string::npos);
   }
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(PluginManagerTest, RejectsTarGzPathTraversalArchive) {
+  using namespace lexweir::cli;
+
+  const std::string dir = make_temp_plugin_dir("tar_traversal");
+  const std::string evil_tar = dir + "/evil.tar.gz";
+  const std::string py_code =
+      "import io, sys, tarfile\n"
+      "with tarfile.open(sys.argv[1], 'w:gz') as tf:\n"
+      "    ti = tarfile.TarInfo('../escape_gemini_web2api')\n"
+      "    data = b'pwned'\n"
+      "    ti.size = len(data)\n"
+      "    tf.addfile(ti, io.BytesIO(data))\n";
+  ASSERT_EQ(run_cmd({"python3", "-c", py_code, evil_tar}), 0);
+
+  const std::string evil_sha = compute_file_sha256_hex(evil_tar);
+  ASSERT_EQ(evil_sha.size(), 64u);
+
+  PluginInstallOptions opts{};
+  opts.plugin_dir = dir + "/install_root";
+  opts.local_archive_path = evil_tar;
+  opts.expected_sha256_override = evil_sha;
+
+  std::string err;
+  EXPECT_FALSE(install_gemini_web_plugin(opts, err));
+  EXPECT_TRUE(err.find("unsafe tar archive member") != std::string::npos);
+  EXPECT_FALSE(std::filesystem::exists(opts.plugin_dir + "/bin/gemini-web2api"));
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -129,6 +244,7 @@ upstreams:
 routes:
   - agent: zcode
     default_upstream: gw
+    reasoning_effort_max: high
 )";
 
   auto loaded = parse_gateway_policy_yaml(kValidYaml, 1);
@@ -183,46 +299,121 @@ routes:
   std::filesystem::remove_all(dir, ec);
 }
 
-TEST(PluginManagerTest, StrictModelDefaultsFalseAndPreservesExplicitTrue) {
+TEST(PluginManagerTest, SpawnsHeadlessSidecarWithZeroArgvSecretsAndSanitizedEnv) {
   using namespace lexweir::cli;
+  using namespace lexweir::policy;
 
-  const std::string dir = make_temp_plugin_dir("strict_model");
-  ManagedPluginSecrets sec{};
+  const std::string dir = make_temp_plugin_dir("spawn_env");
+  const std::uint16_t port = pick_free_loopback_port();
+  ASSERT_TRUE(port > 0);
+
+  const std::string dump_file = dir + "/spawn_dump.json";
+  const std::string stub_bin = dir + "/stub_gemini_web2api.py";
+  {
+    std::ofstream ofs(stub_bin, std::ios::binary);
+    ofs << "#!/usr/bin/env python3\n"
+           "import http.server, json, os, signal, sys\n"
+           "dump_path = '" << dump_file << "'\n"
+           "listen_idx = sys.argv.index('--listen') + 1\n"
+           "host, port_s = sys.argv[listen_idx].rsplit(':', 1)\n"
+           "info = {\n"
+           "  'argv': sys.argv,\n"
+           "  'cwd': os.getcwd(),\n"
+           "  'PROXY_API_KEY': os.environ.get('PROXY_API_KEY', ''),\n"
+           "  'ADMIN_AUTH_ENABLED': os.environ.get('ADMIN_AUTH_ENABLED', ''),\n"
+           "  'ADMIN_USERNAME': os.environ.get('ADMIN_USERNAME', ''),\n"
+           "  'ADMIN_PASSWORD': os.environ.get('ADMIN_PASSWORD', ''),\n"
+           "  'GEMINI_SAVE_HISTORY': os.environ.get('GEMINI_SAVE_HISTORY', ''),\n"
+           "  'OPEN_UI': os.environ.get('OPEN_UI', ''),\n"
+           "  'LISTEN_ADDR': os.environ.get('LISTEN_ADDR', ''),\n"
+           "  'GEMINI_AUTH_STATES': os.environ.get('GEMINI_AUTH_STATES', ''),\n"
+           "  'PROXY': os.environ.get('PROXY', ''),\n"
+           "}\n"
+           "with open(dump_path, 'w') as f:\n"
+           "    json.dump(info, f)\n"
+           "class H(http.server.BaseHTTPRequestHandler):\n"
+           "    def log_message(self, *args): pass\n"
+           "    def do_GET(self):\n"
+           "        if self.path == '/readyz':\n"
+           "            b = b'{\"status\":\"ok\",\"accounts\":1,\"available\":1,\"version\":\"v0.2.4\"}'\n"
+           "            self.send_response(200)\n"
+           "            self.send_header('Content-Type', 'application/json')\n"
+           "            self.send_header('Content-Length', str(len(b)))\n"
+           "            self.end_headers()\n"
+           "            self.wfile.write(b)\n"
+           "        elif self.path == '/v1/models':\n"
+           "            b = b'{\"data\":[{\"id\":\"gemini-4-neon\"}]}'\n"
+           "            self.send_response(200)\n"
+           "            self.send_header('Content-Type', 'application/json')\n"
+           "            self.send_header('Content-Length', str(len(b)))\n"
+           "            self.end_headers()\n"
+           "            self.wfile.write(b)\n"
+           "        else:\n"
+           "            self.send_response(404)\n"
+           "            self.end_headers()\n"
+           "srv = http.server.HTTPServer((host, int(port_s)), H)\n"
+           "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+           "srv.serve_forever()\n";
+  }
+  ASSERT_EQ(::chmod(stub_bin.c_str(), 0755), 0);
+
+  const std::string stub_sha = compute_file_sha256_hex(stub_bin);
+  PluginInstallOptions iopts{};
+  iopts.plugin_dir = dir;
+  iopts.local_archive_path = stub_bin;
+  iopts.sidecar_port = port;
+  iopts.expected_sha256_override = stub_sha;
   std::string err;
+  ASSERT_TRUE(install_gemini_web_plugin(iopts, err));
 
-  ASSERT_TRUE(ensure_plugin_runtime_files(dir, 4982, {}, sec, err));
-  {
-    std::ifstream cfg_in(dir + "/config.json");
-    const std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
-                               std::istreambuf_iterator<char>());
-    EXPECT_TRUE(cfg_text.find("\"strict_model\": false") != std::string::npos);
-  }
+  ManagedPluginSecrets sec{};
+  ASSERT_TRUE(ensure_plugin_runtime_files(dir, port, {}, sec, err));
 
-  // Explicitly enable strict_model in config.json and verify preservation across re-sync.
-  {
-    std::ifstream cfg_in(dir + "/config.json");
-    std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
+  RuntimeGatewayPolicy pol{};
+  UpstreamEndpointPolicy up{};
+  up.id = "local_gemini_web";
+  up.host = "127.0.0.1";
+  up.port = port;
+  up.managed_plugin = "gemini-web";
+  pol.upstreams.push_back(up);
+
+  ManagedSidecarSupervisor sup;
+  ASSERT_TRUE(sup.start_for_policy(pol, dir, false, err, {}, stub_sha));
+  EXPECT_TRUE(sup.owns_child());
+  EXPECT_EQ(print_gemini_web_plugin_status(dir, port, stub_sha), 0);
+
+  std::ifstream din(dump_file);
+  ASSERT_TRUE(din.is_open());
+  const std::string dump((std::istreambuf_iterator<char>(din)),
                          std::istreambuf_iterator<char>());
-    const std::size_t pos = cfg_text.find("\"strict_model\": false");
-    ASSERT_TRUE(pos != std::string::npos);
-    cfg_text.replace(pos, std::strlen("\"strict_model\": false"), "\"strict_model\": true");
-    std::ofstream cfg_out(dir + "/config.json", std::ios::binary | std::ios::trunc);
-    cfg_out << cfg_text;
-  }
+  // Verify zero secret leakage in argv!
+  const std::size_t argv_pos = dump.find("\"argv\":");
+  const std::size_t cwd_pos = dump.find("\"cwd\":");
+  ASSERT_TRUE(argv_pos != std::string::npos && cwd_pos != std::string::npos);
+  const std::string argv_slice = dump.substr(argv_pos, cwd_pos - argv_pos);
+  EXPECT_TRUE(argv_slice.find("--listen") != std::string::npos);
+  EXPECT_TRUE(argv_slice.find("127.0.0.1:" + std::to_string(port)) != std::string::npos);
+  EXPECT_TRUE(argv_slice.find("--open-ui=false") != std::string::npos);
+  EXPECT_TRUE(argv_slice.find(sec.api_key) == std::string::npos);
+  EXPECT_TRUE(argv_slice.find(sec.admin_token) == std::string::npos);
 
-  ASSERT_TRUE(ensure_plugin_runtime_files(dir, 4982, {}, sec, err));
-  {
-    std::ifstream cfg_in(dir + "/config.json");
-    const std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
-                               std::istreambuf_iterator<char>());
-    EXPECT_TRUE(cfg_text.find("\"strict_model\": true") != std::string::npos);
-  }
+  // Verify sanitized envp values!
+  EXPECT_TRUE(dump.find("\"PROXY_API_KEY\": \"" + sec.api_key + "\"") != std::string::npos);
+  EXPECT_TRUE(dump.find("\"ADMIN_AUTH_ENABLED\": \"true\"") != std::string::npos);
+  EXPECT_TRUE(dump.find("\"ADMIN_USERNAME\": \"admin\"") != std::string::npos);
+  EXPECT_TRUE(dump.find("\"ADMIN_PASSWORD\": \"" + sec.admin_token + "\"") != std::string::npos);
+  EXPECT_TRUE(dump.find("\"GEMINI_SAVE_HISTORY\": \"false\"") != std::string::npos);
+  EXPECT_TRUE(dump.find("\"OPEN_UI\": \"false\"") != std::string::npos);
+  EXPECT_TRUE(dump.find("\"LISTEN_ADDR\": \"127.0.0.1:" + std::to_string(port) + "\"") != std::string::npos);
+
+  sup.stop();
+  EXPECT_FALSE(sup.owns_child());
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }
 
-TEST(PluginManagerTest, ClearProxyClearsConfigAndSidecarPoolAndImportsLargeCookie) {
+TEST(PluginManagerTest, ClearProxyUpdatesConfigAndSidecarAndImportsLargeCookieViaAdminApi) {
   using namespace lexweir::cli;
 
   // Reject mutually exclusive --proxy and --clear-proxy with exit code 2.
@@ -258,7 +449,9 @@ TEST(PluginManagerTest, ClearProxyClearsConfigAndSidecarPoolAndImportsLargeCooki
   EXPECT_FALSE(ensure_plugin_runtime_files(
       dir, 4982, "http://127.0.0.1:7890", sec, err, true));
 
-  // 2. Start a loopback stub sidecar server to verify proxy cleanup + >4096B cookie import.
+  // 2. Start a loopback stub Mag1cFall/Gemini-Web2API server to verify:
+  //    /readyz (503 pre-login) + POST /api/auth/login (gw_admin cookie)
+  //    + PUT /api/config (clear proxy) + POST /api/accounts/import/cookie (>5000B cookie).
   const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
   ASSERT_TRUE(listen_fd >= 0);
   int yes = 1;
@@ -276,9 +469,10 @@ TEST(PluginManagerTest, ClearProxyClearsConfigAndSidecarPoolAndImportsLargeCooki
   const std::uint16_t stub_port = ntohs(addr.sin_port);
 
   std::atomic<bool> stop_stub{false};
-  std::atomic<bool> saw_get_proxies{false};
-  std::atomic<bool> saw_del_proxy_1{false};
-  std::atomic<bool> saw_del_proxy_2{false};
+  std::atomic<bool> saw_readyz{false};
+  std::atomic<bool> saw_auth_login{false};
+  std::atomic<bool> saw_put_config_clear_proxy{false};
+  std::atomic<bool> saw_import_with_admin_cookie{false};
   std::atomic<std::size_t> cookie_post_body_len{0};
   std::string captured_cookie_body;
 
@@ -330,31 +524,54 @@ TEST(PluginManagerTest, ClearProxyClearsConfigAndSidecarPoolAndImportsLargeCooki
       const std::size_t line_end = raw_req.find("\r\n");
       const std::string req_line =
           (line_end == std::string::npos) ? raw_req : raw_req.substr(0, line_end);
+      const std::string req_hdrs =
+          (header_end == std::string::npos) ? raw_req : raw_req.substr(0, header_end);
+      const std::string req_body =
+          (header_end == std::string::npos) ? std::string()
+                                            : raw_req.substr(header_end + 4, content_length);
+
+      std::string status_line = "HTTP/1.1 200 OK";
+      std::string extra_hdrs;
       std::string resp_body = "{}";
-      if (req_line.rfind("GET /v1/models ", 0) == 0) {
-        resp_body = "{\"data\":[{\"id\":\"gemini-4-neon\"}]}";
-      } else if (req_line.rfind("GET /admin/api/proxies ", 0) == 0) {
-        saw_get_proxies.store(true, std::memory_order_relaxed);
-        resp_body =
-            "{\"proxies\":[{\"id\":1,\"url\":\"http://127.0.0.1:7890\"},"
-            "{\"id\":\"p2\",\"url\":\"http://127.0.0.1:7891\"}]}";
-      } else if (req_line.rfind("DELETE /admin/api/proxies/1 ", 0) == 0) {
-        saw_del_proxy_1.store(true, std::memory_order_relaxed);
-        resp_body = "{\"deleted\":true}";
-      } else if (req_line.rfind("DELETE /admin/api/proxies/p2 ", 0) == 0) {
-        saw_del_proxy_2.store(true, std::memory_order_relaxed);
-        resp_body = "{\"deleted\":true}";
-      } else if (req_line.rfind("POST /admin/api/cookies ", 0) == 0) {
-        if (header_end != std::string::npos) {
-          captured_cookie_body = raw_req.substr(header_end + 4, content_length);
-          cookie_post_body_len.store(captured_cookie_body.size(), std::memory_order_relaxed);
+      if (req_line.rfind("GET /readyz ", 0) == 0) {
+        saw_readyz.store(true, std::memory_order_relaxed);
+        status_line = "HTTP/1.1 503 Service Unavailable";
+        resp_body = "{\"status\":\"not_ready\",\"accounts\":0,\"available\":0,\"version\":\"v0.2.4\"}";
+      } else if (req_line.rfind("GET /v1/models ", 0) == 0) {
+        resp_body = "{\"data\":[{\"id\":\"gemini-4-neon\"},{\"id\":\"gemini-4-carbon\"}]}";
+      } else if (req_line.rfind("POST /api/auth/login ", 0) == 0) {
+        if (req_body.find("\"username\":\"admin\"") != std::string::npos &&
+            req_body.find(sec.admin_token) != std::string::npos) {
+          saw_auth_login.store(true, std::memory_order_relaxed);
+          extra_hdrs = "Set-Cookie: gw_admin=stub_sess_tok_99; HttpOnly; Path=/\r\n";
+          resp_body = "{\"ok\":true}";
+        } else {
+          status_line = "HTTP/1.1 401 Unauthorized";
+          resp_body = "{\"error\":\"bad_creds\"}";
         }
-        resp_body = "{\"ok\":true}";
+      } else if (req_line.rfind("PUT /api/config ", 0) == 0) {
+        if (req_hdrs.find("Cookie: gw_admin=stub_sess_tok_99") != std::string::npos &&
+            req_body.find("\"proxy\":\"\"") != std::string::npos) {
+          saw_put_config_clear_proxy.store(true, std::memory_order_relaxed);
+          resp_body = "{\"ok\":true}";
+        } else {
+          status_line = "HTTP/1.1 401 Unauthorized";
+        }
+      } else if (req_line.rfind("POST /api/accounts/import/cookie ", 0) == 0) {
+        if (req_hdrs.find("Cookie: gw_admin=stub_sess_tok_99") != std::string::npos) {
+          saw_import_with_admin_cookie.store(true, std::memory_order_relaxed);
+          captured_cookie_body = req_body;
+          cookie_post_body_len.store(captured_cookie_body.size(), std::memory_order_relaxed);
+          resp_body = "{\"ok\":true}";
+        } else {
+          status_line = "HTTP/1.1 401 Unauthorized";
+        }
       }
 
       const std::string resp =
-          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
-          "Content-Length: " + std::to_string(resp_body.size()) + "\r\n\r\n" + resp_body;
+          status_line + "\r\nContent-Type: application/json\r\nConnection: close\r\n" +
+          extra_hdrs + "Content-Length: " + std::to_string(resp_body.size()) +
+          "\r\n\r\n" + resp_body;
       (void)::send(cfd, resp.data(), resp.size(), 0);
       (void)::close(cfd);
     }
@@ -382,11 +599,13 @@ TEST(PluginManagerTest, ClearProxyClearsConfigAndSidecarPoolAndImportsLargeCooki
   (void)::close(listen_fd);
 
   ASSERT_TRUE(ok);
-  ASSERT_EQ(models.size(), 1u);
+  ASSERT_EQ(models.size(), 2u);
   EXPECT_EQ(models[0], "gemini-4-neon");
-  EXPECT_TRUE(saw_get_proxies.load());
-  EXPECT_TRUE(saw_del_proxy_1.load());
-  EXPECT_TRUE(saw_del_proxy_2.load());
+  EXPECT_EQ(models[1], "gemini-4-carbon");
+  EXPECT_TRUE(saw_readyz.load());
+  EXPECT_TRUE(saw_auth_login.load());
+  EXPECT_TRUE(saw_put_config_clear_proxy.load());
+  EXPECT_TRUE(saw_import_with_admin_cookie.load());
   EXPECT_TRUE(cookie_post_body_len.load() > 5000u);
   EXPECT_TRUE(captured_cookie_body.find("OSID=osid_5k_token") != std::string::npos);
   EXPECT_TRUE(captured_cookie_body.find("__Secure-1PSID=psid_5k_token") != std::string::npos);

@@ -32,7 +32,7 @@
 
 ```yaml
 upstreams:
-  # Built-in gemini-web2api-go v4.37.0 (web_channel; standard model names, XML tool shim)
+  # Built-in Mag1cFall/Gemini-Web2API v0.2.4 (processSession; Low/Medium/High thinking, XML or native tools)
   - id: local_gemini_web
     plugin: gemini-web
     host: 127.0.0.1

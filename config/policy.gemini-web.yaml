@@ -1,6 +1,8 @@
 # LexWeir Multi-Agent Local Gateway Policy (Managed Gemini Web Plugin)
 # `plugin: gemini-web` instructs LexWeir to auto-install (SHA-256 verified),
-# spawn, and supervise gemini-web2api-go v4.37.0 on 127.0.0.1:4982/v1.
+# spawn, and supervise Mag1cFall/Gemini-Web2API v0.2.4 on 127.0.0.1:4982/v1.
+# Both `tool_mode: xml_shim` (default, cross-protocol compatible with Claude/ZCode)
+# and `tool_mode: native` (upstream fenced tool bridging) are supported.
 listen:
   host: 127.0.0.1
   port: 3425
@@ -21,9 +23,13 @@ upstreams:
 routes:
   - agent: zcode
     default_upstream: local_gemini_web
+    reasoning_effort_max: high
   - agent: claude
     default_upstream: local_gemini_web
+    reasoning_effort_max: high
   - agent: codex
     default_upstream: local_gemini_web
+    reasoning_effort_max: high
   - agent: default
     default_upstream: local_gemini_web
+    reasoning_effort_max: high
