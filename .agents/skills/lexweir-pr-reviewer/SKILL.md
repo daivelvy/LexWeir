@@ -28,13 +28,14 @@ For each prepared PR, inspect its diff (`gh pr diff <num>`), PR body, linked iss
 
 #### P0 — Hard Blocker (any hit -> `p0`, label `needs-human-review`)
 - Touches Maintainer Stop-Lines: `vcpkg.json`, `CMakeLists.txt` compiler/sanitizer flags, `.github/workflows/`, weakened `tests/guards/`, `docs/rfcs/`, new outbound network endpoint/telemetry, weakened `web_session_sidecar` or `@confidential` `fail_closed` fences, or reversed `docs/code-standards.md` boundaries.
+- Violates local UI / console security red lines: UI/API endpoints listening on non-loopback interfaces (not `127.0.0.1`), missing `Host` DNS-rebinding checks, or exposing plaintext cookies, API keys, or session secrets.
 - Violates C++20 architectural red lines: `L0 -> L4` layering breach, I/O/network/thread headers in `src/pipeline/`, Boost/`<regex>`/eager static `RE2`, mutexes or condition variables in `src/core/`, `src/pipeline/`, `src/net/`, steady-state heap allocations outside `ChunkArena`, or secrets not scrubbed via `SessionArena` + `core::secure_zero`.
 - Any CI check or local `ablation_verify.sh` / `ctest` gate failed.
 
 #### P1 — Evidence or Quality Risk (any hit -> `p1`, label `needs-human-review`)
 - Missing any of the 6 required PR evidences, or Red-Green proof is only a compile error / skipped test instead of a real behavioral `FAIL` -> `PASS`.
-- Runtime behavior changed without updating `docs/subsystems/*.md`, or missing `Closes #<issue>`.
-- `Explicit Unverified List` contains core user paths (e.g., macOS TTY/clipboard, live upstream protocol, cookie/auth flows) requiring human verification.
+- Runtime behavior (including UI routes, states, or API contracts) changed without updating `docs/subsystems/*.md` (e.g., `docs/subsystems/gui-shell.md`), or missing `Closes #<issue>`.
+- `Explicit Unverified List` contains core user paths (e.g., browser visual/interactive UI checks, macOS TTY/clipboard, live upstream protocol, cookie/auth flows) requiring human verification.
 - Scope creep significantly beyond the linked issue.
 
 #### P2 — Low-Risk Candidate (all satisfied -> `p2`, label `auto-reviewed:low-risk`)

@@ -17,7 +17,7 @@ Violating the project workflow or improvising outside these rules is strictly fo
 1. **`LESSONS.md`** — Read recent rework, cross-platform traps, and thin-verification failures so you never repeat a known mistake.
 2. **`docs/subsystems/README.md`** — **Sole source of current runtime truth on `main`**. Locate the owning subsystem contract for the code you touch and verify its linked `src/` files.
 3. **`docs/code-standards.md` & `docs/contributors.md`** — Follow C++20 physical layering, isolated `git worktree` rules, Maintainer stop-lines (`vcpkg.json` / `CMakeLists.txt` / guard budgets), and the 6 required PR evidences.
-4. **Claimed GitHub Issue Card (`gh issue view <num>`)** — Proposals and task cards live in **GitHub Issues** (pure Magpie mode; never store proposal docs in `docs/rfcs/`). Read only the single Issue assigned to your worktree. When your PR merges, link `Closes #<num>` and update the target runtime contract under `docs/subsystems/` in the **same PR**.
+4. **Claimed GitHub Issue Card (`gh issue view <num>`)** — Proposals, task cards, and UI/interface specs (wireframes, screenshots, interaction states) live exclusively in **GitHub Issues** (pure Magpie mode; never store proposal docs in `docs/rfcs/`). Read only the single Issue assigned to your worktree. When your PR merges, link `Closes #<num>` and update the target runtime contract under `docs/subsystems/` (e.g., `docs/subsystems/gui-shell.md` for UI changes) in the **same PR**.
 
 ## 2. Non-Negotiable C++20 Architectural Red Lines
 
@@ -32,6 +32,7 @@ Violating the project workflow or improvising outside these rules is strictly fo
   - Per-SSE-frame scratch parsing/serialization must use `core::ChunkArena` (32KB inline) and call `reset_chunk()` after each frame flush (**0 steady-state global heap allocations**).
   - Session secret mappings (`__LEXW_SEC_XXXX_`) must live in `core::SessionArena` (16KB inline + tracked spillovers) and be physically scrubbed via `core::secure_zero` upon teardown.
 - **Opt-In User Control**: Never mutate external Agent configs permanently without explicit user request, and keep semantic-lossy transforms (such as `tree-sitter` AST folding) strictly **Opt-In**.
+- **Magpie-Style UI & Local Console Security**: Treat UI/local web console surfaces as regular subsystems (`docs/subsystems/gui-shell.md` records only merged runtime behavior; proposals/screenshots stay in GitHub Issues). All local UI endpoints must bind loopback-only (`127.0.0.1`), enforce `Host` header DNS-rebinding checks, and never expose plaintext cookies, API keys, or session secrets.
 
 ## 3. Mandatory Verification Loop (Before Every Commit / PR)
 
