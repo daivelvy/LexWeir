@@ -734,6 +734,39 @@ TEST(StreamingProxyCoreTest, TlsWriteAndShutdownAgainstAbruptlyClosedPeerNeverRa
   EphemeralTlsTestContext tls_ctx;
   ASSERT_TRUE(tls_ctx.init("tls-up.lexweir.internal"));
 
+  struct ScopedPeerThreadGuard {
+    std::atomic<bool>* release_flag{nullptr};
+    int* client_fd{nullptr};
+    SSL** client_ssl{nullptr};
+    std::thread* peer_thread{nullptr};
+
+    ScopedPeerThreadGuard(std::atomic<bool>* release,
+                          int* fd,
+                          SSL** ssl,
+                          std::thread* th) noexcept
+        : release_flag(release), client_fd(fd), client_ssl(ssl), peer_thread(th) {}
+
+    ~ScopedPeerThreadGuard() {
+      if (release_flag != nullptr) {
+        release_flag->store(true, std::memory_order_release);
+      }
+      if (client_ssl != nullptr && *client_ssl != nullptr) {
+        SSL_free(*client_ssl);
+        *client_ssl = nullptr;
+      }
+      if (client_fd != nullptr && *client_fd >= 0) {
+        ::close(*client_fd);
+        *client_fd = -1;
+      }
+      if (peer_thread != nullptr && peer_thread->joinable()) {
+        peer_thread->join();
+      }
+    }
+
+    ScopedPeerThreadGuard(const ScopedPeerThreadGuard&) = delete;
+    ScopedPeerThreadGuard& operator=(const ScopedPeerThreadGuard&) = delete;
+  };
+
   // Part A: Raw socketpair (NO pre-configured SO_NOSIGPIPE) using attach_nosigpipe_socket_bio.
   // Exercises both SSL_write and direct SSL_shutdown on an abruptly closed peer socket.
   for (int mode = 0; mode < 2; ++mode) {
@@ -741,6 +774,7 @@ TEST(StreamingProxyCoreTest, TlsWriteAndShutdownAgainstAbruptlyClosedPeerNeverRa
     int raw_pair[2]{-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, raw_pair), 0);
     std::atomic<bool> client_connected{false};
+    SSL* cli = nullptr;
 
     std::thread abrupt_server([&]() {
       SSL* srv = SSL_new(tls_ctx.server_ctx);
@@ -754,8 +788,10 @@ TEST(StreamingProxyCoreTest, TlsWriteAndShutdownAgainstAbruptlyClosedPeerNeverRa
       SSL_free(srv);
       ::close(raw_pair[1]);
     });
+    ScopedPeerThreadGuard peer_guard{
+        &client_connected, &raw_pair[0], &cli, &abrupt_server};
 
-    SSL* cli = SSL_new(tls_ctx.client_ctx);
+    cli = SSL_new(tls_ctx.client_ctx);
     ASSERT_TRUE(cli != nullptr);
     ASSERT_TRUE(attach_nosigpipe_socket_bio(cli, raw_pair[0]));
     EXPECT_EQ(SSL_get_fd(cli), raw_pair[0]);
@@ -771,7 +807,9 @@ TEST(StreamingProxyCoreTest, TlsWriteAndShutdownAgainstAbruptlyClosedPeerNeverRa
     }
     (void)SSL_shutdown(cli);
     SSL_free(cli);
+    cli = nullptr;
     ::close(raw_pair[0]);
+    raw_pair[0] = -1;
     EXPECT_EQ(g_sigpipe_signals_caught, 0)
         << "attach_nosigpipe_socket_bio allowed SIGPIPE during mode=" << mode;
   }
@@ -783,6 +821,7 @@ TEST(StreamingProxyCoreTest, TlsWriteAndShutdownAgainstAbruptlyClosedPeerNeverRa
     int pool_pair[2]{-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, pool_pair), 0);
     std::atomic<bool> client_acquired{false};
+    int unowned_client_fd = pool_pair[0];
 
     std::thread abrupt_upstream([&]() {
       SSL* srv = SSL_new(tls_ctx.server_ctx);
@@ -795,8 +834,14 @@ TEST(StreamingProxyCoreTest, TlsWriteAndShutdownAgainstAbruptlyClosedPeerNeverRa
       SSL_free(srv);
       ::close(pool_pair[1]);
     });
+    ScopedPeerThreadGuard peer_guard{
+        &client_acquired, &unowned_client_fd, nullptr, &abrupt_upstream};
 
-    UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return pool_pair[0]; });
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) {
+      const int fd = unowned_client_fd;
+      unowned_client_fd = -1;
+      return fd;
+    });
     UpstreamTargetSpec spec{"tls-up.lexweir.internal",
                             443,
                             /*use_tls=*/true,

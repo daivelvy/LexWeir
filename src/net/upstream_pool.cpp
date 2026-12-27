@@ -4,7 +4,9 @@
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
 
+#include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <netdb.h>
@@ -185,42 +187,52 @@ long nosigpipe_bio_ctrl(BIO* b, int cmd, long num, void* ptr) {
   }
 }
 
-struct NoSigpipeBioMethodHolder {
-  BIO_METHOD* method{nullptr};
+// Immortal lock-free process-wide BIO_METHOD singleton (zero mutexes / zero
+// __cxa_guard_acquire locks). Never freed at static-destruction time so live
+// SSL* objects on other threads can never observe a destroyed BIO_METHOD*.
+std::atomic<BIO_METHOD*> g_nosigpipe_bio_method{nullptr};
 
-  NoSigpipeBioMethodHolder() noexcept {
-    const int idx = BIO_get_new_index();
-    if (idx < 0) {
-      return;
-    }
-    BIO_METHOD* m = BIO_meth_new(
-        idx | BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR, kNoSigpipeBioName);
-    if (m == nullptr) {
-      return;
-    }
-    if (BIO_meth_set_write(m, &nosigpipe_bio_write) != 1 ||
-        BIO_meth_set_read(m, &nosigpipe_bio_read) != 1 ||
-        BIO_meth_set_puts(m, &nosigpipe_bio_puts) != 1 ||
-        BIO_meth_set_ctrl(m, &nosigpipe_bio_ctrl) != 1 ||
-        BIO_meth_set_create(m, &nosigpipe_bio_create) != 1 ||
-        BIO_meth_set_destroy(m, &nosigpipe_bio_destroy) != 1) {
-      BIO_meth_free(m);
-      return;
-    }
-    method = m;
+[[nodiscard]] BIO_METHOD* create_nosigpipe_bio_method() noexcept {
+  const int idx = BIO_get_new_index();
+  if (idx < 0) {
+    return nullptr;
   }
-
-  ~NoSigpipeBioMethodHolder() {
-    if (method != nullptr) {
-      BIO_meth_free(method);
-      method = nullptr;
-    }
+  BIO_METHOD* m = BIO_meth_new(
+      idx | BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR, kNoSigpipeBioName);
+  if (m == nullptr) {
+    return nullptr;
   }
-};
+  if (BIO_meth_set_write(m, &nosigpipe_bio_write) != 1 ||
+      BIO_meth_set_read(m, &nosigpipe_bio_read) != 1 ||
+      BIO_meth_set_puts(m, &nosigpipe_bio_puts) != 1 ||
+      BIO_meth_set_ctrl(m, &nosigpipe_bio_ctrl) != 1 ||
+      BIO_meth_set_create(m, &nosigpipe_bio_create) != 1 ||
+      BIO_meth_set_destroy(m, &nosigpipe_bio_destroy) != 1) {
+    BIO_meth_free(m);
+    return nullptr;
+  }
+  return m;
+}
 
 [[nodiscard]] BIO_METHOD* nosigpipe_socket_bio_method() noexcept {
-  static NoSigpipeBioMethodHolder holder;
-  return holder.method;
+  BIO_METHOD* existing = g_nosigpipe_bio_method.load(std::memory_order_acquire);
+  if (existing != nullptr) {
+    return existing;
+  }
+  BIO_METHOD* candidate = create_nosigpipe_bio_method();
+  if (candidate == nullptr) {
+    return nullptr;
+  }
+  BIO_METHOD* expected = nullptr;
+  if (g_nosigpipe_bio_method.compare_exchange_strong(
+          expected,
+          candidate,
+          std::memory_order_acq_rel,
+          std::memory_order_acquire)) {
+    return candidate;
+  }
+  BIO_meth_free(candidate);
+  return expected;
 }
 
 }  // namespace
@@ -590,7 +602,7 @@ UpstreamPool::AcquireResult UpstreamPool::acquire(const UpstreamTargetSpec& spec
   if (!attach_nosigpipe_socket_bio(ssl, fd)) {
     SSL_free(ssl);
     (void)::close(fd);
-    return AcquireResult{{}, false, "ssl_set_fd_failed"};
+    return AcquireResult{{}, false, "ssl_bio_attach_failed"};
   }
 
   for (;;) {
