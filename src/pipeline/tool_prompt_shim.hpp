@@ -17,6 +17,14 @@
 
 namespace lexweir::pipeline {
 
+// Derives a deterministic, session-stable 4-hex-char tool tag nonce using pure
+// C++20 SipHash-2-4 (zero OpenSSL dependency, zero heap allocations) keyed by
+// process-level random (key_k0, key_k1) over the first user message anchor.
+[[nodiscard]] std::array<char, 4> derive_session_tool_nonce(
+    std::uint64_t key_k0,
+    std::uint64_t key_k1,
+    std::string_view request_body) noexcept;
+
 // 4-state deterministic streaming automaton intercepting randomized nonce XML
 // tool blocks (<lexw_call_xxxx>...</lexw_call_xxxx>) from plain-text Web LLM
 // sidecars (e.g. gemini-web2api-go) without swallowing C++ template brackets.
@@ -25,6 +33,7 @@ struct XmlToolTagInterceptFsm {
     kStreamingText = 0,
     kMatchingOpenTag = 1,
     kCapturingToolPayload = 2,
+    kDrainingPostToolHallucination = 3,
   };
 
   enum class ResponseFormat : std::uint8_t {

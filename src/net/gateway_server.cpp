@@ -50,28 +50,25 @@ namespace {
   return pipeline::EgressProto::kOpenAiChat;
 }
 
-[[nodiscard]] std::array<char, 4> generate_random_hex_nonce() noexcept {
-  static constexpr char kHex[] = "0123456789abcdef";
-  unsigned char rnd[2]{0, 0};
-  if (RAND_bytes(rnd, sizeof(rnd)) != 1) {
-    try {
-      std::random_device rd;
-      const unsigned int v = rd();
-      rnd[0] = static_cast<unsigned char>(v & 0xFFu);
-      rnd[1] = static_cast<unsigned char>((v >> 8) & 0xFFu);
-    } catch (...) {
-      const auto ticks = static_cast<std::uint64_t>(
-          std::chrono::steady_clock::now().time_since_epoch().count());
-      rnd[0] = static_cast<unsigned char>(ticks & 0xFFu);
-      rnd[1] = static_cast<unsigned char>((ticks >> 8) & 0xFFu);
-    }
+void init_process_nonce_key(std::uint64_t& k0, std::uint64_t& k1) noexcept {
+  unsigned char key_bytes[16]{};
+  if (RAND_bytes(key_bytes, sizeof(key_bytes)) == 1) {
+    std::memcpy(&k0, key_bytes, sizeof(k0));
+    std::memcpy(&k1, key_bytes + sizeof(k0), sizeof(k1));
+    return;
   }
-  return {
-      kHex[(rnd[0] >> 4) & 0x0F],
-      kHex[rnd[0] & 0x0F],
-      kHex[(rnd[1] >> 4) & 0x0F],
-      kHex[rnd[1] & 0x0F],
-  };
+  try {
+    std::random_device rd;
+    k0 = (static_cast<std::uint64_t>(rd()) << 32) |
+         static_cast<std::uint64_t>(rd());
+    k1 = (static_cast<std::uint64_t>(rd()) << 32) |
+         static_cast<std::uint64_t>(rd());
+  } catch (...) {
+    const auto ticks = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    k0 = ticks ^ 0x736f6d6570736575ULL;
+    k1 = (ticks * 0x9e3779b97f4a7c15ULL) ^ 0x646f72616e646f6dULL;
+  }
 }
 
 // Composite PipelineHook chaining ProtocolBridgeHook <-> PromptToolShimHook when a
@@ -197,7 +194,9 @@ GatewayServer::GatewayServer(policy::RcuGatewayPolicyManager& policy_mgr,
                              int io_timeout_ms)
     : policy_mgr_(policy_mgr),
       custom_dialer_(std::move(custom_dialer)),
-      io_timeout_ms_(io_timeout_ms) {}
+      io_timeout_ms_(io_timeout_ms) {
+  init_process_nonce_key(nonce_k0_, nonce_k1_);
+}
 
 GatewayServer::~GatewayServer() { stop(); }
 
@@ -396,7 +395,8 @@ void GatewayServer::serve_client_connection(
           "{\"status\":\"ok\",\"service\":\"lexweir\",\"policy_generation\":" +
           std::to_string(policy_snap->generation) +
           ",\"total_requests\":" + std::to_string(m.total_requests) +
-          ",\"xml_shimmed_tool_calls\":" + std::to_string(m.xml_shimmed_tool_calls) + "}";
+          ",\"xml_shimmed_tool_calls\":" + std::to_string(m.xml_shimmed_tool_calls) +
+          ",\"policy_audited_requests\":" + std::to_string(m.policy_audited_requests) + "}";
       write_http_json_response(client_fd, 200, "OK", body, io_timeout_ms_);
       return;
     }
@@ -420,7 +420,16 @@ void GatewayServer::serve_client_connection(
     }
 
     const policy::RouteDecision route_dec = policy::evaluate_agent_route(
-        effective_listen_host, req.target, hdr_views, req.body, *target_up);
+        effective_listen_host,
+        req.target,
+        hdr_views,
+        req.body,
+        *target_up,
+        policy_snap->audit_only);
+
+    if (route_dec.audit_logged_confidential) {
+      policy_audited_requests_.fetch_add(1, std::memory_order_relaxed);
+    }
 
     const policy::AgentRouteBinding* route_binding =
         policy_snap->resolve_route_for_agent(route_dec.agent);
@@ -520,7 +529,7 @@ void GatewayServer::serve_client_connection(
     if (needs_proto_bridge && needs_xml_shim) {
       bridge_hook.emplace(ingress, egress, override_model, dynamic_doc_cap);
       shim_hook.emplace(
-          generate_random_hex_nonce(),
+          pipeline::derive_session_tool_nonce(nonce_k0_, nonce_k1_, req.body),
           dynamic_doc_cap,
           /*emit_non_stream_as_sse=*/true,
           rewrite_opts);
@@ -533,7 +542,7 @@ void GatewayServer::serve_client_connection(
       bridged_requests_.fetch_add(1, std::memory_order_relaxed);
     } else if (needs_xml_shim) {
       shim_hook.emplace(
-          generate_random_hex_nonce(),
+          pipeline::derive_session_tool_nonce(nonce_k0_, nonce_k1_, req.body),
           dynamic_doc_cap,
           /*emit_non_stream_as_sse=*/false,
           rewrite_opts);
@@ -583,6 +592,7 @@ GatewayMetricsSnapshot GatewayServer::metrics_snapshot() const noexcept {
   s.protocol_bridged_requests = bridged_requests_.load(std::memory_order_relaxed);
   s.xml_shimmed_tool_calls = shimmed_tool_calls_.load(std::memory_order_relaxed);
   s.policy_blocked_requests = blocked_requests_.load(std::memory_order_relaxed);
+  s.policy_audited_requests = policy_audited_requests_.load(std::memory_order_relaxed);
   s.upstream_502_errors = upstream_502_errors_.load(std::memory_order_relaxed);
   s.total_ttft_us = total_ttft_us_.load(std::memory_order_relaxed);
   s.total_streamed_bytes = total_streamed_bytes_.load(std::memory_order_relaxed);

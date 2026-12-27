@@ -296,7 +296,7 @@ TEST(GatewayE2ETest, ChainsClaudeCodeAnthropicProtocolIntoGeminiWebSidecarAndFen
     EXPECT_TRUE(claude_sse.find("\"stop_reason\":\"tool_use\"") != std::string::npos);
   }
 
-  // Part B: @confidential code MUST be blocked 403 fail_closed with ZERO sidecar dials!
+  // Part B: @confidential code MUST be blocked 400 fail_closed with ZERO sidecar dials!
   {
     int zcode_pair[2]{-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, zcode_pair), 0);
@@ -331,7 +331,7 @@ TEST(GatewayE2ETest, ChainsClaudeCodeAnthropicProtocolIntoGeminiWebSidecarAndFen
     ::close(zcode_pair[1]);
     client.join();
 
-    EXPECT_EQ(status_code, 403);
+    EXPECT_EQ(status_code, 400);
     EXPECT_EQ(sidecar_dials, 0);
     EXPECT_TRUE(err_body.find("confidential_blocked_on_web_sidecar") != std::string::npos);
   }
@@ -891,6 +891,76 @@ routes:
     EXPECT_TRUE(down_body.find("\"reasoning_tokens\":39") != std::string::npos);
     EXPECT_EQ(gateway.metrics_snapshot().xml_shimmed_tool_calls, 1u);
   }
+}
+
+TEST(GatewayE2ETest, AllowsConfidentialPayloadWhenAuditOnlyEnabledAndIncrementsAuditMetric) {
+  using namespace lexweir::net;
+  using namespace lexweir::policy;
+
+  auto loaded = parse_gateway_policy_yaml(kGeminiWebPolicyYaml, 1);
+  ASSERT_TRUE(loaded.ok);
+  auto pol = std::make_shared<RuntimeGatewayPolicy>(*loaded.policy);
+  pol->audit_only = true;
+  RcuGatewayPolicyManager policy_mgr(pol);
+
+  int sidecar_pair[2]{-1, -1};
+  int zcode_pair[2]{-1, -1};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sidecar_pair), 0);
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, zcode_pair), 0);
+
+  std::thread sidecar([&]() {
+    configure_stream_fd_nonblocking_nosigpipe(sidecar_pair[1]);
+    HttpRequestParser rp;
+    std::array<std::byte, 4096> buf{};
+    while (!rp.message_complete()) {
+      const auto r = read_some_raw_fd(sidecar_pair[1], buf, 5000);
+      if (r.status != StreamIoStatus::kOk) {
+        break;
+      }
+      (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+    }
+    static constexpr std::string_view kOkJson =
+        "{\"id\":\"cmpl-audit\",\"object\":\"chat.completion\",\"model\":\"gemini-web\","
+        "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"audited ok\"},\"finish_reason\":\"stop\"}]}";
+    const std::string resp =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+        "Content-Length: " +
+        std::to_string(kOkJson.size()) + "\r\n\r\n" + std::string(kOkJson);
+    (void)send_all(sidecar_pair[1], resp);
+    ::close(sidecar_pair[1]);
+  });
+
+  std::uint16_t status_code = 0;
+  std::string body;
+  std::thread client([&]() {
+    configure_stream_fd_nonblocking_nosigpipe(zcode_pair[0]);
+    static constexpr std::string_view kConfBody =
+        R"({"model":"gemini-web","stream":false,"messages":[{"role":"user","content":"// @confidential\nvoid SecretFormula();"}]})";
+    const std::string req =
+        "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+        "Host: 127.0.0.1:3425\r\n"
+        "Connection: close\r\n"
+        "Content-Length: " +
+        std::to_string(kConfBody.size()) + "\r\n\r\n" + std::string(kConfBody);
+    (void)send_all(zcode_pair[0], req);
+    body = read_full_http_response_body(zcode_pair[0], &status_code);
+    ::close(zcode_pair[0]);
+  });
+
+  GatewayServer gateway(policy_mgr);
+  UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return sidecar_pair[0]; });
+  lexweir::core::SessionArena sa;
+  lexweir::core::ChunkArena ca;
+  gateway.serve_client_connection(zcode_pair[1], pool, sa, ca);
+  ::close(zcode_pair[1]);
+
+  client.join();
+  sidecar.join();
+
+  EXPECT_EQ(status_code, 200);
+  EXPECT_TRUE(body.find("audited ok") != std::string::npos);
+  EXPECT_EQ(gateway.metrics_snapshot().policy_audited_requests, 1u);
+  EXPECT_EQ(gateway.metrics_snapshot().policy_blocked_requests, 0u);
 }
 
 int main() {

@@ -104,6 +104,16 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Assert `.tar.gz` SHA-256 mismatch deletes the temp archive before `tar` runs, path-traversal (`../`) tar archives fail closed, extracted `bin/gemini-web2api` tampering fails `verify_installed_gemini_web_binary` via `gemini-web2api.manifest.json`, legacy `bin/gemini-web2api-go` is unlinked on install, `ManagedSidecarSupervisor` passes zero secrets on `argv` while injecting `PROXY_API_KEY` + `ADMIN_PASSWORD` via `envp`, and `login_gemini_web_plugin` authenticates via `POST /api/auth/login` (`gw_admin` cookie) -> `PUT /api/config` -> `POST /api/accounts/import/cookie` in `tests/cli/plugin_manager_test.cpp`.
 - `Seen 1×` (2026-12-27)
 
+### Scope `@confidential` fences to source comments with `HTTP 400` diagnostics, drain post-tool shim hallucinations at zero heap, and derive session-stable SipHash-2-4 nonces
+
+- **Why & Evidence**: Self-hosting LexWeir against its own repository and real text-only Web LLM sidecars surfaced three coupled runtime traps across `L1B`, `L1A`, and `L3`:
+  1. Naive substring matching of `@confidential` blocked Markdown/prose discussions of security rules, and returning `HTTP 403` caused ZCode to render a generic API-key authentication error instead of surfacing `lexweir fail_closed: confidential_blocked_on_web_sidecar`; meanwhile `audit_only` was parsed in `policy_loader` but never wired into `evaluate_agent_route` or CLI `--audit-only`.
+  2. Plain-text Web LLMs often continue generating fabricated `<lexw_result_...>` blocks and self-talk immediately after closing `</lexw_call_xxxx>`, polluting downstream agent tool-call turns unless `PromptToolShimHook` enforces Post-Tool Drain (`kDrainingPostToolHallucination`) while still permitting whitespace-separated parallel `<lexw_call_xxxx>` blocks.
+  3. Rotating a fresh per-request random nonce on every turn invalidated upstream multi-turn prefix caching; deriving the 4-hex nonce via pure C++20 SipHash-2-4 (`derive_session_tool_nonce`) keyed by a process-level 128-bit random key over the first `role: "user"` message anchor keeps nonces unpredictable externally while 100% stable across turns in the same session.
+- **How to Test**:
+  - Assert comment-prefixed `@confidential` (`//`, `/*`, `#`, `--`, `<!--`, `\n *`) and zero-tolerance secrets (`.env.prod`, PEM keys) return `400 confidential_blocked_on_web_sidecar`, Markdown prose citations pass, and `audit_only` allows through while incrementing `policy_audited_requests` in `tests/policy/agent_router_test.cpp` and `tests/net/gateway_e2e_test.cpp`.
+  - Assert parallel `<lexw_call_xxxx>` extraction, 100% truncation of post-tool `<lexw_result_...>` hallucinations across 1–17B chunk splits with `ScopedZeroHeapCheck::count() == 0`, and cross-turn SipHash-2-4 nonce stability in `tests/pipeline/tool_prompt_shim_test.cpp`.
+- `Seen 1×` (2026-12-26)
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*

@@ -200,8 +200,7 @@ bool is_loopback_request_allowed(
 }
 
 bool payload_contains_confidential_marker(std::string_view request_body) noexcept {
-  static constexpr std::array<std::string_view, 7> kMarkers = {
-      "@confidential",
+  static constexpr std::array<std::string_view, 6> kZeroToleranceMarkers = {
       ".env.prod",
       "-----BEGIN PRIVATE KEY-----",
       "-----BEGIN RSA PRIVATE KEY-----",
@@ -209,9 +208,70 @@ bool payload_contains_confidential_marker(std::string_view request_body) noexcep
       "-----BEGIN OPENSSH PRIVATE KEY-----",
       "src/combat/formulas/",
   };
-  for (std::string_view marker : kMarkers) {
+  for (std::string_view marker : kZeroToleranceMarkers) {
     if (request_body.find(marker) != std::string_view::npos) {
       return true;
+    }
+  }
+
+  auto skip_hws_backward = [](std::string_view s, std::size_t idx) noexcept -> std::size_t {
+    while (idx > 0) {
+      if (s[idx - 1] == ' ' || s[idx - 1] == '\t') {
+        --idx;
+      } else if (idx >= 2 && s[idx - 2] == '\\' && s[idx - 1] == 't') {
+        idx -= 2;
+      } else {
+        break;
+      }
+    }
+    return idx;
+  };
+
+  auto is_line_start = [](std::string_view s, std::size_t idx) noexcept -> bool {
+    if (idx == 0) {
+      return true;
+    }
+    if (s[idx - 1] == '\n' || s[idx - 1] == '\r') {
+      return true;
+    }
+    if (idx >= 2 && s[idx - 2] == '\\' && (s[idx - 1] == 'n' || s[idx - 1] == 'r')) {
+      return true;
+    }
+    return false;
+  };
+
+  static constexpr std::string_view kConfidentialTag = "@confidential";
+  std::size_t search_pos = 0;
+  while (search_pos < request_body.size()) {
+    const std::size_t pos = request_body.find(kConfidentialTag, search_pos);
+    if (pos == std::string_view::npos) {
+      break;
+    }
+    search_pos = pos + kConfidentialTag.size();
+
+    const std::size_t p = skip_hws_backward(request_body, pos);
+    if ((p >= 2 && request_body.substr(p - 2, 2) == "//") ||
+        (p >= 2 && request_body.substr(p - 2, 2) == "/*") ||
+        (p >= 1 && request_body[p - 1] == '#') ||
+        (p >= 2 && request_body.substr(p - 2, 2) == "--") ||
+        (p >= 4 && request_body.substr(p - 4, 4) == "<!--")) {
+      return true;
+    }
+    if (is_line_start(request_body, p)) {
+      return true;
+    }
+    if (p >= 1 && request_body[p - 1] == '*') {
+      std::size_t q = p;
+      while (q > 0 && request_body[q - 1] == '*') {
+        --q;
+      }
+      if (q >= 1 && request_body[q - 1] == '/') {
+        return true;
+      }
+      q = skip_hws_backward(request_body, q);
+      if (is_line_start(request_body, q)) {
+        return true;
+      }
     }
   }
   return false;
@@ -243,7 +303,8 @@ RouteDecision evaluate_agent_route(
     std::string_view raw_request_target,
     std::span<const IncomingHeaderView> headers,
     std::string_view request_body,
-    const UpstreamEndpointPolicy& target_upstream) {
+    const UpstreamEndpointPolicy& target_upstream,
+    bool audit_only) {
   RouteDecision out;
   out.egress_proto = target_upstream.protocol;
   out.tool_mode = target_upstream.tool_mode;
@@ -305,14 +366,19 @@ RouteDecision evaluate_agent_route(
     return out;
   }
 
-  // Hard security fence: @confidential or private key payloads must NEVER enter
-  // a consumer web-session sidecar lacking enterprise Zero Data Retention.
+  // Hard security fence: comment-scoped @confidential or private key payloads
+  // must NEVER enter a consumer web-session sidecar lacking enterprise ZDR
+  // unless audit_only is explicitly enabled.
   if (target_upstream.trust_tier == UpstreamTrustTier::kWebSessionSidecar &&
       payload_contains_confidential_marker(request_body)) {
-    out.allowed = false;
-    out.reject_http_status = 403;
-    out.reject_code = "confidential_blocked_on_web_sidecar";
-    return out;
+    if (audit_only) {
+      out.audit_logged_confidential = true;
+    } else {
+      out.allowed = false;
+      out.reject_http_status = 400;
+      out.reject_code = "confidential_blocked_on_web_sidecar";
+      return out;
+    }
   }
 
   out.strip_client_credentials =

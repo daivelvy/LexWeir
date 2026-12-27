@@ -235,6 +235,305 @@ struct ResolvedRequestMapping {
       eff_model, eff_effort, model_changed, effort_changed};
 }
 
+[[nodiscard]] constexpr bool is_ascii_ws(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+[[nodiscard]] constexpr std::uint64_t rotl64(std::uint64_t x, int b) noexcept {
+  return (x << b) | (x >> (64 - b));
+}
+
+inline void sipround(std::uint64_t& v0,
+                     std::uint64_t& v1,
+                     std::uint64_t& v2,
+                     std::uint64_t& v3) noexcept {
+  v0 += v1;
+  v1 = rotl64(v1, 13);
+  v1 ^= v0;
+  v0 = rotl64(v0, 32);
+  v2 += v3;
+  v3 = rotl64(v3, 16);
+  v3 ^= v2;
+  v0 += v3;
+  v3 = rotl64(v3, 21);
+  v3 ^= v0;
+  v2 += v1;
+  v1 = rotl64(v1, 17);
+  v1 ^= v2;
+  v2 = rotl64(v2, 32);
+}
+
+[[nodiscard]] std::uint64_t load_le64(const unsigned char* p) noexcept {
+  return (static_cast<std::uint64_t>(p[0])) |
+         (static_cast<std::uint64_t>(p[1]) << 8) |
+         (static_cast<std::uint64_t>(p[2]) << 16) |
+         (static_cast<std::uint64_t>(p[3]) << 24) |
+         (static_cast<std::uint64_t>(p[4]) << 32) |
+         (static_cast<std::uint64_t>(p[5]) << 40) |
+         (static_cast<std::uint64_t>(p[6]) << 48) |
+         (static_cast<std::uint64_t>(p[7]) << 56);
+}
+
+[[nodiscard]] std::uint64_t siphash24(std::uint64_t k0,
+                                      std::uint64_t k1,
+                                      std::string_view data) noexcept {
+  std::uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
+  std::uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
+  std::uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
+  std::uint64_t v3 = 0x7465646279746573ULL ^ k1;
+
+  const auto* in = reinterpret_cast<const unsigned char*>(data.data());
+  const std::size_t inlen = data.size();
+  const std::size_t blocks = inlen / 8;
+  for (std::size_t i = 0; i < blocks; ++i) {
+    const std::uint64_t m = load_le64(in + i * 8);
+    v3 ^= m;
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    v0 ^= m;
+  }
+
+  std::uint64_t b = static_cast<std::uint64_t>(inlen) << 56;
+  const unsigned char* tail = in + blocks * 8;
+  switch (inlen & 7u) {
+    case 7:
+      b |= static_cast<std::uint64_t>(tail[6]) << 48;
+      [[fallthrough]];
+    case 6:
+      b |= static_cast<std::uint64_t>(tail[5]) << 40;
+      [[fallthrough]];
+    case 5:
+      b |= static_cast<std::uint64_t>(tail[4]) << 32;
+      [[fallthrough]];
+    case 4:
+      b |= static_cast<std::uint64_t>(tail[3]) << 24;
+      [[fallthrough]];
+    case 3:
+      b |= static_cast<std::uint64_t>(tail[2]) << 16;
+      [[fallthrough]];
+    case 2:
+      b |= static_cast<std::uint64_t>(tail[1]) << 8;
+      [[fallthrough]];
+    case 1:
+      b |= static_cast<std::uint64_t>(tail[0]);
+      break;
+    case 0:
+    default:
+      break;
+  }
+
+  v3 ^= b;
+  sipround(v0, v1, v2, v3);
+  sipround(v0, v1, v2, v3);
+  v0 ^= b;
+
+  v2 ^= 0xffULL;
+  sipround(v0, v1, v2, v3);
+  sipround(v0, v1, v2, v3);
+  sipround(v0, v1, v2, v3);
+  sipround(v0, v1, v2, v3);
+
+  return v0 ^ v1 ^ v2 ^ v3;
+}
+
+void skip_json_ws(std::string_view sv, std::size_t& pos) noexcept {
+  while (pos < sv.size() && is_ascii_ws(sv[pos])) {
+    ++pos;
+  }
+}
+
+[[nodiscard]] bool parse_json_string_token(std::string_view sv,
+                                           std::size_t& pos,
+                                           std::string_view& inner_out) noexcept {
+  if (pos >= sv.size() || sv[pos] != '"') {
+    return false;
+  }
+  const std::size_t start = pos + 1;
+  ++pos;
+  while (pos < sv.size()) {
+    const char c = sv[pos++];
+    if (c == '\\') {
+      if (pos >= sv.size()) {
+        return false;
+      }
+      ++pos;
+    } else if (c == '"') {
+      inner_out = sv.substr(start, (pos - 1) - start);
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool skip_json_value(std::string_view sv, std::size_t& pos) noexcept {
+  skip_json_ws(sv, pos);
+  if (pos >= sv.size()) {
+    return false;
+  }
+  const char first = sv[pos];
+  if (first == '"') {
+    std::string_view unused{};
+    return parse_json_string_token(sv, pos, unused);
+  }
+  if (first == '{' || first == '[') {
+    std::size_t depth = 0;
+    bool in_str = false;
+    while (pos < sv.size()) {
+      const char c = sv[pos++];
+      if (in_str) {
+        if (c == '\\') {
+          if (pos >= sv.size()) {
+            return false;
+          }
+          ++pos;
+        } else if (c == '"') {
+          in_str = false;
+        }
+        continue;
+      }
+      if (c == '"') {
+        in_str = true;
+      } else if (c == '{' || c == '[') {
+        ++depth;
+      } else if (c == '}' || c == ']') {
+        if (depth == 0) {
+          return false;
+        }
+        --depth;
+        if (depth == 0) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  while (pos < sv.size()) {
+    const char c = sv[pos];
+    if (is_ascii_ws(c) || c == ',' || c == '}' || c == ']') {
+      return true;
+    }
+    ++pos;
+  }
+  return true;
+}
+
+[[nodiscard]] std::string_view extract_first_user_session_anchor(
+    std::string_view body) noexcept {
+  static constexpr std::size_t kMaxAnchorBytes = 256;
+  std::size_t pos = 0;
+  skip_json_ws(body, pos);
+  if (pos < body.size() && body[pos] == '{') {
+    ++pos;
+    while (pos < body.size()) {
+      skip_json_ws(body, pos);
+      if (pos >= body.size() || body[pos] == '}') {
+        break;
+      }
+      std::string_view top_key{};
+      if (!parse_json_string_token(body, pos, top_key)) {
+        break;
+      }
+      skip_json_ws(body, pos);
+      if (pos >= body.size() || body[pos] != ':') {
+        break;
+      }
+      ++pos;
+      skip_json_ws(body, pos);
+
+      if (top_key == "messages" && pos < body.size() && body[pos] == '[') {
+        ++pos;
+        while (pos < body.size()) {
+          skip_json_ws(body, pos);
+          if (pos >= body.size() || body[pos] == ']') {
+            break;
+          }
+          if (body[pos] != '{') {
+            if (!skip_json_value(body, pos)) {
+              break;
+            }
+          } else {
+            ++pos;
+            bool is_user = false;
+            std::string_view content_span{};
+            bool obj_ok = true;
+            while (pos < body.size()) {
+              skip_json_ws(body, pos);
+              if (pos >= body.size()) {
+                obj_ok = false;
+                break;
+              }
+              if (body[pos] == '}') {
+                ++pos;
+                break;
+              }
+              std::string_view field_key{};
+              if (!parse_json_string_token(body, pos, field_key)) {
+                obj_ok = false;
+                break;
+              }
+              skip_json_ws(body, pos);
+              if (pos >= body.size() || body[pos] != ':') {
+                obj_ok = false;
+                break;
+              }
+              ++pos;
+              skip_json_ws(body, pos);
+
+              if (field_key == "role" && pos < body.size() && body[pos] == '"') {
+                std::string_view role_val{};
+                if (!parse_json_string_token(body, pos, role_val)) {
+                  obj_ok = false;
+                  break;
+                }
+                if (role_val == "user") {
+                  is_user = true;
+                }
+              } else if (field_key == "content") {
+                const std::size_t val_start = pos;
+                if (!skip_json_value(body, pos)) {
+                  obj_ok = false;
+                  break;
+                }
+                content_span = body.substr(val_start, pos - val_start);
+              } else {
+                if (!skip_json_value(body, pos)) {
+                  obj_ok = false;
+                  break;
+                }
+              }
+              skip_json_ws(body, pos);
+              if (pos < body.size() && body[pos] == ',') {
+                ++pos;
+              }
+            }
+            if (!obj_ok) {
+              break;
+            }
+            if (is_user && !content_span.empty()) {
+              return content_span.substr(
+                  0, std::min<std::size_t>(content_span.size(), kMaxAnchorBytes));
+            }
+          }
+          skip_json_ws(body, pos);
+          if (pos < body.size() && body[pos] == ',') {
+            ++pos;
+          }
+        }
+        break;
+      }
+
+      if (!skip_json_value(body, pos)) {
+        break;
+      }
+      skip_json_ws(body, pos);
+      if (pos < body.size() && body[pos] == ',') {
+        ++pos;
+      }
+    }
+  }
+  return body.substr(0, std::min<std::size_t>(body.size(), kMaxAnchorBytes));
+}
+
 }  // namespace
 
 OpenAiRequestRewriteHook::OpenAiRequestRewriteHook(
@@ -332,6 +631,22 @@ TransformResult OpenAiRequestRewriteHook::on_request_body(
   }
 }
 
+std::array<char, 4> derive_session_tool_nonce(
+    std::uint64_t key_k0,
+    std::uint64_t key_k1,
+    std::string_view request_body) noexcept {
+  static constexpr char kHex[] = "0123456789abcdef";
+  const std::string_view anchor = extract_first_user_session_anchor(request_body);
+  const std::uint64_t h = siphash24(key_k0, key_k1, anchor);
+  const std::uint16_t low16 = static_cast<std::uint16_t>(h & 0xFFFFu);
+  return {
+      kHex[(low16 >> 12) & 0x0Fu],
+      kHex[(low16 >> 8) & 0x0Fu],
+      kHex[(low16 >> 4) & 0x0Fu],
+      kHex[low16 & 0x0Fu],
+  };
+}
+
 void XmlToolTagInterceptFsm::configure_nonce(std::array<char, 4> hex_nonce) noexcept {
   static constexpr std::string_view kOpenPre = "<lexw_call_";
   static constexpr std::string_view kClosePre = "</lexw_call_";
@@ -423,7 +738,8 @@ TransformResult PromptToolShimHook::on_request_body(
       tool_prompt.append_raw(open_tag_view());
       tool_prompt.append_raw("...");
       tool_prompt.append_raw(close_tag_view());
-      tool_prompt.append_raw(". Write normal prose outside these tags. Available tools:\n");
+      tool_prompt.append_raw(
+          ". Write normal prose outside these tags. Stop generating immediately after closing the tool call tag; never fabricate or emit <lexw_result_...> yourself. Available tools:\n");
 
       for (simdjson::dom::element t : tools_arr) {
         simdjson::dom::element fn;
@@ -713,26 +1029,42 @@ void PromptToolShimHook::flush_residual_buffers_as_text(
   if (fsm_.flushed_eof_residuals) {
     return;
   }
+  if (fsm_.state == XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination) {
+    fsm_.hold_len = 0;
+    payload_len_ = 0;
+    fsm_.flushed_eof_residuals = true;
+    return;
+  }
   if (fsm_.state == XmlToolTagInterceptFsm::State::kMatchingOpenTag &&
       fsm_.hold_len > 0) {
-    emit_openai_text_chunk(
-        chunk_id,
-        model_name,
-        std::string_view(fsm_.hold_buf.data(), fsm_.hold_len),
-        out);
-    fsm_.hold_len = 0;
-    fsm_.state = XmlToolTagInterceptFsm::State::kStreamingText;
-  } else if (fsm_.state == XmlToolTagInterceptFsm::State::kCapturingToolPayload) {
-    emit_openai_text_chunk(chunk_id, model_name, open_tag_view(), out);
-    if (payload_len_ > 0) {
+    if (fsm_.emitted_tool_calls > 0) {
+      fsm_.hold_len = 0;
+      fsm_.state = XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination;
+    } else {
       emit_openai_text_chunk(
           chunk_id,
           model_name,
-          std::string_view(payload_capture_buf_.data(), payload_len_),
+          std::string_view(fsm_.hold_buf.data(), fsm_.hold_len),
           out);
-      payload_len_ = 0;
+      fsm_.hold_len = 0;
+      fsm_.state = XmlToolTagInterceptFsm::State::kStreamingText;
     }
-    fsm_.state = XmlToolTagInterceptFsm::State::kStreamingText;
+  } else if (fsm_.state == XmlToolTagInterceptFsm::State::kCapturingToolPayload) {
+    if (fsm_.emitted_tool_calls > 0) {
+      payload_len_ = 0;
+      fsm_.state = XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination;
+    } else {
+      emit_openai_text_chunk(chunk_id, model_name, open_tag_view(), out);
+      if (payload_len_ > 0) {
+        emit_openai_text_chunk(
+            chunk_id,
+            model_name,
+            std::string_view(payload_capture_buf_.data(), payload_len_),
+            out);
+        payload_len_ = 0;
+      }
+      fsm_.state = XmlToolTagInterceptFsm::State::kStreamingText;
+    }
   }
   fsm_.flushed_eof_residuals = true;
 }
@@ -743,6 +1075,10 @@ void PromptToolShimHook::feed_content_text(
     std::string_view delta_text,
     core::ChunkArena& chunk_arena,
     ArenaJsonWriter& out) noexcept {
+  if (fsm_.state == XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination) {
+    return;
+  }
+
   std::pmr::vector<char> safe_text(chunk_arena.resource());
   safe_text.reserve(delta_text.size() + 32);
 
@@ -753,7 +1089,22 @@ void PromptToolShimHook::feed_content_text(
     const char c = delta_text[i];
 
   reprocess_char:
+    if (fsm_.state == XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination) {
+      break;
+    }
+
     if (fsm_.state == XmlToolTagInterceptFsm::State::kStreamingText) {
+      if (fsm_.emitted_tool_calls > 0) {
+        if (c == '<') {
+          fsm_.hold_buf[0] = '<';
+          fsm_.hold_len = 1;
+          fsm_.state = XmlToolTagInterceptFsm::State::kMatchingOpenTag;
+        } else if (!is_ascii_ws(c)) {
+          fsm_.state = XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination;
+          break;
+        }
+        continue;
+      }
       if (c != '<') {
         safe_text.push_back(c);
       } else {
@@ -781,6 +1132,11 @@ void PromptToolShimHook::feed_content_text(
           fsm_.state = XmlToolTagInterceptFsm::State::kCapturingToolPayload;
         }
       } else {
+        if (fsm_.emitted_tool_calls > 0) {
+          fsm_.hold_len = 0;
+          fsm_.state = XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination;
+          break;
+        }
         safe_text.insert(
             safe_text.end(), fsm_.hold_buf.data(), fsm_.hold_buf.data() + fsm_.hold_len);
         fsm_.hold_len = 0;
@@ -792,6 +1148,11 @@ void PromptToolShimHook::feed_content_text(
 
     if (fsm_.state == XmlToolTagInterceptFsm::State::kCapturingToolPayload) {
       if (payload_len_ >= XmlToolTagInterceptFsm::kMaxToolPayloadBytes) {
+        if (fsm_.emitted_tool_calls > 0) {
+          payload_len_ = 0;
+          fsm_.state = XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination;
+          break;
+        }
         safe_text.insert(safe_text.end(), open_sv.begin(), open_sv.end());
         safe_text.insert(
             safe_text.end(),
@@ -842,14 +1203,20 @@ void PromptToolShimHook::feed_content_text(
           const std::uint32_t idx = fsm_.emitted_tool_calls++;
           emit_openai_tool_call_chunk(
               chunk_id, model_name, idx, tool_name, args_writer.as_string_view(), out);
+          payload_len_ = 0;
+          fsm_.state = XmlToolTagInterceptFsm::State::kStreamingText;
         } else {
+          if (fsm_.emitted_tool_calls > 0) {
+            payload_len_ = 0;
+            fsm_.state = XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination;
+            break;
+          }
           safe_text.insert(safe_text.end(), open_sv.begin(), open_sv.end());
           safe_text.insert(safe_text.end(), raw_tool_json.begin(), raw_tool_json.end());
           safe_text.insert(safe_text.end(), close_sv.begin(), close_sv.end());
+          payload_len_ = 0;
+          fsm_.state = XmlToolTagInterceptFsm::State::kStreamingText;
         }
-
-        payload_len_ = 0;
-        fsm_.state = XmlToolTagInterceptFsm::State::kStreamingText;
       }
     }
   }
@@ -1100,16 +1467,38 @@ TransformResult PromptToolShimHook::finalize_non_stream_json_response(
     while (cursor < content_sv.size()) {
       const std::size_t open_pos = content_sv.find(open_sv, cursor);
       if (open_pos == std::string_view::npos) {
+        if (fsm_.emitted_tool_calls > 0) {
+          fsm_.state = XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination;
+          break;
+        }
         const std::string_view rest = content_sv.substr(cursor);
         clean_prose.insert(clean_prose.end(), rest.begin(), rest.end());
         break;
       }
       const std::string_view before = content_sv.substr(cursor, open_pos - cursor);
-      clean_prose.insert(clean_prose.end(), before.begin(), before.end());
+      if (fsm_.emitted_tool_calls > 0) {
+        bool has_non_ws = false;
+        for (char ch : before) {
+          if (!is_ascii_ws(ch)) {
+            has_non_ws = true;
+            break;
+          }
+        }
+        if (has_non_ws) {
+          fsm_.state = XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination;
+          break;
+        }
+      } else {
+        clean_prose.insert(clean_prose.end(), before.begin(), before.end());
+      }
 
       const std::size_t payload_start = open_pos + open_sv.size();
       const std::size_t close_pos = content_sv.find(close_sv, payload_start);
       if (close_pos == std::string_view::npos) {
+        if (fsm_.emitted_tool_calls > 0) {
+          fsm_.state = XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination;
+          break;
+        }
         const std::string_view rest = content_sv.substr(open_pos);
         clean_prose.insert(clean_prose.end(), rest.begin(), rest.end());
         break;
@@ -1144,6 +1533,10 @@ TransformResult PromptToolShimHook::finalize_non_stream_json_response(
       }
 
       if (!ok_call) {
+        if (fsm_.emitted_tool_calls > 0) {
+          fsm_.state = XmlToolTagInterceptFsm::State::kDrainingPostToolHallucination;
+          break;
+        }
         const std::string_view verbatim =
             content_sv.substr(open_pos, (close_pos + close_sv.size()) - open_pos);
         clean_prose.insert(clean_prose.end(), verbatim.begin(), verbatim.end());
