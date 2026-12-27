@@ -63,7 +63,11 @@ ctest --test-dir build-guards --output-on-failure
   5. Synchronized `docs/subsystems/*.md` path
   6. Note that final merge awaits SHA-locked review (`gh pr merge --match-head-commit <sha>`)
 
-## Hard Prohibitions
+## Hard Prohibitions (No Ad-Hoc / No Free-Form Coding)
+- **No Issue, No Coding**: Never start modifying code, config, or workflow files from an ad-hoc prompt without a tracked GitHub Issue created from `.github/ISSUE_TEMPLATE/agent-task.md`.
+- **No Bypassing Worktree Isolation**: Never skip `scripts/agent/claim_issue.sh`, never edit files directly in the `main` checkout, never work on two issues in the same working tree, and never invent ad-hoc worktree paths or branch names.
+- **No Going Rogue (Strict Scope Discipline)**: Never refactor unrelated files, expand scope beyond the claimed Issue, or deviate from documented `L0 -> L4` architectural boundaries.
+- **No Bypassing Maintainer Stop-Lines**: Never touch `vcpkg.json`, any `CMakeLists.txt`, `.github/workflows/`, `tests/guards/`, `docs/code-standards.md`, outbound network/telemetry, or `web_session_sidecar` / `@confidential` `fail_closed` fences without explicit Maintainer authorization—stop immediately, comment on the Issue, and add `needs-human-review`.
+- **No Stranded Local Diffs**: Never stop with uncommitted changes; always complete verification, commit, push, and open a PR with all 6 required evidences (`Closes #<num>` + synchronized `docs/subsystems/*.md`).
 - Never merge your own PR or push directly to `main`.
-- Never work on two issues in the same working tree.
 - Never weaken guard budgets or silence failing tests to get green CI.
