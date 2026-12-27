@@ -39,6 +39,10 @@ To keep the repository strictly free of stale design proposals that poison Codin
 2. **`docs/subsystems/*.md` is the ONLY source of current runtime truth on `main`**: Agents debugging or modifying existing code rely exclusively on `docs/subsystems/` and linked `src/` files.
 3. **Same-PR Runtime Promotion**: Every PR implementing an Issue **must** link `Closes #<num>` and create/update its target `docs/subsystems/*.md` contract in the **same PR**.
 4. [`tests/guards/doc_contract_guard.py`](../tests/guards/doc_contract_guard.py) enforces this automatically in CI: reintroducing `docs/rfcs/` inside the repository fails the build **RED**.
+5. **UI / Interface Incremental Workflow (Magpie Style)**:
+   - UI proposals, wireframes, screenshots, and interaction state specs live directly in **GitHub Issues** (no `docs/rfcs/` and no separate spec repo).
+   - Merged UI routes, state transitions, and JSON API contracts are maintained as a normal subsystem under `docs/subsystems/` (for example, `docs/subsystems/gui-shell.md`) recording **only** current merged runtime truth.
+   - Split non-trivial UI work into small incremental Issues (read-only API contract -> minimal UI MVP -> interactive write actions). Every local UI endpoint must bind strictly to `127.0.0.1`, enforce `Host` DNS-rebinding checks, and never expose plaintext cookies or session secrets. Close code, automated tests, subsystem doc updates, and manual visual checks in the **same PR**.
 
 ## 3. Maintainer Stop-Lines (What Halts Autonomous Merge)
 
