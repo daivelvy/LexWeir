@@ -68,6 +68,21 @@ struct PluginLoginOptions {
 
 [[nodiscard]] std::string compute_file_sha256_hex(const std::string& file_path);
 
+[[nodiscard]] std::string make_default_gemini_web_policy_yaml(
+    std::string_view sidecar_host,
+    std::uint16_t sidecar_port,
+    std::uint16_t listen_port,
+    bool use_managed_plugin);
+
+[[nodiscard]] std::string normalize_gemini_web_cookie_input(
+    std::string_view raw_input);
+
+[[nodiscard]] bool read_raw_multiline_paste_from_fd(
+    int fd,
+    std::string& out,
+    std::string& error_out,
+    int idle_drain_timeout_ms = 25);
+
 [[nodiscard]] bool validate_gemini_web_cookie_header(std::string_view raw_cookie,
                                                      std::string& error_out);
 
