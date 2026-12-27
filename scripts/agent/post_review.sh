@@ -69,6 +69,45 @@ case "$RISK" in
     ;;
 esac
 
+# Defense-in-depth: refuse --risk p2 (which would drop needs-human-review) whenever
+# the PR carries stop-line-hit or when PR labels cannot be verified (fail-closed).
+if [[ "$RISK" == "p2" ]]; then
+  for cmd in gh python3; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      echo "ERROR: $cmd is required to verify stop-line-hit label before applying --risk p2." >&2
+      exit 1
+    fi
+  done
+
+  if ! PR_LABELS_JSON="$(gh pr view "$PR_NUM" --json labels 2>&1)"; then
+    echo "ERROR: Failed to query labels for PR #${PR_NUM} (fail-closed for --risk p2): ${PR_LABELS_JSON}" >&2
+    exit 3
+  fi
+
+  if ! PR_LABELS_JSON="$PR_LABELS_JSON" python3 - "$PR_NUM" <<'PY'
+import json, os, sys
+
+pr_num = sys.argv[1]
+try:
+    data = json.loads(os.environ["PR_LABELS_JSON"])
+except Exception as exc:
+    print(f"ERROR: Invalid JSON from gh pr view for PR #{pr_num} (fail-closed): {exc}", file=sys.stderr)
+    sys.exit(3)
+
+labels = {item.get("name", "") for item in (data.get("labels") or []) if isinstance(item, dict)}
+if "stop-line-hit" in labels:
+    print(
+        f"ERROR: Refusing --risk p2 on PR #{pr_num}: label 'stop-line-hit' is present. "
+        "Maintainer Stop-Line PRs must be triaged as p0 and retain 'needs-human-review'.",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+PY
+  then
+    exit 3
+  fi
+fi
+
 MARKER="<!-- lexweir-nightly-review: ${HEAD_SHA} -->"
 TMP_BODY="$(mktemp /tmp/lexweir-post-review.XXXXXX.md)"
 trap 'rm -f "$TMP_BODY"' EXIT

@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "path_rules": [
+    {
+      "pattern": "^vcpkg\\.json$",
+      "reason": "第三方依赖变更 (vcpkg.json)"
+    },
+    {
+      "pattern": "^CMakeLists\\.txt$",
+      "reason": "根构建配置或编译器/Sanitizer 标志变更 (CMakeLists.txt)"
+    },
+    {
+      "pattern": "^(?!tests/[^/]+/CMakeLists\\.txt$).*(^|/)CMakeLists\\.txt$",
+      "reason": "非测试层 CMakeLists.txt 变更"
+    },
+    {
+      "pattern": "^\\.github/workflows/",
+      "reason": "CI/门禁工作流变更 (.github/workflows/)"
+    },
+    {
+      "pattern": "^tests/guards/",
+      "reason": "架构/安全守卫脚本变更 (tests/guards/)"
+    },
+    {
+      "pattern": "^docs/rfcs/",
+      "reason": "禁止在仓库内引入 docs/rfcs/"
+    },
+    {
+      "pattern": "^docs/code-standards\\.md$",
+      "reason": "架构/产品边界规范变更 (docs/code-standards.md)"
+    },
+    {
+      "pattern": "^AGENTS\\.md$",
+      "reason": "Agent 强制契约变更 (AGENTS.md)"
+    },
+    {
+      "pattern": "^\\.agents/skills/",
+      "reason": "Agent Skill 流程规则变更 (.agents/skills/)"
+    },
+    {
+      "pattern": "^scripts/agent/",
+      "reason": "自动化工作流/守卫脚本变更 (scripts/agent/)"
+    }
+  ],
+  "patch_rules": [
+    {
+      "file_pattern": "^tests/[^/]+/CMakeLists\\.txt$",
+      "changed_line_pattern": "(target_compile_options|add_compile_options|target_link_options|add_link_options|CMAKE_CXX_FLAGS|CMAKE_C_FLAGS|COMPILE_OPTIONS|LINK_OPTIONS|-fsanitize|-fno-sanitize|-Wno-|-Werror)",
+      "reason": "测试层 CMakeLists.txt 修改了编译器/Sanitizer 标志"
+    }
+  ]
+}
