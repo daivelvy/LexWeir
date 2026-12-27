@@ -46,10 +46,10 @@ To keep the repository strictly free of stale design proposals that poison Codin
 
 ## 3. Maintainer Stop-Lines (What Halts Autonomous Merge)
 
-Contributors and automated Review Agents must **stop and wait for explicit Maintainer approval** whenever a PR:
+Machine-enforced Stop-Line path and patch rules live in [`scripts/agent/stop_lines.json`](../scripts/agent/stop_lines.json) (loaded from trusted `base`/`main` by `.github/workflows/pr-stop-lines.yml` and `scripts/agent/review_prep.sh`). Contributors and automated Review Agents must **stop and wait for explicit Maintainer approval** whenever a PR:
 
 - Adds, upgrades, or removes any third-party dependency in [`vcpkg.json`](../vcpkg.json);
-- Modifies [`CMakeLists.txt`](../CMakeLists.txt) compiler/sanitizer flags, `.github/workflows/`, or weakens any budget/rule in [`tests/guards/`](../tests/guards/);
+- Modifies root [`CMakeLists.txt`](../CMakeLists.txt) (or alters compiler/sanitizer flags inside `tests/<layer>/CMakeLists.txt`; normal unit-test target additions in `tests/<layer>/CMakeLists.txt` are allowed), `.github/workflows/`, `AGENTS.md`, `.agents/skills/`, `scripts/agent/`, or weakens any budget/rule in [`tests/guards/`](../tests/guards/);
 - Introduces any new outbound network endpoint, background telemetry, or weakens `web_session_sidecar` / `@confidential` `fail_closed` security fences;
 - Reverses an established product/architecture boundary documented in [`docs/code-standards.md`](code-standards.md) (such as zero-invasion `wrap` defaults or opt-in AST folding).
 

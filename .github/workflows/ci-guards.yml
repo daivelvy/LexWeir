@@ -6,6 +6,10 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   guards:
     name: Guards (${{ matrix.os }})
@@ -23,13 +27,44 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run 6-way C++20 Red-Green Ablation, Zero-Heap & Doc Lifecycle Guards
+      - name: Install guard & subsystem test dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libssl-dev \
+            libllhttp-dev \
+            libsimdjson-dev
+
+      - name: Install guard & subsystem test dependencies (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          for pkg in llhttp simdjson openssl@3; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+
+      - name: Run 8-way C++20 Red-Green Ablation, Zero-Heap & Doc Lifecycle Guards
         env:
           CXX: ${{ matrix.cxx }}
         run: bash tests/guards/ablation_verify.sh
 
-      - name: Verify CMake LEXWEIR_GUARDS_ONLY Target Graph & CTest
+      - name: Run Agent Workflow & Stop-Line Regression Suites
+        run: |
+          bash scripts/agent/review_prep_test.sh
+          bash scripts/agent/post_review_test.sh
+
+      - name: Verify CMake LEXWEIR_GUARDS_ONLY Target Graph & Full CTest Suite
         run: |
           cmake -S . -B build-guards -DLEXWEIR_GUARDS_ONLY=ON
-          cmake --build build-guards
+          cmake --build build-guards --parallel
+          TEST_COUNT="$(ctest --test-dir build-guards -N | awk '/Total Tests:/ {print $3}' | tail -n 1)"
+          echo "Discovered CTest suites: ${TEST_COUNT:-0}"
+          if [[ -z "${TEST_COUNT}" || "${TEST_COUNT}" -lt 12 ]]; then
+            echo "ERROR: Expected at least 12 CTest suites (fail-closed against silent dep-skip), got '${TEST_COUNT:-0}'." >&2
+            exit 1
+          fi
           ctest --test-dir build-guards --output-on-failure

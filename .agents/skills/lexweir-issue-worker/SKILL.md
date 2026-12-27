@@ -30,7 +30,7 @@ bash scripts/agent/claim_issue.sh
 
 ### 2. Inspect Scope and Stop-Lines
 Read the claimed issue card (`gh issue view <num>`) and verify:
-- Does implementing this issue require touching a Maintainer Stop-Line (`vcpkg.json`, `CMakeLists.txt` compiler/sanitizer flags, `.github/workflows/`, `tests/guards/`, new outbound network endpoints/telemetry, weakening `web_session_sidecar` / `@confidential` `fail_closed` fences, or reversing `docs/code-standards.md` boundaries)?
+- Does implementing this issue require touching a Maintainer Stop-Line (`scripts/agent/stop_lines.json`: `vcpkg.json`, root `CMakeLists.txt`, compiler/sanitizer flags in `tests/<layer>/CMakeLists.txt`, `.github/workflows/`, `tests/guards/`, `docs/code-standards.md`, `AGENTS.md`, `.agents/skills/`, `scripts/agent/`, new outbound network endpoints/telemetry, weakening `web_session_sidecar` / `@confidential` `fail_closed` fences, or reversing `docs/code-standards.md` boundaries)? Normal test target additions in `tests/<layer>/CMakeLists.txt` without flag changes are allowed.
 - Does cross-layer work depend on an unlocked shared `.hpp` header that is not yet merged on `main`?
 
 If either blocker applies, do **not** bypass it: comment on the issue explaining the blocker, add `needs-human-review`, and stop.
@@ -68,7 +68,7 @@ ctest --test-dir build-guards --output-on-failure
 - **No Issue, No Coding**: Never start modifying code, config, or workflow files from an ad-hoc prompt without a tracked GitHub Issue created from `.github/ISSUE_TEMPLATE/agent-task.md`.
 - **No Bypassing Worktree Isolation**: Never skip `scripts/agent/claim_issue.sh`, never edit files directly in the `main` checkout, never work on two issues in the same working tree, and never invent ad-hoc worktree paths or branch names.
 - **No Going Rogue (Strict Scope Discipline)**: Never refactor unrelated files, expand scope beyond the claimed Issue, or deviate from documented `L0 -> L4` architectural boundaries.
-- **No Bypassing Maintainer Stop-Lines**: Never touch `vcpkg.json`, any `CMakeLists.txt`, `.github/workflows/`, `tests/guards/`, `docs/code-standards.md`, outbound network/telemetry, or `web_session_sidecar` / `@confidential` `fail_closed` fences without explicit Maintainer authorization—stop immediately, comment on the Issue, and add `needs-human-review`.
+- **No Bypassing Maintainer Stop-Lines**: Never touch `vcpkg.json`, root `CMakeLists.txt` (or compiler/sanitizer flags in `tests/<layer>/CMakeLists.txt`), `.github/workflows/`, `tests/guards/`, `docs/code-standards.md`, `AGENTS.md`, `.agents/skills/`, `scripts/agent/`, outbound network/telemetry, or `web_session_sidecar` / `@confidential` `fail_closed` fences without explicit Maintainer authorization—stop immediately, comment on the Issue, and add `needs-human-review`.
 - **No Stranded Local Diffs**: Never stop with uncommitted changes; always complete verification, commit, push, and open a PR with all 6 required evidences (`Closes #<num>` + synchronized `docs/subsystems/*.md`).
 - Never merge your own PR or push directly to `main`.
 - Never weaken guard budgets or silence failing tests to get green CI.

@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deterministic regression test for scripts/agent/review_prep.sh:
-# 1. Empty STOP_HITS must NOT collapse tab delimiters or split comma-containing PR titles into stop_line_hits.
+# Deterministic regression test for scripts/agent/review_prep.sh & scripts/agent/stop_lines.json:
+# 1. Empty STOP_HITS must NOT collapse delimiters or split comma-containing PR titles into stop_line_hits.
 # 2. Multi-PR loop must isolate FD stdin so child scripts reading stdin cannot swallow subsequent PR rows.
 # 3. Draft PRs and already-reviewed headRefOid SHAs are skipped by default, and --force re-runs reviewed SHAs.
+# 4. stop_lines.json SSOT:
+#    - Root CMakeLists.txt, vcpkg.json, AGENTS.md, .agents/skills/*, scripts/agent/* trigger Stop-Line.
+#    - Normal test additions in tests/<layer>/CMakeLists.txt do NOT trigger Stop-Line.
+#    - Compiler/sanitizer flag mutations in tests/<layer>/CMakeLists.txt DO trigger Stop-Line (patch_rules).
+# 5. --min-tests floor fails closed (CTEST_RC=97) when ctest discovers fewer than MIN_TESTS suites.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REVIEW_PREP_SRC="${SCRIPT_DIR}/review_prep.sh"
+STOP_LINES_SRC="${SCRIPT_DIR}/stop_lines.json"
 
 TMP_ROOT="$(mktemp -d /tmp/lexweir-review-prep-test.XXXXXX)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
@@ -25,9 +31,17 @@ git init "$WORK_REPO" >/dev/null 2>&1
   git config user.email "test@lexweir.local"
   git config user.name "LexWeir Test"
   git remote add origin "$BARE_ORIGIN"
-  mkdir -p scripts/agent tests/guards
+  mkdir -p scripts/agent tests/guards tests/net .agents/skills/lexweir-pr-reviewer
   cp "$REVIEW_PREP_SRC" scripts/agent/review_prep.sh
+  cp "$STOP_LINES_SRC" scripts/agent/stop_lines.json
   chmod +x scripts/agent/review_prep.sh
+
+  cat >tests/net/CMakeLists.txt <<'EOF'
+add_test(NAME lexweir.net.base COMMAND true)
+EOF
+  cat >AGENTS.md <<'EOF'
+# Baseline
+EOF
 
   # Child guard script intentionally drains stdin to catch unisolated `while read` loops.
   cat >tests/guards/ablation_verify.sh <<'EOF'
@@ -39,11 +53,31 @@ EOF
 
   git add .
   git commit -m "seed" >/dev/null 2>&1
-  HEAD_COMMIT="$(git rev-parse HEAD)"
+  BASE_COMMIT="$(git rev-parse HEAD)"
   git push origin "HEAD:refs/heads/main" >/dev/null 2>&1
-  git push origin "${HEAD_COMMIT}:refs/pull/101/head" >/dev/null 2>&1
-  git push origin "${HEAD_COMMIT}:refs/pull/102/head" >/dev/null 2>&1
-  git push origin "${HEAD_COMMIT}:refs/pull/104/head" >/dev/null 2>&1
+  git push origin "${BASE_COMMIT}:refs/pull/101/head" >/dev/null 2>&1
+  git push origin "${BASE_COMMIT}:refs/pull/102/head" >/dev/null 2>&1
+  git push origin "${BASE_COMMIT}:refs/pull/104/head" >/dev/null 2>&1
+
+  # PR #105: Normal test target addition in tests/net/CMakeLists.txt (must NOT trigger Stop-Line)
+  git checkout -q -b pr-105 "$BASE_COMMIT"
+  echo 'add_test(NAME lexweir.net.extra COMMAND true)' >>tests/net/CMakeLists.txt
+  git commit -am "test: add net unit test target" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/105/head" >/dev/null 2>&1
+
+  # PR #106: Compiler/sanitizer flag tampering in tests/net/CMakeLists.txt (MUST trigger Stop-Line patch_rules)
+  git checkout -q -b pr-106 "$BASE_COMMIT"
+  echo 'target_compile_options(lexweir_streaming_proxy_test PRIVATE -Wno-error -fno-sanitize=address)' >>tests/net/CMakeLists.txt
+  git commit -am "bad: weaken compiler flags in tests/net/CMakeLists.txt" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/106/head" >/dev/null 2>&1
+
+  # PR #107: Meta-rule path modification (AGENTS.md + .agents/skills + scripts/agent) (MUST trigger Stop-Line)
+  git checkout -q -b pr-107 "$BASE_COMMIT"
+  echo '# weakened' >>AGENTS.md
+  git commit -am "bad: touch AGENTS.md" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/107/head" >/dev/null 2>&1
+
+  git checkout -q "$BASE_COMMIT"
 )
 
 cat >"${STUB_BIN}/cmake" <<'EOF'
@@ -56,6 +90,15 @@ chmod +x "${STUB_BIN}/cmake"
 cat >"${STUB_BIN}/ctest" <<'EOF'
 #!/usr/bin/env bash
 cat >/dev/null || true
+COUNT="${STUB_CTEST_COUNT:-12}"
+for arg in "$@"; do
+  if [[ "$arg" == "-N" ]]; then
+    echo "Test project /tmp/stub"
+    echo "Total Tests: ${COUNT}"
+    exit 0
+  fi
+done
+echo "100% tests passed, 0 tests failed out of ${COUNT}"
 exit 0
 EOF
 chmod +x "${STUB_BIN}/ctest"
@@ -72,6 +115,7 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "isDraft": false,
     "headRefOid": "sha101aaa",
     "headRefName": "feat/pr-101",
+    "baseRefName": "main",
     "comments": [],
     "files": [
       {"path": "src/cli/plugin_manager.cpp"},
@@ -84,10 +128,11 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "isDraft": false,
     "headRefOid": "sha102bbb",
     "headRefName": "chore/pr-102",
+    "baseRefName": "main",
     "comments": [],
     "files": [
       {"path": "vcpkg.json"},
-      {"path": "src/net/CMakeLists.txt"},
+      {"path": "CMakeLists.txt"},
       {"path": "src/net/http_message.cpp"}
     ]
   },
@@ -97,6 +142,7 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "isDraft": true,
     "headRefOid": "sha103ccc",
     "headRefName": "wip/pr-103",
+    "baseRefName": "main",
     "comments": [],
     "files": [{"path": "src/cli/main.cpp"}]
   },
@@ -106,10 +152,50 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "isDraft": false,
     "headRefOid": "sha104ddd",
     "headRefName": "fix/pr-104",
+    "baseRefName": "main",
     "comments": [
       {"body": "<!-- lexweir-nightly-review: sha104ddd -->\nLGTM"}
     ],
     "files": [{"path": "src/cli/main.cpp"}]
+  },
+  {
+    "number": 105,
+    "title": "test(net): add unit test target in tests/net/CMakeLists.txt",
+    "isDraft": false,
+    "headRefOid": "sha105eee",
+    "headRefName": "test/pr-105",
+    "baseRefName": "main",
+    "comments": [],
+    "files": [
+      {"path": "tests/net/CMakeLists.txt"},
+      {"path": "tests/net/new_unit_test.cpp"}
+    ]
+  },
+  {
+    "number": 106,
+    "title": "bad(net): weaken compiler flags in tests/net/CMakeLists.txt",
+    "isDraft": false,
+    "headRefOid": "sha106fff",
+    "headRefName": "bad/pr-106",
+    "baseRefName": "main",
+    "comments": [],
+    "files": [
+      {"path": "tests/net/CMakeLists.txt"}
+    ]
+  },
+  {
+    "number": 107,
+    "title": "chore(workflow): touch AGENTS.md, skills & agent scripts",
+    "isDraft": false,
+    "headRefOid": "sha107ggg",
+    "headRefName": "chore/pr-107",
+    "baseRefName": "main",
+    "comments": [],
+    "files": [
+      {"path": "AGENTS.md"},
+      {"path": ".agents/skills/lexweir-pr-reviewer/SKILL.md"},
+      {"path": "scripts/agent/post_review.sh"}
+    ]
   }
 ]
 JSON
@@ -123,6 +209,7 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "view" && "${3:-}" == "104" ]]; then
   "isDraft": false,
   "headRefOid": "sha104ddd",
   "headRefName": "fix/pr-104",
+  "baseRefName": "main",
   "comments": [
     {"body": "<!-- lexweir-nightly-review: sha104ddd -->\nLGTM"}
   ],
@@ -138,7 +225,7 @@ chmod +x "${STUB_BIN}/gh"
 
 RUN_OUT="$(
   cd "$WORK_REPO" &&
-  PATH="${STUB_BIN}:${PATH}" bash scripts/agent/review_prep.sh --out-dir "$OUT_DIR"
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --out-dir "$OUT_DIR"
 )"
 
 python3 - "$OUT_DIR" "$RUN_OUT" <<'PY'
@@ -147,36 +234,49 @@ import json, os, sys
 out_dir, run_out = sys.argv[1], sys.argv[2]
 errors = []
 
-if "PENDING_PRS=2" not in run_out:
-    errors.append(f"Expected PENDING_PRS=2 in stdout, got:\n{run_out}")
-if "PR=#101 SHA=sha101aaa ABLATION_RC=0 CTEST_RC=0 STOP_HITS=none" not in run_out:
-    errors.append(f"Expected STOP_HITS=none for PR #101, got:\n{run_out}")
+if "PENDING_PRS=5" not in run_out:
+    errors.append(f"Expected PENDING_PRS=5 in stdout, got:\n{run_out}")
+if "PR=#101 SHA=sha101aaa ABLATION_RC=0 CTEST_RC=0 CTESTS=12 STOP_HITS=none" not in run_out:
+    errors.append(f"Expected STOP_HITS=none & CTESTS=12 for PR #101, got:\n{run_out}")
 
-p101 = os.path.join(out_dir, "pr-101-summary.json")
-if not os.path.isfile(p101):
-    errors.append("Missing pr-101-summary.json")
-else:
-    with open(p101, encoding="utf-8") as f:
-        d101 = json.load(f)
+def load_summary(pr_num):
+    p = os.path.join(out_dir, f"pr-{pr_num}-summary.json")
+    if not os.path.isfile(p):
+        errors.append(f"Missing pr-{pr_num}-summary.json")
+        return None
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+d101 = load_summary(101)
+if d101:
     exp_title_101 = "feat(cli,net): defaults, Firefox/cURL cookie sync, keep-alive decoupling"
     if d101.get("title") != exp_title_101:
-        errors.append(f"PR #101 title mismatch: expected {exp_title_101!r}, got {d101.get('title')!r}")
+        errors.append(f"PR #101 title mismatch: {d101.get('title')!r}")
     if d101.get("stop_line_hits") != []:
-        errors.append(f"PR #101 stop_line_hits mismatch: expected [], got {d101.get('stop_line_hits')!r}")
+        errors.append(f"PR #101 stop_line_hits mismatch: {d101.get('stop_line_hits')!r}")
+    if d101.get("ctest_discovered_count") != 12 or d101.get("ctest_exit_code") != 0:
+        errors.append(f"PR #101 ctest summary mismatch: {d101}")
 
-p102 = os.path.join(out_dir, "pr-102-summary.json")
-if not os.path.isfile(p102):
-    errors.append("Missing pr-102-summary.json (swallowed by child stdin drain or loop abort)")
-else:
-    with open(p102, encoding="utf-8") as f:
-        d102 = json.load(f)
-    exp_title_102 = "chore(build): update CMakeLists, vcpkg"
-    if d102.get("title") != exp_title_102:
-        errors.append(f"PR #102 title mismatch: expected {exp_title_102!r}, got {d102.get('title')!r}")
-    if d102.get("stop_line_hits") != ["vcpkg.json", "src/net/CMakeLists.txt"]:
-        errors.append(
-            f"PR #102 stop_line_hits mismatch: expected ['vcpkg.json', 'src/net/CMakeLists.txt'], got {d102.get('stop_line_hits')!r}"
-        )
+d102 = load_summary(102)
+if d102:
+    if d102.get("stop_line_hits") != ["vcpkg.json", "CMakeLists.txt"]:
+        errors.append(f"PR #102 stop_line_hits mismatch: {d102.get('stop_line_hits')!r}")
+
+d105 = load_summary(105)
+if d105:
+    if d105.get("stop_line_hits") != []:
+        errors.append(f"PR #105 normal tests/net/CMakeLists.txt addition should NOT hit Stop-Line, got: {d105.get('stop_line_hits')!r}")
+
+d106 = load_summary(106)
+if d106:
+    if d106.get("stop_line_hits") != ["tests/net/CMakeLists.txt"]:
+        errors.append(f"PR #106 flag mutation in tests/net/CMakeLists.txt MUST hit Stop-Line, got: {d106.get('stop_line_hits')!r}")
+
+d107 = load_summary(107)
+if d107:
+    expected_107 = ["AGENTS.md", ".agents/skills/lexweir-pr-reviewer/SKILL.md", "scripts/agent/post_review.sh"]
+    if d107.get("stop_line_hits") != expected_107:
+        errors.append(f"PR #107 meta-rule Stop-Line mismatch: expected {expected_107!r}, got {d107.get('stop_line_hits')!r}")
 
 for skipped in (103, 104):
     ps = os.path.join(out_dir, f"pr-{skipped}-summary.json")
@@ -193,7 +293,7 @@ PY
 # Verify --pr 104 --force re-runs an already-reviewed SHA cleanly with empty stop_line_hits
 FORCE_OUT="$(
   cd "$WORK_REPO" &&
-  PATH="${STUB_BIN}:${PATH}" bash scripts/agent/review_prep.sh --pr 104 --force --out-dir "$OUT_DIR"
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --pr 104 --force --out-dir "$OUT_DIR"
 )"
 
 python3 - "$OUT_DIR" "$FORCE_OUT" <<'PY'
@@ -205,6 +305,26 @@ with open(os.path.join(out_dir, "pr-104-summary.json"), encoding="utf-8") as f:
 assert "PENDING_PRS=1" in force_out, f"Expected PENDING_PRS=1 on --force, got {force_out}"
 assert d104["title"] == "fix: already reviewed, forced re-run", f"Unexpected title: {d104['title']!r}"
 assert d104["stop_line_hits"] == [], f"Unexpected stop_line_hits: {d104['stop_line_hits']!r}"
+assert d104["ctest_exit_code"] == 0 and d104["ctest_discovered_count"] == 12
 PY
 
-echo "[PASS] review_prep_test.sh verified empty STOP_HITS delimiter safety, stdin FD isolation, and --force filtering."
+# Verify anti-silent-skip min-tests floor fails closed (CTEST_RC=97) when ctest discovers only 6 suites
+UNDER_OUT="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=6 bash scripts/agent/review_prep.sh --pr 104 --force --out-dir "$OUT_DIR"
+)"
+
+python3 - "$OUT_DIR" "$UNDER_OUT" <<'PY'
+import json, os, sys
+
+out_dir, under_out = sys.argv[1], sys.argv[2]
+with open(os.path.join(out_dir, "pr-104-summary.json"), encoding="utf-8") as f:
+    d104 = json.load(f)
+assert d104["ctest_discovered_count"] == 6, f"Expected 6 discovered tests, got {d104['ctest_discovered_count']}"
+assert d104["ctest_exit_code"] == 97, f"Expected CTEST_RC=97 when discovered < 12, got {d104['ctest_exit_code']} ({under_out})"
+with open(d104["ctest_log"], encoding="utf-8") as f:
+    log_text = f.read()
+assert "Expected at least 12 discovered CTest suites" in log_text, f"Missing min-tests diagnostic in log:\n{log_text}"
+PY
+
+echo "[PASS] review_prep_test.sh verified stop_lines.json SSOT (path + patch rules), delimiter/FD isolation, --force, and --min-tests anti-silent-skip floor."
