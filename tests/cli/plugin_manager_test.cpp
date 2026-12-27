@@ -622,6 +622,350 @@ TEST(PluginManagerTest, ClearProxyUpdatesConfigAndSidecarAndImportsLargeCookieVi
   std::filesystem::remove_all(dir, ec);
 }
 
+TEST(PluginManagerTest, DefaultPolicyUsesFourWorkersAndHighReasoningCeiling) {
+  using namespace lexweir::cli;
+  using namespace lexweir::policy;
+
+  const std::string managed_yaml =
+      make_default_gemini_web_policy_yaml("127.0.0.1", 4982, 3425, true);
+  const auto managed_loaded = parse_gateway_policy_yaml(managed_yaml, 1);
+  ASSERT_TRUE(managed_loaded.ok);
+  EXPECT_EQ(managed_loaded.policy->workers, 4u);
+  ASSERT_EQ(managed_loaded.policy->upstreams.size(), 1u);
+  EXPECT_EQ(managed_loaded.policy->upstreams[0].managed_plugin, "gemini-web");
+  EXPECT_EQ(managed_loaded.policy->upstreams[0].tool_mode, UpstreamToolMode::kXmlShim);
+  EXPECT_EQ(managed_loaded.policy->upstreams[0].auth_mode, UpstreamAuthMode::kReplace);
+
+  const std::string ext_yaml =
+      make_default_gemini_web_policy_yaml("127.0.0.1", 4982, 3425, false);
+  const auto ext_loaded = parse_gateway_policy_yaml(ext_yaml, 1);
+  ASSERT_TRUE(ext_loaded.ok);
+  EXPECT_EQ(ext_loaded.policy->workers, 4u);
+  ASSERT_EQ(ext_loaded.policy->upstreams.size(), 1u);
+  EXPECT_TRUE(ext_loaded.policy->upstreams[0].managed_plugin.empty());
+  EXPECT_EQ(ext_loaded.policy->upstreams[0].tool_mode, UpstreamToolMode::kXmlShim);
+  EXPECT_EQ(ext_loaded.policy->upstreams[0].auth_mode, UpstreamAuthMode::kNone);
+}
+
+TEST(PluginManagerTest, NormalizesFirefoxMultilineAndCurlCookiesIntoAdminImportApi) {
+  using namespace lexweir::cli;
+
+  std::string err;
+
+  // 1. Firefox HTTP/2 multi-line Cookie headers
+  const std::string ff_multiline =
+      "cookie: SID=s1\n"
+      "cookie: __Secure-1PSID=psid_ff_123\n"
+      "cookie: OSID=osid_ff_456\n";
+  const std::string ff_norm = normalize_gemini_web_cookie_input(ff_multiline);
+  EXPECT_EQ(ff_norm, "SID=s1; __Secure-1PSID=psid_ff_123; OSID=osid_ff_456");
+  EXPECT_TRUE(validate_gemini_web_cookie_header(ff_norm, err));
+
+  // 2. POSIX Copy as cURL with backslash line continuations, -H and $'...' ANSI-C quoting
+  const std::string curl_posix =
+      "curl 'https://gemini.google.com/_/BardChatUi/data/batchexecute' \\\n"
+      "  -H 'accept: */*' \\\n"
+      "  -H $'Cookie: SID=s2; __Secure-1PSID=psid_curl_789;\n  OSID=osid_curl_abc' \\\n"
+      "  --compressed";
+  const std::string curl_norm = normalize_gemini_web_cookie_input(curl_posix);
+  EXPECT_EQ(curl_norm, "SID=s2; __Secure-1PSID=psid_curl_789; OSID=osid_curl_abc");
+  EXPECT_TRUE(validate_gemini_web_cookie_header(curl_norm, err));
+
+  // 3. curl.exe with double quotes and --cookie / -b flags
+  const std::string curl_win =
+      "curl.exe \"https://gemini.google.com/app\" ^\r\n"
+      "  -b \"SID=s3; __Secure-1PSID=psid_win_111\" ^\r\n"
+      "  --cookie=\"OSID=osid_win_222\"";
+  const std::string win_norm = normalize_gemini_web_cookie_input(curl_win);
+  EXPECT_EQ(win_norm, "SID=s3; __Secure-1PSID=psid_win_111; OSID=osid_win_222");
+  EXPECT_TRUE(validate_gemini_web_cookie_header(win_norm, err));
+
+  // 4. End-to-end login_gemini_web_plugin with raw Copy as cURL against v0.2.4 admin API
+  const std::string dir = make_temp_plugin_dir("curl_cookie_import");
+  ManagedPluginSecrets sec{};
+  ASSERT_TRUE(ensure_plugin_runtime_files(dir, 4982, {}, sec, err));
+
+  const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_TRUE(listen_fd >= 0);
+  int yes = 1;
+  (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(::listen(listen_fd, 16), 0);
+  socklen_t addr_len = sizeof(addr);
+  ASSERT_EQ(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len), 0);
+  const std::uint16_t stub_port = ntohs(addr.sin_port);
+
+  std::atomic<bool> stop_stub{false};
+  std::string last_cookie_body;
+
+  std::thread stub_thread([&]() {
+    while (!stop_stub.load(std::memory_order_relaxed)) {
+      pollfd pfd{};
+      pfd.fd = listen_fd;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 50) <= 0) {
+        continue;
+      }
+      const int cfd = ::accept(listen_fd, nullptr, nullptr);
+      if (cfd < 0) {
+        continue;
+      }
+      std::string raw_req;
+      char buf[4096];
+      std::size_t header_end = std::string::npos;
+      std::size_t content_length = 0;
+      for (;;) {
+        const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+          break;
+        }
+        raw_req.append(buf, static_cast<std::size_t>(n));
+        if (header_end == std::string::npos) {
+          header_end = raw_req.find("\r\n\r\n");
+          if (header_end != std::string::npos) {
+            const std::string_view hdrs(raw_req.data(), header_end);
+            const std::size_t cl_pos = hdrs.find("Content-Length:");
+            if (cl_pos != std::string_view::npos) {
+              std::size_t p = cl_pos + std::strlen("Content-Length:");
+              while (p < hdrs.size() && (hdrs[p] == ' ' || hdrs[p] == '\t')) {
+                ++p;
+              }
+              content_length = static_cast<std::size_t>(std::strtoull(hdrs.data() + p, nullptr, 10));
+            }
+          }
+        }
+        if (header_end != std::string::npos &&
+            raw_req.size() >= header_end + 4 + content_length) {
+          break;
+        }
+      }
+      const std::size_t line_end = raw_req.find("\r\n");
+      const std::string req_line =
+          (line_end == std::string::npos) ? raw_req : raw_req.substr(0, line_end);
+      const std::string req_hdrs =
+          (header_end == std::string::npos) ? raw_req : raw_req.substr(0, header_end);
+      const std::string req_body =
+          (header_end == std::string::npos) ? std::string()
+                                            : raw_req.substr(header_end + 4, content_length);
+
+      std::string status_line = "HTTP/1.1 200 OK";
+      std::string extra_hdrs;
+      std::string resp_body = "{}";
+      if (req_line.rfind("GET /readyz ", 0) == 0) {
+        status_line = "HTTP/1.1 503 Service Unavailable";
+        resp_body = "{\"status\":\"not_ready\"}";
+      } else if (req_line.rfind("GET /v1/models ", 0) == 0) {
+        resp_body = "{\"data\":[{\"id\":\"gemini-4-neon\"}]}";
+      } else if (req_line.rfind("POST /api/auth/login ", 0) == 0) {
+        if (req_body.find(sec.admin_token) != std::string::npos) {
+          extra_hdrs = "Set-Cookie: gw_admin=stub_norm_tok; HttpOnly; Path=/\r\n";
+          resp_body = "{\"ok\":true}";
+        } else {
+          status_line = "HTTP/1.1 401 Unauthorized";
+        }
+      } else if (req_line.rfind("POST /api/accounts/import/cookie ", 0) == 0) {
+        if (req_hdrs.find("Cookie: gw_admin=stub_norm_tok") != std::string::npos) {
+          last_cookie_body = req_body;
+          resp_body = "{\"ok\":true}";
+        } else {
+          status_line = "HTTP/1.1 401 Unauthorized";
+        }
+      }
+      const std::string resp =
+          status_line + "\r\nContent-Type: application/json\r\nConnection: close\r\n" +
+          extra_hdrs + "Content-Length: " + std::to_string(resp_body.size()) +
+          "\r\n\r\n" + resp_body;
+      (void)::send(cfd, resp.data(), resp.size(), 0);
+      (void)::close(cfd);
+    }
+  });
+
+  PluginLoginOptions opts{};
+  opts.plugin_dir = dir;
+  opts.raw_cookie = curl_posix;
+  opts.sidecar_port = stub_port;
+  opts.custom_binary_override = "/bin/true";
+  std::vector<std::string> models;
+  ASSERT_TRUE(login_gemini_web_plugin(opts, models, err)) << err;
+  EXPECT_TRUE(last_cookie_body.find("__Secure-1PSID=psid_curl_789; OSID=osid_curl_abc") !=
+              std::string::npos);
+  EXPECT_TRUE(last_cookie_body.find("curl ") == std::string::npos);
+
+  stop_stub.store(true, std::memory_order_relaxed);
+  stub_thread.join();
+  (void)::close(listen_fd);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(PluginManagerTest, RawMultilinePasteDrainCapturesAllLinesAndRejectsOverflow) {
+  using namespace lexweir::cli;
+
+  // 1. Multi-line burst written to an open pipe (simulating TTY paste) must be fully drained
+  //    without exiting on the first newline.
+  {
+    int fds[2]{-1, -1};
+    ASSERT_EQ(::pipe(fds), 0);
+    const std::string payload =
+        "curl 'https://gemini.google.com/app' \\\n"
+        "  -H 'cookie: __Secure-1PSID=psid_tty; OSID=osid_tty'\n";
+    ASSERT_EQ(::write(fds[1], payload.data(), payload.size()),
+              static_cast<ssize_t>(payload.size()));
+
+    std::string out;
+    std::string err;
+    ASSERT_TRUE(read_raw_multiline_paste_from_fd(fds[0], out, err, 25));
+    (void)::close(fds[1]);
+    (void)::close(fds[0]);
+
+    EXPECT_TRUE(out.find("__Secure-1PSID=psid_tty") != std::string::npos);
+    EXPECT_TRUE(out.find("OSID=osid_tty") != std::string::npos);
+    const std::string norm = normalize_gemini_web_cookie_input(out);
+    EXPECT_TRUE(validate_gemini_web_cookie_header(norm, err));
+  }
+
+  // 2. Oversized >65536B paste is rejected safely with cleared output buffer.
+  {
+    int fds[2]{-1, -1};
+    ASSERT_EQ(::pipe(fds), 0);
+    std::thread writer([&]() {
+      const std::string big(70000, 'A');
+      std::size_t off = 0;
+      while (off < big.size()) {
+        const ssize_t n = ::write(fds[1], big.data() + off, big.size() - off);
+        if (n <= 0) {
+          break;
+        }
+        off += static_cast<std::size_t>(n);
+      }
+      (void)::close(fds[1]);
+    });
+
+    std::string out;
+    std::string err;
+    EXPECT_FALSE(read_raw_multiline_paste_from_fd(fds[0], out, err, 25));
+    (void)::close(fds[0]);
+    writer.join();
+
+    EXPECT_TRUE(out.empty());
+    EXPECT_TRUE(err.find("65536") != std::string::npos);
+  }
+}
+
+TEST(PluginManagerTest, OfflineInstallClearProxySpawnsTemporarySidecarWhenStateExists) {
+  using namespace lexweir::cli;
+
+  const std::uint16_t free_port = pick_free_loopback_port();
+  ASSERT_TRUE(free_port != 0);
+
+  const std::string dir = make_temp_plugin_dir("offline_clear_proxy");
+  const std::string marker_path = dir + "/proxy_cleared.marker";
+  const std::string fake_bin_src = dir + "/stub_sidecar_v024.py";
+  {
+    std::ofstream ofs(fake_bin_src, std::ios::binary);
+    ofs << "#!/usr/bin/env python3\n"
+        << "import http.server, json, os, signal, sys\n"
+        << "listen_idx = sys.argv.index('--listen') + 1\n"
+        << "host, port_s = sys.argv[listen_idx].rsplit(':', 1)\n"
+        << "admin_pw = os.environ.get('ADMIN_PASSWORD', '')\n"
+        << "class H(http.server.BaseHTTPRequestHandler):\n"
+        << "    def log_message(self, *args): pass\n"
+        << "    def do_GET(self):\n"
+        << "        if self.path == '/readyz':\n"
+        << "            body = b'{\"status\":\"ok\",\"version\":\"v0.2.4\"}'\n"
+        << "            self.send_response(200)\n"
+        << "        else:\n"
+        << "            body = b'{\"data\":[]}'\n"
+        << "            self.send_response(200)\n"
+        << "        self.send_header('Content-Type', 'application/json')\n"
+        << "        self.send_header('Content-Length', str(len(body)))\n"
+        << "        self.end_headers()\n"
+        << "        self.wfile.write(body)\n"
+        << "    def do_POST(self):\n"
+        << "        ln = int(self.headers.get('Content-Length', '0'))\n"
+        << "        raw = self.rfile.read(ln).decode('utf-8', 'replace')\n"
+        << "        if self.path == '/api/auth/login' and admin_pw in raw:\n"
+        << "            body = b'{\"ok\":true}'\n"
+        << "            self.send_response(200)\n"
+        << "            self.send_header('Set-Cookie', 'gw_admin=offline_tok; HttpOnly; Path=/')\n"
+        << "        else:\n"
+        << "            body = b'{\"error\":\"unauthorized\"}'\n"
+        << "            self.send_response(401)\n"
+        << "        self.send_header('Content-Type', 'application/json')\n"
+        << "        self.send_header('Content-Length', str(len(body)))\n"
+        << "        self.end_headers()\n"
+        << "        self.wfile.write(body)\n"
+        << "    def do_PUT(self):\n"
+        << "        ln = int(self.headers.get('Content-Length', '0'))\n"
+        << "        raw = self.rfile.read(ln).decode('utf-8', 'replace')\n"
+        << "        ck = self.headers.get('Cookie', '')\n"
+        << "        if self.path == '/api/config' and 'gw_admin=offline_tok' in ck and '\"proxy\":\"\"' in raw:\n"
+        << "            with open('" << marker_path << "', 'w') as f: f.write('cleared')\n"
+        << "            body = b'{\"ok\":true}'\n"
+        << "            self.send_response(200)\n"
+        << "        else:\n"
+        << "            body = b'{\"error\":\"bad\"}'\n"
+        << "            self.send_response(401)\n"
+        << "        self.send_header('Content-Type', 'application/json')\n"
+        << "        self.send_header('Content-Length', str(len(body)))\n"
+        << "        self.end_headers()\n"
+        << "        self.wfile.write(body)\n"
+        << "srv = http.server.HTTPServer((host, int(port_s)), H)\n"
+        << "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+        << "srv.serve_forever()\n";
+  }
+  ASSERT_EQ(::chmod(fake_bin_src.c_str(), 0755), 0);
+  const std::string real_sha = compute_file_sha256_hex(fake_bin_src);
+  ASSERT_EQ(real_sha.size(), 64u);
+
+  // Pre-seed persisted sidecar state + stale proxy in config.json (sidecar is NOT running!).
+  std::filesystem::create_directories(dir + "/auth");
+  {
+    std::ofstream st_out(dir + "/auth/config.json", std::ios::binary);
+    st_out << "{\"proxy\":\"http://127.0.0.1:7890\"}";
+  }
+  ManagedPluginSecrets sec{};
+  std::string err;
+  ASSERT_TRUE(ensure_plugin_runtime_files(
+      dir, free_port, "http://127.0.0.1:7890", sec, err, false));
+
+  PluginInstallOptions opts{};
+  opts.plugin_dir = dir;
+  opts.local_archive_path = fake_bin_src;
+  opts.expected_sha256_override = real_sha;
+  opts.sidecar_port = free_port;
+  opts.clear_proxy = true;
+
+  ASSERT_TRUE(install_gemini_web_plugin(opts, err)) << err;
+  EXPECT_TRUE(std::filesystem::exists(marker_path));
+
+  // Confirm config.json proxy is cleared and temporary sidecar has already stopped.
+  {
+    std::ifstream cfg_in(dir + "/config.json");
+    const std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)),
+                               std::istreambuf_iterator<char>());
+    EXPECT_TRUE(cfg_text.find("\"proxy\": \"\"") != std::string::npos);
+  }
+  {
+    const int probe_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(probe_fd >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(free_port);
+    EXPECT_TRUE(::connect(probe_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0);
+    (void)::close(probe_fd);
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
 int main() {
   return lexweir::guards::harness::run_all_tests();
 }

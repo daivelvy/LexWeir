@@ -20,5 +20,6 @@
 
 ## 2. Dual-Mode Upstream Pool, Backpressure & Anti-Pool-Poisoning
 
+- `GatewayServer` decouples downstream client Keep-Alive request-read idle timeouts (`keepalive_idle_timeout_ms = 15000`, `15s`) from upstream forwarding and slow thinking-model SSE streaming timeouts (`io_timeout_ms = 180000`, `180s`), reclaiming idle ADE/Electron Keep-Alive sockets promptly without truncating long reasoning streams.
 - `UpstreamPool` reuses worker-private Keep-Alive sockets across both OpenSSL TLS 1.3 (with mandatory SNI & `X509_VERIFY_PARAM_set1_host`) and plaintext loopback HTTP (`127.0.0.1:4982`), probing idle sockets with `MSG_PEEK | MSG_DONTWAIT`.
 - `forward_parsed_http_transaction` rewrites `Host` to match SNI, forces `Accept-Encoding: identity`, strips Hop-by-Hop + `Connection`-nominated headers, streams each chunk inside `core::ChunkArena` (`32KB` inline) with immediate `reset_chunk()`, and destroys the upstream socket on any mid-stream client abort (`Ctrl+C`) to prevent Keep-Alive pool poisoning.
