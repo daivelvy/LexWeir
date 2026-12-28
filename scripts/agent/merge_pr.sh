@@ -105,10 +105,32 @@ head_ref = (pr.get("headRefName") or "").strip()
 base_ref = (pr.get("baseRefName") or "main").strip() or "main"
 body = pr.get("body") or ""
 
+
+def strip_fenced_code_blocks(text):
+    out = []
+    fence_char = None
+    fence_len = 0
+    for line in text.splitlines():
+        stripped = line.lstrip(" \t")
+        if fence_char is None:
+            m = re.match(r"^(\x60{3,}|~{3,})", stripped)
+            if m:
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+            out.append(line)
+        else:
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", stripped):
+                fence_char = None
+                fence_len = 0
+    return "\n".join(out)
+
+
+stripped_body = strip_fenced_code_blocks(body)
 issue_re = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d+)\b", re.IGNORECASE)
 linked = []
 seen = set()
-for m in issue_re.finditer(body):
+for m in issue_re.finditer(stripped_body):
     n = m.group(1)
     if n not in seen:
         seen.add(n)
@@ -141,7 +163,11 @@ for issue_num in "${LINKED_ISSUES[@]+"${LINKED_ISSUES[@]}"}"; do
   fi
 done
 
-MERGE_CMD="gh pr merge ${PR_NUM} --${METHOD} --delete-branch --match-head-commit ${HEAD_SHA}"
+# Do NOT pass --delete-branch to `gh pr merge`: when headRefName is checked out in a
+# sibling worktree (../lexweir-issue-<n>), `gh pr merge --delete-branch` fails local
+# `git branch -D` under `set -e` right after remote merge. Instead, remove the sibling
+# worktree first, then delete the local and remote branches deterministically.
+MERGE_CMD="gh pr merge ${PR_NUM} --${METHOD} --match-head-commit ${HEAD_SHA}"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "DRY_RUN=1"
@@ -159,12 +185,13 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
-gh pr merge "$PR_NUM" "--${METHOD}" --delete-branch --match-head-commit "$HEAD_SHA"
+# 1. Execute SHA-locked remote merge (without --delete-branch)
+gh pr merge "$PR_NUM" "--${METHOD}" --match-head-commit "$HEAD_SHA"
 
+# 2. Remove sibling worktree(s) BEFORE deleting the local branch
 REAL_REPO_ROOT="$(cd "$REPO_ROOT" && pwd -P)"
 for issue_num in "${LINKED_ISSUES[@]+"${LINKED_ISSUES[@]}"}"; do
   [[ -z "$issue_num" ]] && continue
-  gh issue edit "$issue_num" --remove-label in-progress >/dev/null 2>&1 || true
   WT_PATH="${PARENT_DIR}/lexweir-issue-${issue_num}"
   if [[ -e "$WT_PATH" ]]; then
     REAL_WT="$(cd "$WT_PATH" && pwd -P 2>/dev/null || echo "$WT_PATH")"
@@ -174,6 +201,7 @@ for issue_num in "${LINKED_ISSUES[@]+"${LINKED_ISSUES[@]}"}"; do
   fi
 done
 
+# 3. Delete local feature branch (now safe because sibling worktree is gone)
 CUR_BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD)"
 if [[ -n "$HEAD_REF" && "$CUR_BRANCH" != "$HEAD_REF" ]]; then
   if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/${HEAD_REF}"; then
@@ -181,6 +209,18 @@ if [[ -n "$HEAD_REF" && "$CUR_BRANCH" != "$HEAD_REF" ]]; then
   fi
 fi
 
+# 4. Delete remote feature branch (tolerant if GitHub auto-deleted it)
+if [[ -n "$HEAD_REF" && "$HEAD_REF" != "$BASE_REF" ]]; then
+  git -C "$REPO_ROOT" push origin --delete "$HEAD_REF" >/dev/null 2>&1 || true
+fi
+
+# 5. Remove stale `in-progress` labels on linked issues
+for issue_num in "${LINKED_ISSUES[@]+"${LINKED_ISSUES[@]}"}"; do
+  [[ -z "$issue_num" ]] && continue
+  gh issue edit "$issue_num" --remove-label in-progress >/dev/null 2>&1 || true
+done
+
+# 6. Fast-forward clean local base branch & prune worktrees
 git -C "$REPO_ROOT" fetch origin "$BASE_REF"
 if [[ "$CUR_BRANCH" == "$BASE_REF" && -z "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
   git -C "$REPO_ROOT" merge --ff-only "origin/${BASE_REF}"

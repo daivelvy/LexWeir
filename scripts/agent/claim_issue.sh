@@ -116,6 +116,7 @@ if explicit_num:
     selected = issue
     skipped_notes = []
     was_in_progress_flag = 1 if was_in_progress else 0
+    was_ready_flag = 1 if "ready" in labels else 0
 else:
     if not data:
         print("EMPTY")
@@ -174,6 +175,7 @@ else:
             print("EMPTY")
         sys.exit(0)
     was_in_progress_flag = 0
+    was_ready_flag = 1 if "ready" in get_label_names(selected) else 0
 
 for note in skipped_notes:
     print(f"NOTE{sep}{note}")
@@ -188,7 +190,7 @@ title = (
     .replace("\n", " ")
 )
 slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:36].strip("-") or "task"
-print(f"CLAIM{sep}{num}{sep}{slug}{sep}{was_in_progress_flag}{sep}{title}")
+print(f"CLAIM{sep}{num}{sep}{slug}{sep}{was_in_progress_flag}{sep}{was_ready_flag}{sep}{title}")
 PY
 )"
 PARSE_RC=$?
@@ -201,10 +203,11 @@ fi
 NUM=""
 SLUG=""
 WAS_IN_PROGRESS="0"
+WAS_READY="0"
 TITLE=""
 QUEUE_STATE=""
 
-while IFS=$'\x1f' read -r -u 3 REC_TYPE F1 F2 F3 F4; do
+while IFS=$'\x1f' read -r -u 3 REC_TYPE F1 F2 F3 F4 F5; do
   case "$REC_TYPE" in
     NOTE)
       echo "$F1"
@@ -219,7 +222,8 @@ while IFS=$'\x1f' read -r -u 3 REC_TYPE F1 F2 F3 F4; do
       NUM="$F1"
       SLUG="$F2"
       WAS_IN_PROGRESS="$F3"
-      TITLE="$F4"
+      WAS_READY="$F4"
+      TITLE="$F5"
       ;;
   esac
 done 3<<< "$PARSED"
@@ -264,10 +268,19 @@ fi
 git fetch origin main
 
 if [[ "$WAS_IN_PROGRESS" -eq 0 ]]; then
-  gh issue edit "$NUM" --remove-label ready --add-label in-progress
+  if [[ "$WAS_READY" -eq 1 ]]; then
+    gh issue edit "$NUM" --remove-label ready --add-label in-progress
+  else
+    gh issue edit "$NUM" --add-label in-progress
+  fi
   if ! git worktree add "$WORKTREE_PATH" -b "$BRANCH" origin/main; then
-    echo "ERROR: git worktree add failed for issue #${NUM}; rolling back GitHub labels (in-progress -> ready)." >&2
-    gh issue edit "$NUM" --remove-label in-progress --add-label ready >/dev/null 2>&1 || true
+    if [[ "$WAS_READY" -eq 1 ]]; then
+      echo "ERROR: git worktree add failed for issue #${NUM}; rolling back GitHub labels (in-progress -> ready)." >&2
+      gh issue edit "$NUM" --remove-label in-progress --add-label ready >/dev/null 2>&1 || true
+    else
+      echo "ERROR: git worktree add failed for issue #${NUM}; rolling back GitHub label (removing in-progress)." >&2
+      gh issue edit "$NUM" --remove-label in-progress >/dev/null 2>&1 || true
+    fi
     exit 1
   fi
 else

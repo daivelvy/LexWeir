@@ -154,8 +154,8 @@ for pr in sorted(prs, key=lambda x: int(x["number"])):
     if already and not force:
         continue
 
-    ci_status, ci_summary, has_pending_checks = summarize_ci(pr.get("statusCheckRollup"))
-    if skip_pending_ci and has_pending_checks:
+    ci_status, ci_summary, _ = summarize_ci(pr.get("statusCheckRollup"))
+    if skip_pending_ci and ci_status == "pending":
         continue
 
     files = [f.get("path", "") for f in (pr.get("files") or []) if f.get("path")]
@@ -196,100 +196,115 @@ while IFS=$'\x1f' read -r -u 3 PR_NUM HEAD_SHA BASE_REF CI_STATUS PR_TITLE; do
   CTEST_LOG="${OUT_DIR}/pr-${PR_NUM}-ctest.log"
   SUMMARY_JSON="${OUT_DIR}/pr-${PR_NUM}-summary.json"
   CTEST_DISCOVERED=0
+  BASE_FETCH_FAILED=0
   SHA_MISMATCH=0
   MERGE_CONFLICT=0
   ABLATION_RC=0
   CTEST_RC=0
   WT_MOUNTED=0
 
-  git fetch origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" </dev/null >/dev/null 2>&1 || true
-
   set +e
-  git fetch origin "pull/${PR_NUM}/head" </dev/null >/dev/null 2>&1
-  FETCH_RC=$?
-  FETCHED_SHA=""
-  if [[ "$FETCH_RC" -eq 0 ]]; then
-    FETCHED_SHA="$(git rev-parse FETCH_HEAD </dev/null 2>/dev/null || true)"
-  fi
+  BASE_FETCH_OUT="$(git fetch origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" </dev/null 2>&1)"
+  BASE_FETCH_RC=$?
   set -e
 
-  if [[ "$FETCH_RC" -ne 0 || -z "$FETCHED_SHA" || "$FETCHED_SHA" != "$HEAD_SHA" ]]; then
-    SHA_MISMATCH=1
-    ABLATION_RC=98
-    CTEST_RC=98
+  if [[ "$BASE_FETCH_RC" -ne 0 ]]; then
+    BASE_FETCH_FAILED=1
+    ABLATION_RC=95
+    CTEST_RC=95
     {
-      echo "ERROR: Strict SHA verification failed for PR #${PR_NUM} (fail-closed)."
-      echo "  expected headRefOid: ${HEAD_SHA}"
-      echo "  fetched  FETCH_HEAD: ${FETCHED_SHA:-<fetch failed rc=${FETCH_RC}>}"
+      echo "ERROR: Failed to fetch base ref 'refs/heads/${BASE_REF}' from origin (rc=${BASE_FETCH_RC}, fail-closed; refusing to verify against stale origin/${BASE_REF})."
+      printf '%s\n' "$BASE_FETCH_OUT"
     } >"$ABLATION_LOG"
     cp "$ABLATION_LOG" "$CTEST_LOG"
   else
-    ACTIVE_WT="$WT_DIR"
-    git worktree add --detach "$WT_DIR" "$HEAD_SHA" </dev/null >/dev/null 2>&1
-    WT_MOUNTED=1
+    set +e
+    git fetch origin "pull/${PR_NUM}/head" </dev/null >/dev/null 2>&1
+    FETCH_RC=$?
+    FETCHED_SHA=""
+    if [[ "$FETCH_RC" -eq 0 ]]; then
+      FETCHED_SHA="$(git rev-parse FETCH_HEAD </dev/null 2>/dev/null || true)"
+    fi
+    set -e
 
-    if ! git -C "$WT_DIR" rev-parse --verify "refs/remotes/origin/${BASE_REF}" </dev/null >/dev/null 2>&1; then
-      MERGE_CONFLICT=1
-      ABLATION_RC=96
-      CTEST_RC=96
-      echo "ERROR: Base ref refs/remotes/origin/${BASE_REF} unavailable for merge-conflict probe (fail-closed)." >"$ABLATION_LOG"
+    if [[ "$FETCH_RC" -ne 0 || -z "$FETCHED_SHA" || "$FETCHED_SHA" != "$HEAD_SHA" ]]; then
+      SHA_MISMATCH=1
+      ABLATION_RC=98
+      CTEST_RC=98
+      {
+        echo "ERROR: Strict SHA verification failed for PR #${PR_NUM} (fail-closed)."
+        echo "  expected headRefOid: ${HEAD_SHA}"
+        echo "  fetched  FETCH_HEAD: ${FETCHED_SHA:-<fetch failed rc=${FETCH_RC}>}"
+      } >"$ABLATION_LOG"
       cp "$ABLATION_LOG" "$CTEST_LOG"
     else
-      set +e
-      MERGE_OUT="$(
-        git -C "$WT_DIR" \
-          -c user.name="LexWeir Review" \
-          -c user.email="review@lexweir.local" \
-          merge --no-commit --no-ff "refs/remotes/origin/${BASE_REF}" </dev/null 2>&1
-      )"
-      MERGE_RC=$?
-      set -e
+      ACTIVE_WT="$WT_DIR"
+      git worktree add --detach "$WT_DIR" "$HEAD_SHA" </dev/null >/dev/null 2>&1
+      WT_MOUNTED=1
 
-      if [[ "$MERGE_RC" -ne 0 ]]; then
-        git -C "$WT_DIR" merge --abort </dev/null >/dev/null 2>&1 || true
+      if ! git -C "$WT_DIR" rev-parse --verify "refs/remotes/origin/${BASE_REF}" </dev/null >/dev/null 2>&1; then
         MERGE_CONFLICT=1
         ABLATION_RC=96
         CTEST_RC=96
-        {
-          echo "ERROR: Merge conflict detected against refs/remotes/origin/${BASE_REF} (fail-closed; skipping stale guard run)."
-          printf '%s\n' "$MERGE_OUT"
-        } >"$ABLATION_LOG"
+        echo "ERROR: Base ref refs/remotes/origin/${BASE_REF} unavailable for merge-conflict probe (fail-closed)." >"$ABLATION_LOG"
         cp "$ABLATION_LOG" "$CTEST_LOG"
       else
         set +e
-        (cd "$WT_DIR" && bash tests/guards/ablation_verify.sh </dev/null) >"$ABLATION_LOG" 2>&1
-        ABLATION_RC=$?
+        MERGE_OUT="$(
+          git -C "$WT_DIR" \
+            -c user.name="LexWeir Review" \
+            -c user.email="review@lexweir.local" \
+            merge --no-commit --no-ff "refs/remotes/origin/${BASE_REF}" </dev/null 2>&1
+        )"
+        MERGE_RC=$?
+        set -e
 
-        (cd "$WT_DIR" && cmake -S . -B build-guards -DLEXWEIR_GUARDS_ONLY=ON </dev/null && cmake --build build-guards </dev/null) >"$CTEST_LOG" 2>&1
-        CTEST_RC=$?
-        if [[ "$CTEST_RC" -eq 0 ]]; then
-          CTEST_LIST_OUT="$(cd "$WT_DIR" && ctest --test-dir build-guards -N </dev/null 2>&1)"
-          CTEST_LIST_RC=$?
-          printf '%s\n' "$CTEST_LIST_OUT" >>"$CTEST_LOG"
-          if [[ "$CTEST_LIST_RC" -ne 0 ]]; then
-            CTEST_RC=$CTEST_LIST_RC
-          else
-            PARSED_COUNT="$(printf '%s\n' "$CTEST_LIST_OUT" | awk '/Total Tests:/ {print $3}' | tail -n 1)"
-            if [[ "$PARSED_COUNT" =~ ^[0-9]+$ ]]; then
-              CTEST_DISCOVERED="$PARSED_COUNT"
-            fi
-            if [[ "$MIN_TESTS" -gt 0 && "$CTEST_DISCOVERED" -lt "$MIN_TESTS" ]]; then
-              echo "ERROR: Expected at least ${MIN_TESTS} discovered CTest suites (fail-closed against silent dep-skip), got ${CTEST_DISCOVERED}." >>"$CTEST_LOG"
-              CTEST_RC=97
+        if [[ "$MERGE_RC" -ne 0 ]]; then
+          git -C "$WT_DIR" merge --abort </dev/null >/dev/null 2>&1 || true
+          MERGE_CONFLICT=1
+          ABLATION_RC=96
+          CTEST_RC=96
+          {
+            echo "ERROR: Merge conflict detected against refs/remotes/origin/${BASE_REF} (fail-closed; skipping stale guard run)."
+            printf '%s\n' "$MERGE_OUT"
+          } >"$ABLATION_LOG"
+          cp "$ABLATION_LOG" "$CTEST_LOG"
+        else
+          set +e
+          (cd "$WT_DIR" && bash tests/guards/ablation_verify.sh </dev/null) >"$ABLATION_LOG" 2>&1
+          ABLATION_RC=$?
+
+          (cd "$WT_DIR" && cmake -S . -B build-guards -DLEXWEIR_GUARDS_ONLY=ON </dev/null && cmake --build build-guards </dev/null) >"$CTEST_LOG" 2>&1
+          CTEST_RC=$?
+          if [[ "$CTEST_RC" -eq 0 ]]; then
+            CTEST_LIST_OUT="$(cd "$WT_DIR" && ctest --test-dir build-guards -N </dev/null 2>&1)"
+            CTEST_LIST_RC=$?
+            printf '%s\n' "$CTEST_LIST_OUT" >>"$CTEST_LOG"
+            if [[ "$CTEST_LIST_RC" -ne 0 ]]; then
+              CTEST_RC=$CTEST_LIST_RC
             else
-              (cd "$WT_DIR" && ctest --test-dir build-guards --output-on-failure </dev/null) >>"$CTEST_LOG" 2>&1
-              CTEST_RC=$?
+              PARSED_COUNT="$(printf '%s\n' "$CTEST_LIST_OUT" | awk '/Total Tests:/ {print $3}' | tail -n 1)"
+              if [[ "$PARSED_COUNT" =~ ^[0-9]+$ ]]; then
+                CTEST_DISCOVERED="$PARSED_COUNT"
+              fi
+              if [[ "$MIN_TESTS" -gt 0 && "$CTEST_DISCOVERED" -lt "$MIN_TESTS" ]]; then
+                echo "ERROR: Expected at least ${MIN_TESTS} discovered CTest suites (fail-closed against silent dep-skip), got ${CTEST_DISCOVERED}." >>"$CTEST_LOG"
+                CTEST_RC=97
+              else
+                (cd "$WT_DIR" && ctest --test-dir build-guards --output-on-failure </dev/null) >>"$CTEST_LOG" 2>&1
+                CTEST_RC=$?
+              fi
             fi
           fi
+          set -e
         fi
-        set -e
       fi
     fi
   fi
 
   # Evaluate Stop-Line path + patch rules from trusted REPO_ROOT stop_lines.json
   # while WT_DIR is still mounted so patch_rules can inspect exact base...HEAD_SHA diff.
-  STOP_HITS_DISPLAY="$(python3 - "$STOP_LINES_FILE" "$PENDING_META_JSON" "$WT_DIR" "$WT_MOUNTED" "$BASE_REF" "$PR_NUM" "$HEAD_SHA" "$PR_TITLE" "$MERGE_CONFLICT" "$SHA_MISMATCH" "$ABLATION_RC" "$CTEST_RC" "$CTEST_DISCOVERED" "$MIN_TESTS" "$ABLATION_LOG" "$CTEST_LOG" "$SUMMARY_JSON" </dev/null <<'PY'
+  STOP_HITS_DISPLAY="$(python3 - "$STOP_LINES_FILE" "$PENDING_META_JSON" "$WT_DIR" "$WT_MOUNTED" "$BASE_REF" "$PR_NUM" "$HEAD_SHA" "$PR_TITLE" "$BASE_FETCH_FAILED" "$MERGE_CONFLICT" "$SHA_MISMATCH" "$ABLATION_RC" "$CTEST_RC" "$CTEST_DISCOVERED" "$MIN_TESTS" "$ABLATION_LOG" "$CTEST_LOG" "$SUMMARY_JSON" </dev/null <<'PY'
 import json, re, subprocess, sys
 
 (
@@ -301,6 +316,7 @@ import json, re, subprocess, sys
     num,
     sha,
     title,
+    base_fetch_failed_str,
     merge_conflict_str,
     sha_mismatch_str,
     abl_rc,
@@ -313,6 +329,7 @@ import json, re, subprocess, sys
 ) = sys.argv[1:]
 
 wt_mounted = wt_mounted_str == "1"
+base_fetch_failed = base_fetch_failed_str == "1"
 merge_conflict = merge_conflict_str == "1"
 sha_mismatch = sha_mismatch_str == "1"
 
@@ -347,8 +364,9 @@ for path in pr_files:
         if not file_pat.search(path):
             continue
         if not wt_mounted:
+            why = "base ref fetch failed" if base_fetch_failed else "SHA mismatch"
             hits.append(path)
-            reasons.append({"file": path, "reason": f"{reason} (worktree unavailable due to SHA mismatch, fail-closed)"})
+            reasons.append({"file": path, "reason": f"{reason} (worktree unavailable due to {why}, fail-closed)"})
             break
         diff_proc = subprocess.run(
             ["git", "-C", wt_dir, "diff", f"refs/remotes/origin/{base_ref}...{sha}", "--", path],
@@ -378,6 +396,7 @@ summary = {
     "pr": int(num),
     "head_sha": sha,
     "title": title,
+    "base_fetch_failed": base_fetch_failed,
     "merge_conflict": merge_conflict,
     "sha_mismatch": sha_mismatch,
     "github_mergeable": pr_meta.get("github_mergeable", "UNKNOWN"),

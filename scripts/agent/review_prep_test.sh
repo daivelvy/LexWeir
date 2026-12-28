@@ -202,6 +202,15 @@ EOF
   git push origin "HEAD:refs/pull/118/head" >/dev/null 2>&1
   record_sha 118
 
+  # PR #119: Base ref fetch failure (even with a stale local refs/remotes/origin/stale-base ref!)
+  git update-ref refs/remotes/origin/stale-base "$BASE_COMMIT"
+  git push origin "${MAIN_COMMIT}:refs/pull/119/head" >/dev/null 2>&1
+  echo "SHA_119=${MAIN_COMMIT}" >>"$SHA_MAP_FILE"
+
+  # PR #120: Failed + pending CI check (ci_status="fail"; --skip-pending-ci must NOT skip!)
+  git push origin "${MAIN_COMMIT}:refs/pull/120/head" >/dev/null 2>&1
+  echo "SHA_120=${MAIN_COMMIT}" >>"$SHA_MAP_FILE"
+
   git checkout -q main
 )
 
@@ -568,6 +577,45 @@ if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" && "\${3:-}" == "118" ]]; then
 JSON
   exit 0
 fi
+if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" && "\${3:-}" == "119" ]]; then
+  cat <<'JSON'
+{
+  "number": 119,
+  "title": "fix: missing remote base ref with stale local tracking ref",
+  "isDraft": false,
+  "headRefOid": "${SHA_119}",
+  "headRefName": "fix/pr-119-base-fetch-fail",
+  "baseRefName": "stale-base",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "statusCheckRollup": [],
+  "comments": [],
+  "files": [{"path": "src/cli/main.cpp"}]
+}
+JSON
+  exit 0
+fi
+if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" && "\${3:-}" == "120" ]]; then
+  cat <<'JSON'
+{
+  "number": 120,
+  "title": "fix: one CI job already failed while another is still running",
+  "isDraft": false,
+  "headRefOid": "${SHA_120}",
+  "headRefName": "fix/pr-120-fail-and-pending",
+  "baseRefName": "main",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "statusCheckRollup": [
+    {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "FAILURE"},
+    {"name": "Guards (macos-latest)", "status": "IN_PROGRESS", "conclusion": null}
+  ],
+  "comments": [],
+  "files": [{"path": "src/cli/main.cpp"}]
+}
+JSON
+  exit 0
+fi
 echo "unexpected gh invocation: \$*" >&2
 exit 1
 EOF
@@ -706,7 +754,7 @@ if errors:
     sys.exit(1)
 PY
 
-# Verify --skip-pending-ci skips PR #118 (QUEUED/IN_PROGRESS statusCheckRollup)
+# Verify --skip-pending-ci skips PR #118 (ci_status="pending"), but STILL prepares PR #120 (ci_status="fail" with 1 FAILURE + 1 IN_PROGRESS)
 SKIP_CI_DIR="${TMP_ROOT}/reports-skip-ci"
 mkdir -p "$SKIP_CI_DIR"
 SKIP_CI_OUT="$(
@@ -718,6 +766,41 @@ import os, sys
 skip_dir, skip_out = sys.argv[1], sys.argv[2]
 assert "PENDING_PRS=0" in skip_out, f"Expected PENDING_PRS=0 with --skip-pending-ci on PR #118, got:\n{skip_out}"
 assert not os.path.exists(os.path.join(skip_dir, "pr-118-summary.json")), "PR #118 should be skipped with --skip-pending-ci"
+PY
+
+FAIL_PENDING_OUT="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --pr 120 --skip-pending-ci --out-dir "$SKIP_CI_DIR"
+)"
+python3 - "$SKIP_CI_DIR" "$FAIL_PENDING_OUT" <<'PY'
+import json, os, sys
+skip_dir, out = sys.argv[1], sys.argv[2]
+assert "PENDING_PRS=1" in out, f"Expected PR #120 (fail + in_progress) NOT to be skipped by --skip-pending-ci, got:\n{out}"
+with open(os.path.join(skip_dir, "pr-120-summary.json"), encoding="utf-8") as f:
+    d120 = json.load(f)
+assert d120["ci_status"] == "fail", f"Expected ci_status='fail' for PR #120, got {d120['ci_status']!r}"
+assert d120["base_fetch_failed"] is False
+PY
+
+# Verify base ref fetch failure fails closed (base_fetch_failed=true, rc=95) even when a stale local refs/remotes/origin/<base> exists
+BASE_FAIL_DIR="${TMP_ROOT}/reports-base-fail"
+mkdir -p "$BASE_FAIL_DIR"
+BASE_FAIL_OUT="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --pr 119 --out-dir "$BASE_FAIL_DIR"
+)"
+python3 - "$BASE_FAIL_DIR" "$BASE_FAIL_OUT" <<'PY'
+import json, os, sys
+out_dir, out = sys.argv[1], sys.argv[2]
+assert "PENDING_PRS=1" in out, f"Expected PENDING_PRS=1 for PR #119, got:\n{out}"
+with open(os.path.join(out_dir, "pr-119-summary.json"), encoding="utf-8") as f:
+    d119 = json.load(f)
+assert d119["base_fetch_failed"] is True, f"Expected base_fetch_failed=true, got {d119}"
+assert d119["ablation_exit_code"] == 95 and d119["ctest_exit_code"] == 95, f"Expected rc=95 on base ref fetch failure, got {d119}"
+with open(d119["ablation_log"], encoding="utf-8") as f:
+    log119 = f.read()
+assert "stub ablation ok" not in log119, "PR #119 ran stale guards despite base ref fetch failure!"
+assert "Failed to fetch base ref" in log119, f"Missing base fetch failure diagnostic:\n{log119}"
 PY
 
 # Verify --pr 104 --force re-runs an already-reviewed SHA cleanly with empty stop_line_hits

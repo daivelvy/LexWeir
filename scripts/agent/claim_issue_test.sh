@@ -64,6 +64,10 @@ if [[ "${1:-}" == "issue" && "${2:-}" == "view" ]]; then
       echo '{"number":53,"title":"Closed Task","state":"CLOSED","labels":[],"body":"Done"}'
       exit 0
       ;;
+    54)
+      echo '{"number":54,"title":"Unlabeled Explicit Rollback Task","state":"OPEN","labels":[],"body":"Explicit claim without ready label"}'
+      exit 0
+      ;;
     *)
       echo "unexpected issue view: $*" >&2
       exit 1
@@ -173,6 +177,31 @@ if ! grep -Fq "issue edit 51 --remove-label ready --add-label in-progress" "$LOG
 fi
 if ! grep -Fq "issue edit 51 --remove-label in-progress --add-label ready" "$LOG_FILE"; then
   echo "[FAIL] Case 2 did NOT roll back GitHub labels after git worktree add failure! Calls:" >&2
+  cat "$LOG_FILE" >&2
+  exit 1
+fi
+
+# Case 2b: Explicit --issue WITHOUT `ready` label whose git worktree add fails must NOT fabricate `ready` on rollback
+: >"$LOG_FILE"
+set +e
+OUT2B="$(
+  cd "$WORK_REPO" &&
+  PATH="${FAIL_GIT_BIN}:${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+    bash scripts/agent/claim_issue.sh --issue 54 2>&1
+)"
+RC2B=$?
+set -e
+if [[ "$RC2B" -eq 0 ]]; then
+  echo "[FAIL] Case 2b expected non-zero exit when git worktree add fails, got 0: $OUT2B" >&2
+  exit 1
+fi
+if ! grep -Fq "issue edit 54 --remove-label in-progress" "$LOG_FILE"; then
+  echo "[FAIL] Case 2b did not remove in-progress on rollback! Calls:" >&2
+  cat "$LOG_FILE" >&2
+  exit 1
+fi
+if grep -Fq -- "--add-label ready" "$LOG_FILE"; then
+  echo "[FAIL] Case 2b erroneously added 'ready' label to issue #54 that never had it! Calls:" >&2
   cat "$LOG_FILE" >&2
   exit 1
 fi
