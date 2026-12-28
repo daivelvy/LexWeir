@@ -58,10 +58,10 @@ bash scripts/agent/post_review.sh \
   --pr <num> \
   --sha <headRefOid> \
   --risk <p0|p1-defect|p1-manual-qa|p2> \
-  --body-file /tmp/lexweir-review-reports/pr-<num>-comment.md
+  --body-file /tmp/lexweir-review-reports/pr-<num>-<short-sha>-comment.md
 ```
 
-`post_review.sh` injects `<!-- lexweir-nightly-review: <sha> -->`, posts the PR comment, and deterministically applies the 4-state labels (failing closed with exit code `3` and zero mutations if `p1-defect`, `p1-manual-qa`, or `p2` is attempted on a PR carrying `stop-line-hit` or when PR labels cannot be verified).
+`post_review.sh` validates that `--body-file` does not contain a stale `<!-- lexweir-nightly-review: <other_sha> -->` marker (failing closed with exit code `3` and zero mutations on SHA mismatch), injects `<!-- lexweir-nightly-review: <sha> -->`, posts the PR comment, and deterministically applies the 4-state labels (failing closed with exit code `3` and zero mutations if `p1-defect`, `p1-manual-qa`, or `p2` is attempted on a PR carrying `stop-line-hit` or when PR labels cannot be verified).
 
 ### 4. Final Summary
 Output a concise table/list of reviewed PRs grouped by:

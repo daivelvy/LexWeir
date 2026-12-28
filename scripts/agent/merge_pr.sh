@@ -66,7 +66,6 @@ for cmd in gh git python3; do
 done
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-PARENT_DIR="$(dirname "$REPO_ROOT")"
 
 if ! PR_JSON="$(gh pr view "$PR_NUM" --json number,state,headRefOid,headRefName,baseRefName,body,labels 2>&1)"; then
   echo "ERROR: Failed to inspect PR #${PR_NUM} (fail-closed): ${PR_JSON}" >&2
@@ -154,19 +153,57 @@ if [[ -n "$LINKED_ISSUES_CSV" ]]; then
   IFS=',' read -r -a LINKED_ISSUES <<< "$LINKED_ISSUES_CSV"
 fi
 
-WORKTREES_TO_CLEAN=()
-for issue_num in "${LINKED_ISSUES[@]+"${LINKED_ISSUES[@]}"}"; do
-  [[ -z "$issue_num" ]] && continue
-  WT_CANDIDATE="${PARENT_DIR}/lexweir-issue-${issue_num}"
-  if [[ -e "$WT_CANDIDATE" ]]; then
-    WORKTREES_TO_CLEAN+=("$WT_CANDIDATE")
-  fi
-done
+MATCHING_WORKTREES=()
+if [[ -n "$HEAD_REF" ]]; then
+  WT_PORCELAIN="$(git -C "$REPO_ROOT" worktree list --porcelain)"
+  while IFS= read -r -d '' wt_path; do
+    [[ -n "$wt_path" ]] && MATCHING_WORKTREES+=("$wt_path")
+  done < <(WT_PORCELAIN="$WT_PORCELAIN" python3 - "$REPO_ROOT" "$HEAD_REF" <<'PY'
+import os, sys
+
+repo_root = os.path.realpath(sys.argv[1])
+target_branch = f"refs/heads/{sys.argv[2]}"
+text = os.environ.get("WT_PORCELAIN", "")
+
+blocks = []
+cur = {}
+for line in text.splitlines():
+    if not line.strip():
+        if cur:
+            blocks.append(cur)
+            cur = {}
+        continue
+    if line.startswith("worktree "):
+        cur["worktree"] = line[len("worktree "):]
+    elif line.startswith("branch "):
+        cur["branch"] = line[len("branch "):]
+if cur:
+    blocks.append(cur)
+
+# Exclude main checkout (first entry in porcelain output) and current REPO_ROOT.
+excluded = {repo_root}
+if blocks and "worktree" in blocks[0]:
+    excluded.add(os.path.realpath(blocks[0]["worktree"]))
+
+seen = set()
+for block in blocks:
+    wt = block.get("worktree")
+    br = block.get("branch")
+    if not wt or br != target_branch:
+        continue
+    real_wt = os.path.realpath(wt)
+    if real_wt in excluded or real_wt in seen:
+        continue
+    seen.add(real_wt)
+    sys.stdout.write(wt + "\0")
+PY
+  )
+fi
 
 # Do NOT pass --delete-branch to `gh pr merge`: when headRefName is checked out in a
-# sibling worktree (../lexweir-issue-<n>), `gh pr merge --delete-branch` fails local
-# `git branch -D` under `set -e` right after remote merge. Instead, remove the sibling
-# worktree first, then delete the local and remote branches deterministically.
+# sibling worktree, `gh pr merge --delete-branch` fails local `git branch -D` under
+# `set -e` right after remote merge. Instead, safely remove clean matching worktrees
+# first, then delete the local and remote branches deterministically.
 MERGE_CMD="gh pr merge ${PR_NUM} --${METHOD} --match-head-commit ${HEAD_SHA}"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -175,8 +212,8 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "HEAD_SHA=${HEAD_SHA}"
   echo "MERGE_CMD=${MERGE_CMD}"
   echo "LINKED_ISSUES=${LINKED_ISSUES_CSV:-none}"
-  if [[ "${#WORKTREES_TO_CLEAN[@]}" -gt 0 ]]; then
-    WT_CSV="$(IFS=,; echo "${WORKTREES_TO_CLEAN[*]}")"
+  if [[ "${#MATCHING_WORKTREES[@]}" -gt 0 ]]; then
+    WT_CSV="$(IFS=,; echo "${MATCHING_WORKTREES[*]}")"
     echo "CLEANUP_WORKTREES=${WT_CSV}"
   else
     echo "CLEANUP_WORKTREES=none"
@@ -188,30 +225,49 @@ fi
 # 1. Execute SHA-locked remote merge (without --delete-branch)
 gh pr merge "$PR_NUM" "--${METHOD}" --match-head-commit "$HEAD_SHA"
 
-# 2. Remove sibling worktree(s) BEFORE deleting the local branch
-REAL_REPO_ROOT="$(cd "$REPO_ROOT" && pwd -P)"
-for issue_num in "${LINKED_ISSUES[@]+"${LINKED_ISSUES[@]}"}"; do
-  [[ -z "$issue_num" ]] && continue
-  WT_PATH="${PARENT_DIR}/lexweir-issue-${issue_num}"
-  if [[ -e "$WT_PATH" ]]; then
-    REAL_WT="$(cd "$WT_PATH" && pwd -P 2>/dev/null || echo "$WT_PATH")"
-    if [[ "$REAL_WT" != "$REAL_REPO_ROOT" ]]; then
-      git -C "$REPO_ROOT" worktree remove --force "$WT_PATH" >/dev/null 2>&1 || rm -rf "$WT_PATH"
-    fi
+# 2. Safely remove clean matching sibling worktree(s) BEFORE deleting the local branch
+SKIPPED_WORKTREE=0
+for wt in "${MATCHING_WORKTREES[@]+"${MATCHING_WORKTREES[@]}"}"; do
+  [[ -z "$wt" ]] && continue
+  if [[ ! -d "$wt" ]]; then
+    continue
+  fi
+  if [[ -n "$(git -C "$wt" status --porcelain)" ]]; then
+    echo "WARNING: Skipping removal of dirty worktree '${wt}' (uncommitted or untracked changes present); local branch '${HEAD_REF}' will remain checked out." >&2
+    SKIPPED_WORKTREE=1
+    continue
+  fi
+  if ! REMOVE_WT_OUT="$(git -C "$REPO_ROOT" worktree remove "$wt" 2>&1)"; then
+    echo "WARNING: Failed to remove worktree '${wt}': ${REMOVE_WT_OUT}" >&2
+    SKIPPED_WORKTREE=1
   fi
 done
 
-# 3. Delete local feature branch (now safe because sibling worktree is gone)
+# 3. Delete local feature branch (only when no worktree still checks it out)
 CUR_BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD)"
 if [[ -n "$HEAD_REF" && "$CUR_BRANCH" != "$HEAD_REF" ]]; then
-  if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/${HEAD_REF}"; then
-    git -C "$REPO_ROOT" branch -D "$HEAD_REF" >/dev/null 2>&1 || true
+  if [[ "$SKIPPED_WORKTREE" -ne 0 ]] || git -C "$REPO_ROOT" worktree list --porcelain | grep -Fqx "branch refs/heads/${HEAD_REF}"; then
+    echo "WARNING: Skipping deletion of local branch '${HEAD_REF}' because it is still checked out in a worktree." >&2
+  elif git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/${HEAD_REF}"; then
+    if ! DEL_LOCAL_OUT="$(git -C "$REPO_ROOT" branch -D "$HEAD_REF" 2>&1)"; then
+      echo "WARNING: Failed to delete local branch '${HEAD_REF}': ${DEL_LOCAL_OUT}" >&2
+    fi
   fi
 fi
 
-# 4. Delete remote feature branch (tolerant if GitHub auto-deleted it)
+# 4. Delete remote feature branch if still present on origin; surface errors clearly
 if [[ -n "$HEAD_REF" && "$HEAD_REF" != "$BASE_REF" ]]; then
-  git -C "$REPO_ROOT" push origin --delete "$HEAD_REF" >/dev/null 2>&1 || true
+  set +e
+  LS_REMOTE_OUT="$(git -C "$REPO_ROOT" ls-remote --exit-code --heads origin "refs/heads/${HEAD_REF}" 2>&1)"
+  LS_REMOTE_RC=$?
+  set -e
+  if [[ "$LS_REMOTE_RC" -eq 0 ]]; then
+    if ! DEL_REMOTE_OUT="$(git -C "$REPO_ROOT" push origin --delete "$HEAD_REF" 2>&1)"; then
+      echo "WARNING: Failed to delete remote branch 'origin/${HEAD_REF}': ${DEL_REMOTE_OUT}" >&2
+    fi
+  elif [[ "$LS_REMOTE_RC" -ne 2 ]]; then
+    echo "WARNING: Failed to inspect remote branch 'origin/${HEAD_REF}' via git ls-remote (exit ${LS_REMOTE_RC}): ${LS_REMOTE_OUT}" >&2
+  fi
 fi
 
 # 5. Remove stale `in-progress` labels on linked issues

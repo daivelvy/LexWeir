@@ -5,16 +5,26 @@ set -euo pipefail
 # 1. SHA mismatch fails closed (exit 3, zero `gh pr merge` or `gh issue edit` calls).
 # 2. Closed PR fails closed (exit 3, zero mutations).
 # 3. `--dry-run` prints planned merge command (WITHOUT --delete-branch), linked issues (ignoring fenced code blocks),
-#    and sibling worktrees with zero mutations.
-# 4. Happy path:
+#    and ONLY branch-matched worktrees (excluding unrelated ../lexweir-issue-<other> dirs referenced in Closes) with zero mutations.
+# 4. Happy path (clean matching worktree):
 #    - Stub simulates real `gh pr merge --delete-branch` failing when the branch is checked out in a sibling worktree.
-#    - Executes SHA-locked merge without --delete-branch, removes sibling worktree `lexweir-issue-77`,
+#    - Executes SHA-locked merge without --delete-branch, removes clean matching worktree `lexweir-issue-77`
+#      without `--force`/`rm -rf`, preserves unrelated `lexweir-issue-78` referenced in `Fixes #78`,
 #      deletes local branch `feat/issue-77-demo`, deletes remote branch on origin,
 #      removes `in-progress` ONLY from non-fenced `Closes/Fixes/Resolves #N` issues (ignoring fenced #999),
 #      fast-forwards local `main`, and runs `git worktree prune`.
+# 5. Dirty matching worktree is preserved with a WARNING to stderr (and local branch kept while checked out),
+#    while an unrelated worktree on a different branch referenced in `Closes` is also preserved.
+# 6. Remote branch deletion failure surfaces a clear WARNING to stderr (not silently hidden).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MERGE_PR_SRC="${SCRIPT_DIR}/merge_pr.sh"
+
+# Static guard: merge_pr.sh must never use `worktree remove --force`/`-f` or `rm -rf`.
+if grep -Eq "worktree remove[[:space:]]+(--force|-f)|rm[[:space:]]+-rf" "$MERGE_PR_SRC"; then
+  echo "[FAIL] merge_pr.sh must not use 'worktree remove --force'/'-f' or 'rm -rf'!" >&2
+  exit 1
+fi
 
 TMP_ROOT="$(cd "$(mktemp -d /tmp/lexweir-merge-pr-test.XXXXXX)" && pwd -P)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
@@ -22,9 +32,16 @@ trap 'rm -rf "$TMP_ROOT"' EXIT
 BARE_ORIGIN="${TMP_ROOT}/origin.git"
 WORK_REPO="${TMP_ROOT}/lexweir"
 WT_77="${TMP_ROOT}/lexweir-issue-77"
+UNRELATED_78="${TMP_ROOT}/lexweir-issue-78"
+WT_79="${TMP_ROOT}/lexweir-issue-79"
+WT_80="${TMP_ROOT}/lexweir-issue-80"
+WT_81="${TMP_ROOT}/lexweir-issue-81"
 STUB_BIN="${TMP_ROOT}/bin"
 LOG_FILE="${TMP_ROOT}/gh-calls.log"
-mkdir -p "$BARE_ORIGIN" "$WORK_REPO" "$STUB_BIN"
+mkdir -p "$BARE_ORIGIN" "$WORK_REPO" "$UNRELATED_78" "$STUB_BIN"
+
+# Unrelated sibling directory matching `Fixes #78` in PR #301 body (MUST NOT be deleted)
+echo "do not delete" >"${UNRELATED_78}/important.txt"
 
 git init --bare "$BARE_ORIGIN" >/dev/null 2>&1
 git init "$WORK_REPO" >/dev/null 2>&1
@@ -42,7 +59,7 @@ git init "$WORK_REPO" >/dev/null 2>&1
   git branch -M main
   git push -u origin main >/dev/null 2>&1
 
-  # Create a realistic sibling worktree & feature branch for issue #77
+  # Create a realistic clean sibling worktree & feature branch for issue #77
   git worktree add "$WT_77" -b feat/issue-77-demo origin/main >/dev/null 2>&1
   (
     cd "$WT_77"
@@ -92,6 +109,34 @@ JSON
 JSON
       exit 0
       ;;
+    303)
+      cat <<JSON
+{
+  "number": 303,
+  "state": "OPEN",
+  "headRefOid": "\${STUB_PR303_SHA:?}",
+  "headRefName": "feat/issue-79-dirty",
+  "baseRefName": "main",
+  "body": "Closes #79\nCloses #80",
+  "labels": [{"name": "auto-reviewed:low-risk"}]
+}
+JSON
+      exit 0
+      ;;
+    304)
+      cat <<JSON
+{
+  "number": 304,
+  "state": "OPEN",
+  "headRefOid": "\${STUB_PR304_SHA:?}",
+  "headRefName": "feat/issue-81-remote-fail",
+  "baseRefName": "main",
+  "body": "Closes #81",
+  "labels": [{"name": "auto-reviewed:low-risk"}]
+}
+JSON
+      exit 0
+      ;;
     *)
       echo "unexpected pr view: \$*" >&2
       exit 1
@@ -100,8 +145,15 @@ JSON
 fi
 
 if [[ "\${1:-}" == "pr" && "\${2:-}" == "merge" ]]; then
-  # Simulate GitHub advancing origin/main to PR_SHA upon merge
-  git --git-dir="${BARE_ORIGIN}" update-ref refs/heads/main "${PR_SHA}"
+  PR_NUM="\${3:-}"
+  TARGET_SHA="${PR_SHA}"
+  if [[ "\$PR_NUM" == "303" ]]; then
+    TARGET_SHA="\${STUB_PR303_SHA:?}"
+  elif [[ "\$PR_NUM" == "304" ]]; then
+    TARGET_SHA="\${STUB_PR304_SHA:?}"
+  fi
+  # Simulate GitHub advancing origin/main to TARGET_SHA upon merge
+  git --git-dir="${BARE_ORIGIN}" update-ref refs/heads/main "\${TARGET_SHA}"
   # Simulate real \`gh pr merge --delete-branch\` failing local branch deletion when
   # the feature branch is still checked out in a sibling worktree.
   if [[ "\$*" == *"--delete-branch"* ]]; then
@@ -162,7 +214,8 @@ if grep -Eq "^(pr merge|issue edit) " "$LOG_FILE"; then
   exit 1
 fi
 
-# Case 3: --dry-run prints plan with zero mutations and ignores fenced code block issue refs
+# Case 3: --dry-run prints plan with zero mutations, ignores fenced code block issue refs,
+# and lists ONLY branch-matched worktrees (not unrelated ../lexweir-issue-78).
 : >"$LOG_FILE"
 OUT3="$(
   cd "$WORK_REPO" &&
@@ -177,6 +230,11 @@ if ! grep -Fq "DRY_RUN=1" <<<"$OUT3" || \
   printf '%s\n' "$OUT3" >&2
   exit 1
 fi
+if grep -Fq "lexweir-issue-78" <<<"$OUT3"; then
+  echo "[FAIL] Case 3 dry-run planned cleanup of unrelated directory lexweir-issue-78!" >&2
+  printf '%s\n' "$OUT3" >&2
+  exit 1
+fi
 if grep -Eq "999|998|997" <<<"$OUT3"; then
   echo "[FAIL] Case 3 parsed issue numbers inside fenced code blocks!" >&2
   printf '%s\n' "$OUT3" >&2
@@ -187,18 +245,20 @@ if grep -Eq "^(pr merge|issue edit) " "$LOG_FILE"; then
   cat "$LOG_FILE" >&2
   exit 1
 fi
-if [[ ! -d "$WT_77" ]]; then
-  echo "[FAIL] Case 3 --dry-run deleted sibling worktree!" >&2
+if [[ ! -d "$WT_77" || ! -f "${UNRELATED_78}/important.txt" ]]; then
+  echo "[FAIL] Case 3 --dry-run deleted worktree or unrelated directory!" >&2
   exit 1
 fi
 
-# Case 4: Happy path merges without --delete-branch, removes sibling worktree, deletes local & remote branch,
+# Case 4: Happy path merges without --delete-branch, removes clean matching worktree (no --force/rm -rf),
+# preserves unrelated ../lexweir-issue-78 referenced in Fixes #78, deletes local & remote branch,
 # cleans labels (excluding fenced refs), fast-forwards main, and prunes worktrees.
 : >"$LOG_FILE"
+ERR4="${TMP_ROOT}/case4.stderr"
 OUT4="$(
   cd "$WORK_REPO" &&
   PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
-    bash scripts/agent/merge_pr.sh --pr 301 --sha "$PR_SHA" --method squash
+    bash scripts/agent/merge_pr.sh --pr 301 --sha "$PR_SHA" --method squash 2>"$ERR4"
 )"
 if ! grep -Fq "pr merge 301 --squash --match-head-commit ${PR_SHA}" "$LOG_FILE"; then
   echo "[FAIL] Case 4 did not run SHA-locked gh pr merge without --delete-branch! Calls:" >&2
@@ -222,7 +282,11 @@ if grep -Eq "issue edit (999|998|997) " "$LOG_FILE"; then
   exit 1
 fi
 if [[ -e "$WT_77" ]]; then
-  echo "[FAIL] Case 4 did not remove sibling worktree ${WT_77}!" >&2
+  echo "[FAIL] Case 4 did not remove clean matching sibling worktree ${WT_77}!" >&2
+  exit 1
+fi
+if [[ ! -f "${UNRELATED_78}/important.txt" ]]; then
+  echo "[FAIL] Case 4 deleted unrelated directory ${UNRELATED_78} referenced only in Fixes #78!" >&2
   exit 1
 fi
 if git -C "$WORK_REPO" show-ref --verify --quiet refs/heads/feat/issue-77-demo; then
@@ -244,4 +308,104 @@ if [[ "$WT_COUNT" -ne 1 ]]; then
   exit 1
 fi
 
-echo "[PASS] merge_pr_test.sh verified SHA mismatch fail-closed, closed PR fail-closed, fenced-code-block filtering, --dry-run, worktree-safe SHA-locked merge (no --delete-branch), local/remote branch & worktree cleanup, linked-issue untagging, and local main fast-forward."
+# Case 5: Dirty matching worktree is preserved with WARNING (and local branch kept),
+# while an unrelated worktree on another branch referenced in `Closes #80` is also untouched.
+(
+  cd "$WORK_REPO"
+  git worktree add "$WT_79" -b feat/issue-79-dirty origin/main >/dev/null 2>&1
+  (
+    cd "$WT_79"
+    echo "feature 79" >feature79.txt
+    git add feature79.txt
+    git commit -m "feat: implement issue 79" >/dev/null 2>&1
+    git push origin feat/issue-79-dirty >/dev/null 2>&1
+    # Leave uncommitted/untracked changes in the matching worktree
+    echo "wip local edits" >wip-untracked.txt
+  )
+  git worktree add "$WT_80" -b feat/issue-80-other origin/main >/dev/null 2>&1
+)
+PR303_SHA="$(git -C "$WT_79" rev-parse HEAD)"
+
+: >"$LOG_FILE"
+ERR5="${TMP_ROOT}/case5.stderr"
+OUT5="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_PR303_SHA="$PR303_SHA" \
+    bash scripts/agent/merge_pr.sh --pr 303 --sha "$PR303_SHA" --method squash 2>"$ERR5"
+)"
+if ! grep -Fq "WARNING:" "$ERR5" || ! grep -Fq "dirty worktree" "$ERR5" || ! grep -Fq "$WT_79" "$ERR5"; then
+  echo "[FAIL] Case 5 expected WARNING on stderr mentioning dirty worktree ${WT_79}, got:" >&2
+  cat "$ERR5" >&2
+  exit 1
+fi
+if [[ ! -f "${WT_79}/wip-untracked.txt" ]]; then
+  echo "[FAIL] Case 5 destroyed dirty matching worktree ${WT_79}!" >&2
+  exit 1
+fi
+if [[ ! -d "$WT_80" ]]; then
+  echo "[FAIL] Case 5 deleted unrelated worktree ${WT_80} referenced only via Closes #80!" >&2
+  exit 1
+fi
+if ! git -C "$WORK_REPO" show-ref --verify --quiet refs/heads/feat/issue-79-dirty; then
+  echo "[FAIL] Case 5 deleted local branch feat/issue-79-dirty while still checked out in dirty worktree!" >&2
+  exit 1
+fi
+if git --git-dir="$BARE_ORIGIN" show-ref --verify --quiet refs/heads/feat/issue-79-dirty; then
+  echo "[FAIL] Case 5 did not delete remote branch feat/issue-79-dirty on origin!" >&2
+  exit 1
+fi
+if ! grep -Fq "issue edit 79 --remove-label in-progress" "$LOG_FILE" || \
+   ! grep -Fq "issue edit 80 --remove-label in-progress" "$LOG_FILE"; then
+  echo "[FAIL] Case 5 did not remove in-progress labels from linked issues #79 and #80!" >&2
+  cat "$LOG_FILE" >&2
+  exit 1
+fi
+
+# Case 6: Remote branch deletion failure surfaces a clear WARNING on stderr.
+(
+  cd "$WORK_REPO"
+  git worktree add "$WT_81" -b feat/issue-81-remote-fail origin/main >/dev/null 2>&1
+  (
+    cd "$WT_81"
+    echo "feature 81" >feature81.txt
+    git add feature81.txt
+    git commit -m "feat: implement issue 81" >/dev/null 2>&1
+    git push origin feat/issue-81-remote-fail >/dev/null 2>&1
+  )
+)
+PR304_SHA="$(git -C "$WT_81" rev-parse HEAD)"
+
+cat >"${BARE_ORIGIN}/hooks/pre-receive" <<'EOF'
+#!/usr/bin/env bash
+while read -r _old new ref; do
+  if [[ "$ref" == "refs/heads/feat/issue-81-remote-fail" && "$new" == "0000000000000000000000000000000000000000" ]]; then
+    echo "protected remote ref cannot be deleted" >&2
+    exit 1
+  fi
+done
+exit 0
+EOF
+chmod +x "${BARE_ORIGIN}/hooks/pre-receive"
+
+: >"$LOG_FILE"
+ERR6="${TMP_ROOT}/case6.stderr"
+OUT6="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_PR304_SHA="$PR304_SHA" \
+    bash scripts/agent/merge_pr.sh --pr 304 --sha "$PR304_SHA" --method squash 2>"$ERR6"
+)"
+if [[ -e "$WT_81" ]]; then
+  echo "[FAIL] Case 6 did not remove clean matching worktree ${WT_81}!" >&2
+  exit 1
+fi
+if git -C "$WORK_REPO" show-ref --verify --quiet refs/heads/feat/issue-81-remote-fail; then
+  echo "[FAIL] Case 6 did not delete local branch feat/issue-81-remote-fail!" >&2
+  exit 1
+fi
+if ! grep -Fq "WARNING:" "$ERR6" || ! grep -Fq "origin/feat/issue-81-remote-fail" "$ERR6"; then
+  echo "[FAIL] Case 6 did not surface WARNING on stderr when remote branch deletion failed! stderr:" >&2
+  cat "$ERR6" >&2
+  exit 1
+fi
+
+echo "[PASS] merge_pr_test.sh verified SHA mismatch fail-closed, closed PR fail-closed, fenced-code-block filtering, --dry-run, branch-matched clean worktree removal (no --force/rm -rf), dirty worktree preservation with warning, unrelated Closes path preservation, remote delete error warning, linked-issue untagging, and local main fast-forward."

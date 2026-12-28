@@ -54,6 +54,40 @@ if [[ ! -r "$BODY_FILE" ]]; then
   exit 2
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "ERROR: python3 is required to validate review body SHA markers." >&2
+  exit 1
+fi
+
+# Fail closed (exit 3, zero mutations) if the draft body already carries a
+# nightly-review SHA marker for a different commit than --sha.
+if ! python3 - "$BODY_FILE" "$HEAD_SHA" <<'PY'
+import re, sys
+
+body_path, expected_sha = sys.argv[1], sys.argv[2]
+with open(body_path, "r", encoding="utf-8", errors="replace") as fh:
+    content = fh.read()
+
+pattern = re.compile(r"<!--\s*lexweir-nightly-review:\s*([^\s>]+?)\s*-->")
+mismatched = []
+for match in pattern.finditer(content):
+    found_sha = match.group(1).strip()
+    if found_sha != expected_sha:
+        mismatched.append(found_sha)
+
+if mismatched:
+    found_list = ", ".join(dict.fromkeys(mismatched))
+    print(
+        f"ERROR: Refusing to post stale review draft '{body_path}': "
+        f"contains lexweir-nightly-review marker SHA(s) [{found_list}] != expected --sha '{expected_sha}'.",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+PY
+then
+  exit 3
+fi
+
 ADD_LABELS=()
 REMOVE_LABELS=()
 REMOVES_HUMAN_REVIEW=0

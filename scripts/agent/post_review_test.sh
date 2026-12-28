@@ -9,6 +9,7 @@ set -euo pipefail
 # 5. Allows --risk p1-manual-qa on a clean PR, adds ready-for-manual-qa, removes needs-human-review + blocked:p0 + changes-requested + auto-reviewed:low-risk.
 # 6. Allows --risk p2 on a clean PR, adds auto-reviewed:low-risk, removes all other state labels, and avoids duplicating an existing SHA marker.
 # 7. Supports legacy --risk p1 alias (keeps needs-human-review, removes blocked:p0 + changes-requested + ready-for-manual-qa + auto-reviewed:low-risk).
+# 8. Fails closed (exit 3, zero mutations) when --body-file contains a stale SHA marker (!= --sha).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POST_REVIEW_SRC="${SCRIPT_DIR}/post_review.sh"
@@ -20,6 +21,7 @@ STUB_BIN="${TMP_ROOT}/bin"
 LOG_FILE="${TMP_ROOT}/gh-calls.log"
 BODY_FILE="${TMP_ROOT}/body.md"
 BODY_WITH_MARKER="${TMP_ROOT}/body-marker.md"
+BODY_STALE_MARKER="${TMP_ROOT}/body-stale-marker.md"
 mkdir -p "$STUB_BIN"
 
 cat >"$BODY_FILE" <<'EOF'
@@ -32,6 +34,13 @@ cat >"$BODY_WITH_MARKER" <<'EOF'
 
 ## Review Summary
 Already tagged.
+EOF
+
+cat >"$BODY_STALE_MARKER" <<'EOF'
+<!-- lexweir-nightly-review: stale00001111 -->
+
+## Review Summary
+Stale draft from an earlier commit.
 EOF
 
 cat >"${STUB_BIN}/gh" <<'EOF'
@@ -205,4 +214,29 @@ assert_has_call "Case 7 (legacy p1)" "pr edit 201 --remove-label changes-request
 assert_has_call "Case 7 (legacy p1)" "pr edit 201 --remove-label ready-for-manual-qa"
 assert_has_call "Case 7 (legacy p1)" "pr edit 201 --remove-label auto-reviewed:low-risk"
 
-echo "[PASS] post_review_test.sh verified 4-state triage labels (p0/p1-defect/p1-manual-qa/p2 + legacy p1), fail-closed stop-line-hit & API/JSON guards across all removal states, and SHA marker idempotency."
+# Case 8: Body file containing a mismatched SHA marker MUST fail closed (exit 3, zero mutations)
+for risk_case in p0 p2; do
+  : >"$LOG_FILE"
+  set +e
+  ERR_STALE="$(
+    PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+      bash "$POST_REVIEW_SRC" --pr 202 --sha fresh9999aaaa --risk "$risk_case" --body-file "$BODY_STALE_MARKER" 2>&1
+  )"
+  RC_STALE=$?
+  set -e
+  if [[ "$RC_STALE" -ne 3 ]]; then
+    echo "[FAIL] Case 8 (${risk_case}) expected exit 3 on stale SHA marker, got rc=${RC_STALE} out=${ERR_STALE}" >&2
+    exit 1
+  fi
+  if ! grep -Fq "stale00001111" <<<"$ERR_STALE" || ! grep -Fq "fresh9999aaaa" <<<"$ERR_STALE"; then
+    echo "[FAIL] Case 8 (${risk_case}) error message did not report mismatched SHAs: ${ERR_STALE}" >&2
+    exit 1
+  fi
+  if [[ -s "$LOG_FILE" ]]; then
+    echo "[FAIL] Case 8 (${risk_case}) invoked gh despite stale SHA marker! Calls:" >&2
+    cat "$LOG_FILE" >&2
+    exit 1
+  fi
+done
+
+echo "[PASS] post_review_test.sh verified 4-state triage labels (p0/p1-defect/p1-manual-qa/p2 + legacy p1), fail-closed stop-line-hit, API/JSON & stale-SHA-marker guards across states, and SHA marker idempotency."
