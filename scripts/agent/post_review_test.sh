@@ -10,6 +10,8 @@ set -euo pipefail
 # 6. Allows --risk p2 on a clean PR, adds auto-reviewed:low-risk, removes all other state labels, and avoids duplicating an existing SHA marker.
 # 7. Supports legacy --risk p1 alias (keeps needs-human-review, removes blocked:p0 + changes-requested + ready-for-manual-qa + auto-reviewed:low-risk).
 # 8. Fails closed (exit 3, zero mutations) when --body-file contains a stale SHA marker (!= --sha).
+# 9. `gh pr view` multi-line stderr `hint:` notices on exit 0 never corrupt JSON label parsing (PR #201/#202),
+#    while non-zero `gh pr view` exit still surfaces captured stderr diagnostics (PR #203).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POST_REVIEW_SRC="${SCRIPT_DIR}/post_review.sh"
@@ -53,10 +55,18 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "view" ]]; then
   PR_NUM="${3:-}"
   case "$PR_NUM" in
     201)
+      cat >&2 <<'HINT'
+hint: if you need to wait for this pull request, consider running with --watch
+hint: gh wrapper notice: using cached host credentials
+HINT
       echo '{"labels":[{"name":"stop-line-hit"},{"name":"needs-human-review"}]}'
       exit 0
       ;;
     202)
+      cat >&2 <<'HINT'
+hint: if you need to wait for this pull request, consider running with --watch
+hint: gh wrapper notice: using cached host credentials
+HINT
       echo '{"labels":[{"name":"needs-human-review"}]}'
       exit 0
       ;;
@@ -123,6 +133,10 @@ for blocked_risk in p1-defect p1-manual-qa p2; do
     echo "[FAIL] Case 1 (${blocked_risk}) expected exit 3 on stop-line-hit PR, got rc=$RC out=$ERR_OUT" >&2
     exit 1
   fi
+  if ! grep -Fq "label 'stop-line-hit' is present" <<<"$ERR_OUT"; then
+    echo "[FAIL] Case 1 (${blocked_risk}) expected stop-line-hit diagnostic (not JSON parse error), got: $ERR_OUT" >&2
+    exit 1
+  fi
   if grep -Eq "^pr (comment|edit) " "$LOG_FILE"; then
     echo "[FAIL] Case 1 (${blocked_risk}) mutated PR despite stop-line-hit block! Calls:" >&2
     cat "$LOG_FILE" >&2
@@ -143,6 +157,10 @@ for blocked_risk in p1-defect p1-manual-qa p2; do
     set -e
     if [[ "$RC" -ne 3 ]]; then
       echo "[FAIL] Case 2 (PR #${bad_pr}, ${blocked_risk}) expected exit 3 on API/JSON failure, got rc=$RC out=$ERR_OUT" >&2
+      exit 1
+    fi
+    if [[ "$bad_pr" == "203" ]] && ! grep -Fq "HTTP 500: GitHub API unavailable" <<<"$ERR_OUT"; then
+      echo "[FAIL] Case 2 (PR #203, ${blocked_risk}) expected captured stderr diagnostic in ERROR output, got: $ERR_OUT" >&2
       exit 1
     fi
     if grep -Eq "^pr (comment|edit) " "$LOG_FILE"; then
@@ -239,4 +257,4 @@ for risk_case in p0 p2; do
   fi
 done
 
-echo "[PASS] post_review_test.sh verified 4-state triage labels (p0/p1-defect/p1-manual-qa/p2 + legacy p1), fail-closed stop-line-hit, API/JSON & stale-SHA-marker guards across states, and SHA marker idempotency."
+echo "[PASS] post_review_test.sh verified 4-state triage labels (p0/p1-defect/p1-manual-qa/p2 + legacy p1), stderr-isolated gh JSON parsing & API-error diagnostics, fail-closed stop-line-hit, API/JSON & stale-SHA-marker guards across states, and SHA marker idempotency."

@@ -134,6 +134,14 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Assert `UpstreamConnection::uses_nosigpipe_tls_bio() == true` and verify via a `sigaction(SIGPIPE, ...)` counter that both `SSL_write` and direct `SSL_shutdown` against an abruptly closed `socketpair` peer trigger `0` `SIGPIPE` signals and return `StreamIoStatus::kPeerClosedOrError` (`tests/net/streaming_proxy_test.cpp`).
 - `Seen 1×` (2026-12-27)
 
+### Never merge `2>&1` into `gh --json` stdout captures; redirect `stderr` to a temp file for failure diagnostics
+
+- **Why & Evidence**: On real hosts where `gh` (or a `gh` wrapper) emits informational notices such as `hint: if you need to wait for this pull request...` to `stderr` even on exit code `0`, `scripts/agent/merge_pr.sh` (`gh pr view ... --json ... 2>&1`) and `scripts/agent/post_review.sh` (`gh pr view ... --json labels 2>&1`) merged `stderr` into the captured JSON payload, causing `json.loads()` to fail closed with `Expecting value: line 1 column 1` on valid responses.
+- **How to Test**:
+  - Capture `gh ... --json ...` `stdout` cleanly while redirecting `stderr` to a `mktemp` file cleaned up via `trap`, surfacing the captured `stderr` only on non-zero exit.
+  - Emit multi-line `hint: ...` noise on `stderr` alongside valid JSON on `stdout` (exit `0`) in `scripts/agent/merge_pr_test.sh` and `scripts/agent/post_review_test.sh`, asserting clean JSON parsing on exit `0` and fail-closed `stderr` diagnostics on non-zero `gh` exit.
+- `Seen 1×` (2026-12-28)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*

@@ -67,8 +67,12 @@ done
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 
-if ! PR_JSON="$(gh pr view "$PR_NUM" --json number,state,headRefOid,headRefName,baseRefName,body,labels 2>&1)"; then
-  echo "ERROR: Failed to inspect PR #${PR_NUM} (fail-closed): ${PR_JSON}" >&2
+GH_ERR_FILE="$(mktemp /tmp/lexweir-merge-pr-gh.err.XXXXXX)"
+trap 'rm -f "$GH_ERR_FILE"' EXIT
+
+if ! PR_JSON="$(gh pr view "$PR_NUM" --json number,state,headRefOid,headRefName,baseRefName,body,labels 2>"$GH_ERR_FILE")"; then
+  GH_ERR="$(cat "$GH_ERR_FILE" 2>/dev/null || true)"
+  echo "ERROR: Failed to inspect PR #${PR_NUM} (fail-closed): ${GH_ERR:-$PR_JSON}" >&2
   exit 3
 fi
 

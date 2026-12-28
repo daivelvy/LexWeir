@@ -125,6 +125,18 @@ case "$RISK" in
     ;;
 esac
 
+TMP_BODY=""
+GH_ERR_FILE=""
+cleanup_tmp() {
+  if [[ -n "$TMP_BODY" ]]; then
+    rm -f "$TMP_BODY"
+  fi
+  if [[ -n "$GH_ERR_FILE" ]]; then
+    rm -f "$GH_ERR_FILE"
+  fi
+}
+trap cleanup_tmp EXIT
+
 # Defense-in-depth: refuse any --risk that removes needs-human-review
 # (p1-defect, p1-manual-qa, p2) whenever the PR carries stop-line-hit or when
 # PR labels cannot be verified (fail-closed, exit 3, zero mutations).
@@ -136,8 +148,10 @@ if [[ "$REMOVES_HUMAN_REVIEW" -eq 1 ]]; then
     fi
   done
 
-  if ! PR_LABELS_JSON="$(gh pr view "$PR_NUM" --json labels 2>&1)"; then
-    echo "ERROR: Failed to query labels for PR #${PR_NUM} (fail-closed for --risk ${RISK}): ${PR_LABELS_JSON}" >&2
+  GH_ERR_FILE="$(mktemp /tmp/lexweir-post-review-gh.err.XXXXXX)"
+  if ! PR_LABELS_JSON="$(gh pr view "$PR_NUM" --json labels 2>"$GH_ERR_FILE")"; then
+    GH_ERR="$(cat "$GH_ERR_FILE" 2>/dev/null || true)"
+    echo "ERROR: Failed to query labels for PR #${PR_NUM} (fail-closed for --risk ${RISK}): ${GH_ERR:-$PR_LABELS_JSON}" >&2
     exit 3
   fi
 
@@ -172,7 +186,6 @@ fi
 
 MARKER="<!-- lexweir-nightly-review: ${HEAD_SHA} -->"
 TMP_BODY="$(mktemp /tmp/lexweir-post-review.XXXXXX.md)"
-trap 'rm -f "$TMP_BODY"' EXIT
 
 if grep -Fq "$MARKER" "$BODY_FILE"; then
   cp "$BODY_FILE" "$TMP_BODY"

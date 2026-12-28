@@ -18,6 +18,8 @@ set -euo pipefail
 # 6. Remote branch deletion failure surfaces a clear WARNING to stderr (not silently hidden).
 # 7. Local `main` fast-forward failure (diverged local `main`) and unreachable base `git fetch` failure
 #    both warn on stderr instead of aborting before `git worktree prune`, and stale prunable worktrees are pruned.
+# 8. `gh pr view` multi-line stderr `hint:` notices on exit 0 never corrupt JSON parsing (exercised on PR #301),
+#    while non-zero `gh pr view` exit fails closed (exit 3, zero mutations) and surfaces captured stderr diagnostics.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MERGE_PR_SRC="${SCRIPT_DIR}/merge_pr.sh"
@@ -88,6 +90,10 @@ if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" ]]; then
   PR_NUM="\${3:-}"
   case "\$PR_NUM" in
     301)
+      cat >&2 <<'HINT'
+hint: if you need to wait for this pull request, consider running with --watch
+hint: gh wrapper notice: using cached host credentials
+HINT
       cat <<'JSON'
 {
   "number": 301,
@@ -171,6 +177,10 @@ JSON
 JSON
       exit 0
       ;;
+    307)
+      echo "HTTP 502: Bad Gateway from GitHub API" >&2
+      exit 1
+      ;;
     *)
       echo "unexpected pr view: \$*" >&2
       exit 1
@@ -224,6 +234,10 @@ RC1=$?
 set -e
 if [[ "$RC1" -ne 3 ]]; then
   echo "[FAIL] Case 1 expected exit 3 on SHA mismatch, got rc=$RC1 out=$OUT1" >&2
+  exit 1
+fi
+if ! grep -Fq "headRefOid mismatch" <<<"$OUT1"; then
+  echo "[FAIL] Case 1 expected headRefOid mismatch diagnostic (not JSON parse error), got: $OUT1" >&2
   exit 1
 fi
 if grep -Eq "^(pr merge|issue edit) " "$LOG_FILE"; then
@@ -544,4 +558,28 @@ if git -C "$WORK_REPO" worktree list --porcelain | grep -Fq "lexweir-stale-prune
   exit 1
 fi
 
-echo "[PASS] merge_pr_test.sh verified SHA mismatch fail-closed, closed PR fail-closed, fenced-code-block filtering, --dry-run, branch-matched clean worktree removal (no --force/rm -rf), dirty worktree preservation with warning, unrelated Closes path preservation, remote delete error warning, linked-issue untagging, local main fast-forward, and reliable git worktree prune on fetch/ff-only failure."
+# Case 8: Non-zero `gh pr view` exit fails closed (exit 3, zero mutations) and surfaces captured stderr diagnostics.
+: >"$LOG_FILE"
+set +e
+OUT8="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+    bash scripts/agent/merge_pr.sh --pr 307 --sha "$PR_SHA" 2>&1
+)"
+RC8=$?
+set -e
+if [[ "$RC8" -ne 3 ]]; then
+  echo "[FAIL] Case 8 expected exit 3 on gh pr view API failure, got rc=$RC8 out=$OUT8" >&2
+  exit 1
+fi
+if ! grep -Fq "HTTP 502: Bad Gateway from GitHub API" <<<"$OUT8"; then
+  echo "[FAIL] Case 8 expected captured stderr diagnostic in ERROR output, got: $OUT8" >&2
+  exit 1
+fi
+if grep -Eq "^(pr merge|issue edit) " "$LOG_FILE"; then
+  echo "[FAIL] Case 8 mutated PR/issue despite gh pr view API failure! Calls:" >&2
+  cat "$LOG_FILE" >&2
+  exit 1
+fi
+
+echo "[PASS] merge_pr_test.sh verified SHA mismatch fail-closed, closed PR fail-closed, stderr-isolated gh JSON parsing & API-error diagnostics, fenced-code-block filtering, --dry-run, branch-matched clean worktree removal (no --force/rm -rf), dirty worktree preservation with warning, unrelated Closes path preservation, remote delete error warning, linked-issue untagging, local main fast-forward, and reliable git worktree prune on fetch/ff-only failure."
