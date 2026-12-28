@@ -3,6 +3,10 @@
 # spawn, and supervise Mag1cFall/Gemini-Web2API v0.2.4 on 127.0.0.1:4982/v1.
 # Both `tool_mode: xml_shim` (default, cross-protocol compatible with Claude/ZCode)
 # and `tool_mode: native` (upstream fenced tool bridging) are supported.
+# Uses the canonical 4-tier trust model:
+#   local_private (Tier 0) < enterprise_zdr (Tier 1) < personal_paid (Tier 2) < web_session_sidecar (Tier 3)
+no_cross_tier_failover: true
+
 listen:
   host: 127.0.0.1
   port: 3425
@@ -19,17 +23,27 @@ upstreams:
     tool_mode: xml_shim
     trust_tier: web_session_sidecar
     auth_mode: replace
+    weight: 1
+    cooldown_sec: 60
 
 routes:
   - agent: zcode
     default_upstream: local_gemini_web
+    allowed_tiers: [web_session_sidecar]
+    confidential_min_tier: enterprise_zdr
     reasoning_effort_max: high
   - agent: claude
     default_upstream: local_gemini_web
+    allowed_tiers: [web_session_sidecar]
+    confidential_min_tier: enterprise_zdr
     reasoning_effort_max: high
   - agent: codex
     default_upstream: local_gemini_web
+    allowed_tiers: [web_session_sidecar]
+    confidential_min_tier: enterprise_zdr
     reasoning_effort_max: high
   - agent: default
     default_upstream: local_gemini_web
+    allowed_tiers: [web_session_sidecar]
+    confidential_min_tier: enterprise_zdr
     reasoning_effort_max: high

@@ -31,7 +31,7 @@ UpstreamEndpointPolicy make_anthropic_official() {
   u.base_path_prefix = "";
   u.protocol = WireProto::kAnthropicMessages;
   u.tool_mode = UpstreamToolMode::kNative;
-  u.trust_tier = UpstreamTrustTier::kPublicCloud;
+  u.trust_tier = UpstreamTrustTier::kPersonalPaid;
   u.auth_mode = UpstreamAuthMode::kPassthrough;
   return u;
 }
@@ -207,6 +207,88 @@ TEST(AgentRouterTest, BlocksLoopbackDnsRebindingAndCrossOriginBrowserRequests) {
   EXPECT_FALSE(origin_blocked.allowed);
   EXPECT_EQ(origin_blocked.reject_http_status, 403);
   EXPECT_EQ(origin_blocked.reject_code, "dns_rebinding_blocked");
+}
+
+TEST(AgentRouterTest, EnforcesFourTierTrustOrderAllowedTiersConfidentialMinTierAndTier3Replace) {
+  // 1. Ordered 4-tier hierarchy: local_private (0) < enterprise_zdr (1) < personal_paid (2) < web_session_sidecar (3)
+  EXPECT_EQ(trust_tier_rank(UpstreamTrustTier::kLocalPrivate), 0u);
+  EXPECT_EQ(trust_tier_rank(UpstreamTrustTier::kEnterpriseZdr), 1u);
+  EXPECT_EQ(trust_tier_rank(UpstreamTrustTier::kPersonalPaid), 2u);
+  EXPECT_EQ(trust_tier_rank(UpstreamTrustTier::kWebSessionSidecar), 3u);
+  EXPECT_EQ(UpstreamTrustTier::kInternalTrusted, UpstreamTrustTier::kLocalPrivate);
+  EXPECT_EQ(UpstreamTrustTier::kPublicCloud, UpstreamTrustTier::kPersonalPaid);
+
+  EXPECT_TRUE(trust_tier_meets_min(UpstreamTrustTier::kLocalPrivate,
+                                   UpstreamTrustTier::kEnterpriseZdr));
+  EXPECT_TRUE(trust_tier_meets_min(UpstreamTrustTier::kEnterpriseZdr,
+                                   UpstreamTrustTier::kEnterpriseZdr));
+  EXPECT_FALSE(trust_tier_meets_min(UpstreamTrustTier::kPersonalPaid,
+                                    UpstreamTrustTier::kEnterpriseZdr));
+  EXPECT_FALSE(trust_tier_meets_min(UpstreamTrustTier::kWebSessionSidecar,
+                                    UpstreamTrustTier::kEnterpriseZdr));
+
+  const std::array<IncomingHeaderView, 2> hdrs = {
+      IncomingHeaderView{"Host", "127.0.0.1:3425"},
+      IncomingHeaderView{"Authorization", "Bearer sk-user-secret"},
+  };
+
+  // 2. Route allowed_tiers fence blocks disallowed tier with 403 tier_not_allowed
+  UpstreamEndpointPolicy personal = make_anthropic_official();
+  personal.trust_tier = UpstreamTrustTier::kPersonalPaid;
+  RouteTrustConstraints zdr_only{};
+  zdr_only.allowed_tiers_mask =
+      trust_tier_bit(UpstreamTrustTier::kLocalPrivate) |
+      trust_tier_bit(UpstreamTrustTier::kEnterpriseZdr);
+  zdr_only.confidential_min_tier = UpstreamTrustTier::kEnterpriseZdr;
+
+  const auto tier_blocked = evaluate_agent_route(
+      "127.0.0.1",
+      "/agent/claude/v1/messages",
+      hdrs,
+      R"({"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]})",
+      personal,
+      /*audit_only=*/false,
+      zdr_only);
+  EXPECT_FALSE(tier_blocked.allowed);
+  EXPECT_EQ(tier_blocked.reject_http_status, 403);
+  EXPECT_EQ(tier_blocked.reject_code, "tier_not_allowed");
+
+  // 3. Confidential payload targeting Tier 2 (personal_paid) fails closed under default confidential_min_tier (Tier 1)
+  const auto conf_tier2 = evaluate_agent_route(
+      "127.0.0.1",
+      "/agent/claude/v1/messages",
+      hdrs,
+      R"({"messages":[{"role":"user","content":"// @confidential\nsecret_formula();"}]})",
+      personal);
+  EXPECT_FALSE(conf_tier2.allowed);
+  EXPECT_EQ(conf_tier2.reject_http_status, 400);
+  EXPECT_EQ(conf_tier2.reject_code, "confidential_blocked_cross_tier");
+
+  // 4. Confidential payload targeting Tier 1 (enterprise_zdr) and Tier 0 (local_private) is allowed
+  UpstreamEndpointPolicy zdr = personal;
+  zdr.trust_tier = UpstreamTrustTier::kEnterpriseZdr;
+  const auto conf_tier1 = evaluate_agent_route(
+      "127.0.0.1",
+      "/agent/claude/v1/messages",
+      hdrs,
+      R"({"messages":[{"role":"user","content":"// @confidential\nsecret_formula();"}]})",
+      zdr);
+  EXPECT_TRUE(conf_tier1.allowed);
+
+  // 5. Tier 3 (web_session_sidecar) strictly enforces auth_mode: replace & strips downstream auth
+  //    even if a C++ caller passes auth_mode: kPassthrough!
+  UpstreamEndpointPolicy bad_sidecar = make_gemini_web_sidecar();
+  bad_sidecar.auth_mode = UpstreamAuthMode::kPassthrough;
+  const auto tier3_dec = evaluate_agent_route(
+      "127.0.0.1",
+      "/agent/zcode/v1/chat/completions",
+      hdrs,
+      R"({"messages":[{"role":"user","content":"normal prompt"}]})",
+      bad_sidecar);
+  ASSERT_TRUE(tier3_dec.allowed);
+  EXPECT_EQ(tier3_dec.effective_auth_mode, UpstreamAuthMode::kReplace);
+  EXPECT_TRUE(tier3_dec.strip_client_credentials);
+  EXPECT_TRUE(should_strip_downstream_auth_header("Authorization", tier3_dec));
 }
 
 int main() {

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +22,24 @@ struct AgentRouteBinding {
   std::string reasoning_override_model;
   std::string reasoning_model_suffix;
   std::string reasoning_effort_max;
+  std::uint8_t allowed_tiers_mask{kAllTrustTiersMask};
+  bool has_explicit_allowed_tiers{false};
+  UpstreamTrustTier confidential_min_tier{UpstreamTrustTier::kEnterpriseZdr};
+};
+
+struct UpstreamCooldownView {
+  std::string_view upstream_id;
+  std::int64_t cooldown_until_ms{0};
+};
+
+struct FailoverSelectionResult {
+  const UpstreamEndpointPolicy* selected{nullptr};
+  bool failed_over{false};
+  bool blocked_cross_tier{false};
+  bool confidential_payload{false};
+  bool audit_logged_confidential{false};
+  std::uint16_t reject_http_status{0};
+  std::string_view reject_code{};
 };
 
 struct RuntimeGatewayPolicy {
@@ -29,8 +48,11 @@ struct RuntimeGatewayPolicy {
   std::uint16_t listen_port{3425};
   std::uint32_t workers{2};
   bool audit_only{false};
+  bool no_cross_tier_failover{true};
   std::vector<UpstreamEndpointPolicy> upstreams;
   std::vector<AgentRouteBinding> routes;
+
+  [[nodiscard]] std::uint64_t rev() const noexcept { return generation; }
 
   [[nodiscard]] const UpstreamEndpointPolicy* find_upstream_by_id(
       std::string_view id) const noexcept;
@@ -40,6 +62,16 @@ struct RuntimeGatewayPolicy {
 
   [[nodiscard]] const UpstreamEndpointPolicy* resolve_upstream_for_agent(
       AgentId agent) const noexcept;
+
+  // Selects an eligible upstream for `agent` honoring 429 cooldowns, weighted
+  // same-tier failover, `allowed_tiers`, `confidential_min_tier`, and
+  // `no_cross_tier_failover` with zero heap allocations and zero locks.
+  [[nodiscard]] FailoverSelectionResult select_upstream_with_failover(
+      AgentId agent,
+      std::string_view request_body,
+      std::span<const UpstreamCooldownView> cooldowns,
+      std::int64_t now_ms,
+      std::uint64_t rr_hint = 0) const noexcept;
 };
 
 struct PolicyLoadResult {
@@ -69,8 +101,22 @@ class RcuGatewayPolicyManager {
 
   [[nodiscard]] std::shared_ptr<const RuntimeGatewayPolicy> active() const noexcept;
 
+  // Monotonically increasing RCU snapshot revision number.
+  [[nodiscard]] std::uint64_t rev() const noexcept;
+
+  // Dry-run validates a candidate YAML draft without mutating active() or rev().
+  [[nodiscard]] PolicyLoadResult validate_yaml_draft(
+      std::string_view yaml_text) const;
+
   [[nodiscard]] PolicyLoadResult reload_from_yaml(
       std::string_view yaml_text,
+      const PostParseBinder& binder = {});
+
+  // Optimistic CAS reload: if expected_rev > 0 and active rev() != expected_rev,
+  // fails closed with revision_conflict without mutating active().
+  [[nodiscard]] PolicyLoadResult reload_from_yaml_cas(
+      std::string_view yaml_text,
+      std::uint64_t expected_rev,
       const PostParseBinder& binder = {});
 
  private:

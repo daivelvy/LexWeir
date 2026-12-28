@@ -1510,8 +1510,8 @@ std::string make_default_gemini_web_policy_yaml(
     std::uint16_t listen_port,
     bool use_managed_plugin) {
   std::string y;
-  y.reserve(640);
-  y.append("listen:\n  host: 127.0.0.1\n  port: ");
+  y.reserve(896);
+  y.append("no_cross_tier_failover: true\n\nlisten:\n  host: 127.0.0.1\n  port: ");
   y.append(std::to_string(listen_port == 0 ? 3425 : listen_port));
   y.append("\n  workers: 4\n\nupstreams:\n  - id: local_gemini_web\n");
   if (use_managed_plugin) {
@@ -1528,20 +1528,30 @@ std::string make_default_gemini_web_policy_yaml(
       "    tool_mode: xml_shim\n"
       "    trust_tier: web_session_sidecar\n"
       "    auth_mode: ");
-  y.append(use_managed_plugin ? "replace\n\n" : "none\n\n");
+  y.append(use_managed_plugin ? "replace\n" : "none\n");
   y.append(
+      "    weight: 1\n"
+      "    cooldown_sec: 60\n\n"
       "routes:\n"
       "  - agent: zcode\n"
       "    default_upstream: local_gemini_web\n"
+      "    allowed_tiers: [web_session_sidecar]\n"
+      "    confidential_min_tier: enterprise_zdr\n"
       "    reasoning_effort_max: high\n"
       "  - agent: claude\n"
       "    default_upstream: local_gemini_web\n"
+      "    allowed_tiers: [web_session_sidecar]\n"
+      "    confidential_min_tier: enterprise_zdr\n"
       "    reasoning_effort_max: high\n"
       "  - agent: codex\n"
       "    default_upstream: local_gemini_web\n"
+      "    allowed_tiers: [web_session_sidecar]\n"
+      "    confidential_min_tier: enterprise_zdr\n"
       "    reasoning_effort_max: high\n"
       "  - agent: default\n"
       "    default_upstream: local_gemini_web\n"
+      "    allowed_tiers: [web_session_sidecar]\n"
+      "    confidential_min_tier: enterprise_zdr\n"
       "    reasoning_effort_max: high\n");
   return y;
 }

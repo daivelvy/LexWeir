@@ -15,6 +15,8 @@ namespace lexweir::net {
 struct ProxyTransactionStats {
   bool ok{false};
   std::uint16_t status_code{0};
+  std::uint32_t retry_after_sec{0};
+  bool has_retry_after{false};
   std::uint64_t ttft_us{0};
   std::size_t downstream_body_bytes{0};
   std::size_t downstream_chunks_flushed{0};

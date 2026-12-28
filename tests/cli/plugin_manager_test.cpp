@@ -631,10 +631,20 @@ TEST(PluginManagerTest, DefaultPolicyUsesFourWorkersAndHighReasoningCeiling) {
   const auto managed_loaded = parse_gateway_policy_yaml(managed_yaml, 1);
   ASSERT_TRUE(managed_loaded.ok);
   EXPECT_EQ(managed_loaded.policy->workers, 4u);
+  EXPECT_TRUE(managed_loaded.policy->no_cross_tier_failover);
   ASSERT_EQ(managed_loaded.policy->upstreams.size(), 1u);
   EXPECT_EQ(managed_loaded.policy->upstreams[0].managed_plugin, "gemini-web");
   EXPECT_EQ(managed_loaded.policy->upstreams[0].tool_mode, UpstreamToolMode::kXmlShim);
+  EXPECT_EQ(managed_loaded.policy->upstreams[0].trust_tier,
+            UpstreamTrustTier::kWebSessionSidecar);
   EXPECT_EQ(managed_loaded.policy->upstreams[0].auth_mode, UpstreamAuthMode::kReplace);
+  EXPECT_EQ(managed_loaded.policy->upstreams[0].weight, 1u);
+  EXPECT_EQ(managed_loaded.policy->upstreams[0].cooldown_sec, 60u);
+  const auto* zcode_route = managed_loaded.policy->resolve_route_for_agent(AgentId::kZCode);
+  ASSERT_TRUE(zcode_route != nullptr);
+  EXPECT_EQ(zcode_route->confidential_min_tier, UpstreamTrustTier::kEnterpriseZdr);
+  EXPECT_EQ(zcode_route->allowed_tiers_mask,
+            trust_tier_bit(UpstreamTrustTier::kWebSessionSidecar));
 
   const std::string ext_yaml =
       make_default_gemini_web_policy_yaml("127.0.0.1", 4982, 3425, false);

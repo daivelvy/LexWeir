@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <new>
@@ -49,6 +50,30 @@ namespace {
   }
   return pipeline::EgressProto::kOpenAiChat;
 }
+
+[[nodiscard]] bool has_failover_peer_for(
+    const policy::RuntimeGatewayPolicy& pol,
+    const policy::UpstreamEndpointPolicy& target,
+    const policy::AgentRouteBinding* route) noexcept {
+  const std::uint8_t allowed_mask =
+      (route != nullptr) ? route->allowed_tiers_mask : policy::kAllTrustTiersMask;
+  for (const auto& u : pol.upstreams) {
+    if (u.id == target.id || u.protocol != target.protocol) {
+      continue;
+    }
+    if (u.trust_tier == target.trust_tier) {
+      return true;
+    }
+    if (!pol.no_cross_tier_failover &&
+        policy::trust_tier_in_mask(u.trust_tier, allowed_mask)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+constexpr std::int64_t kCooldownSlotReclaiming =
+    std::numeric_limits<std::int64_t>::min();
 
 void init_process_nonce_key(std::uint64_t& k0, std::uint64_t& k1) noexcept {
   unsigned char key_bytes[16]{};
@@ -162,6 +187,38 @@ class ChainedBridgeAndShimHook final : public pipeline::PipelineHook {
   dummy.host = "127.0.0.1";
   const auto probe = policy::evaluate_agent_route("preclassify-probe", raw_target, headers, {}, dummy);
   return probe.agent;
+}
+
+[[nodiscard]] std::uint64_t fnv1a_64_nonzero(std::string_view s) noexcept {
+  std::uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : s) {
+    h ^= static_cast<std::uint64_t>(c);
+    h *= 1099511628211ULL;
+  }
+  return (h == 0) ? 1ULL : h;
+}
+
+[[nodiscard]] std::int64_t steady_now_ms() noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+[[nodiscard]] std::string_view http_status_phrase(std::uint16_t code) noexcept {
+  switch (code) {
+    case 400:
+      return "Bad Request";
+    case 403:
+      return "Forbidden";
+    case 404:
+      return "Not Found";
+    case 429:
+      return "Too Many Requests";
+    case 503:
+      return "Service Unavailable";
+    default:
+      return "Forbidden";
+  }
 }
 
 void write_http_json_response(int fd,
@@ -290,6 +347,95 @@ void GatewayServer::stop() noexcept {
   running_.store(false, std::memory_order_release);
 }
 
+std::int64_t GatewayServer::current_steady_ms() noexcept {
+  return steady_now_ms();
+}
+
+void GatewayServer::mark_upstream_cooldown(std::string_view upstream_id,
+                                           std::uint32_t cooldown_sec,
+                                           std::int64_t now_steady_ms) noexcept {
+  if (upstream_id.empty() || cooldown_sec == 0) {
+    return;
+  }
+  const std::uint64_t h = fnv1a_64_nonzero(upstream_id);
+  const std::int64_t until_ms =
+      now_steady_ms + static_cast<std::int64_t>(cooldown_sec) * 1000LL;
+  const std::size_t start = static_cast<std::size_t>(h % kMaxCooldownSlots);
+  for (std::size_t i = 0; i < kMaxCooldownSlots; ++i) {
+    auto& slot = cooldown_slots_[(start + i) % kMaxCooldownSlots];
+    const std::uint64_t cur_h = slot.id_hash.load(std::memory_order_acquire);
+    if (cur_h == h) {
+      std::int64_t cur_until = slot.until_steady_ms.load(std::memory_order_acquire);
+      while (cur_until != kCooldownSlotReclaiming) {
+        if (slot.until_steady_ms.compare_exchange_weak(
+                cur_until, until_ms, std::memory_order_acq_rel)) {
+          return;
+        }
+      }
+      continue;
+    }
+    if (cur_h == 0) {
+      std::uint64_t expected = 0;
+      if (slot.id_hash.compare_exchange_strong(
+              expected, h, std::memory_order_acq_rel)) {
+        slot.until_steady_ms.store(until_ms, std::memory_order_release);
+        return;
+      }
+      if (expected == h) {
+        std::int64_t cur_until = slot.until_steady_ms.load(std::memory_order_acquire);
+        while (cur_until != kCooldownSlotReclaiming) {
+          if (slot.until_steady_ms.compare_exchange_weak(
+                  cur_until, until_ms, std::memory_order_acq_rel)) {
+            return;
+          }
+        }
+      }
+    }
+  }
+  // Fallback: atomically reclaim an expired slot via CAS sentinel if all 64 slots are occupied.
+  for (std::size_t i = 0; i < kMaxCooldownSlots; ++i) {
+    auto& slot = cooldown_slots_[(start + i) % kMaxCooldownSlots];
+    std::int64_t cur_until = slot.until_steady_ms.load(std::memory_order_acquire);
+    if (cur_until == kCooldownSlotReclaiming || cur_until > now_steady_ms) {
+      continue;
+    }
+    if (slot.until_steady_ms.compare_exchange_strong(
+            cur_until, kCooldownSlotReclaiming, std::memory_order_acq_rel)) {
+      slot.id_hash.store(h, std::memory_order_release);
+      slot.until_steady_ms.store(until_ms, std::memory_order_release);
+      return;
+    }
+  }
+}
+
+std::int64_t GatewayServer::upstream_cooldown_until_ms(
+    std::string_view upstream_id) const noexcept {
+  if (upstream_id.empty()) {
+    return 0;
+  }
+  const std::uint64_t h = fnv1a_64_nonzero(upstream_id);
+  const std::size_t start = static_cast<std::size_t>(h % kMaxCooldownSlots);
+  for (std::size_t i = 0; i < kMaxCooldownSlots; ++i) {
+    const auto& slot = cooldown_slots_[(start + i) % kMaxCooldownSlots];
+    const std::uint64_t cur_h = slot.id_hash.load(std::memory_order_acquire);
+    if (cur_h == h) {
+      const std::int64_t v = slot.until_steady_ms.load(std::memory_order_acquire);
+      return (v > 0) ? v : 0;
+    }
+    if (cur_h == 0) {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+void GatewayServer::clear_upstream_cooldowns() noexcept {
+  for (auto& slot : cooldown_slots_) {
+    slot.until_steady_ms.store(0, std::memory_order_release);
+    slot.id_hash.store(0, std::memory_order_release);
+  }
+}
+
 void GatewayServer::worker_accept_loop() noexcept {
   UpstreamPool worker_pool(custom_dialer_);
   core::SessionArena session_arena;
@@ -395,32 +541,105 @@ void GatewayServer::serve_client_connection(
     if (req.method == "GET" &&
         (req.target == "/healthz" || req.target == "/agent/healthz")) {
       const auto m = metrics_snapshot();
+      const bool killed = kill_switch_active_.load(std::memory_order_acquire);
       const std::string body =
-          "{\"status\":\"ok\",\"service\":\"lexweir\",\"policy_generation\":" +
+          "{\"status\":\"" + std::string(killed ? "killed" : "ok") +
+          "\",\"service\":\"lexweir\",\"policy_generation\":" +
           std::to_string(policy_snap->generation) +
+          ",\"policy_rev\":" + std::to_string(policy_mgr_.rev()) +
+          ",\"kill_switch\":" + std::string(killed ? "true" : "false") +
           ",\"total_requests\":" + std::to_string(m.total_requests) +
           ",\"xml_shimmed_tool_calls\":" + std::to_string(m.xml_shimmed_tool_calls) +
-          ",\"policy_audited_requests\":" + std::to_string(m.policy_audited_requests) + "}";
+          ",\"policy_audited_requests\":" + std::to_string(m.policy_audited_requests) +
+          ",\"kill_switch_rejected_requests\":" +
+          std::to_string(m.kill_switch_rejected_requests) + "}";
       write_http_json_response(client_fd, 200, "OK", body, io_timeout_ms_);
       return;
     }
 
     total_requests_.fetch_add(1, std::memory_order_relaxed);
 
+    // Lock-free atomic emergency Kill Switch: fail_closed 503 gateway_killed
+    // immediately with zero upstream dials.
+    if (kill_switch_active_.load(std::memory_order_acquire)) {
+      blocked_requests_.fetch_add(1, std::memory_order_relaxed);
+      kill_switch_rejected_requests_.fetch_add(1, std::memory_order_relaxed);
+      const policy::AgentId killed_agent =
+          preclassify_agent_from_target(req.target, hdr_views);
+      const bool is_anthropic =
+          (killed_agent == policy::AgentId::kClaudeCode) ||
+          (req.target.find("/messages") != std::string::npos);
+      const std::string_view err_json =
+          is_anthropic
+              ? std::string_view(
+                    "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"lexweir fail_closed: gateway_killed\"}}")
+              : std::string_view(
+                    "{\"error\":{\"message\":\"lexweir fail_closed: gateway_killed\",\"type\":\"gateway_killed\"}}");
+      write_http_json_response(
+          client_fd, 503, "Service Unavailable", err_json, io_timeout_ms_);
+      return;
+    }
+
     const policy::AgentId prelim_agent =
         preclassify_agent_from_target(req.target, hdr_views);
-    const policy::UpstreamEndpointPolicy* target_up =
-        policy_snap->resolve_upstream_for_agent(prelim_agent);
 
+    std::array<policy::UpstreamCooldownView, kMaxCooldownSlots> cooldown_views{};
+    const std::size_t n_up =
+        std::min(policy_snap->upstreams.size(), kMaxCooldownSlots);
+    for (std::size_t i = 0; i < n_up; ++i) {
+      cooldown_views[i].upstream_id = policy_snap->upstreams[i].id;
+      cooldown_views[i].cooldown_until_ms =
+          upstream_cooldown_until_ms(policy_snap->upstreams[i].id);
+    }
+
+    const std::int64_t now_ms = steady_now_ms();
+    const std::uint64_t rr_hint =
+        failover_rr_counter_.fetch_add(1, std::memory_order_relaxed);
+    const policy::FailoverSelectionResult sel =
+        policy_snap->select_upstream_with_failover(
+            prelim_agent,
+            req.body,
+            std::span<const policy::UpstreamCooldownView>(cooldown_views.data(), n_up),
+            now_ms,
+            rr_hint);
+
+    const policy::UpstreamEndpointPolicy* target_up = sel.selected;
     if (target_up == nullptr) {
       blocked_requests_.fetch_add(1, std::memory_order_relaxed);
+      const std::uint16_t code =
+          (sel.reject_http_status != 0) ? sel.reject_http_status : 403;
+      const std::string_view reject_code =
+          sel.reject_code.empty() ? std::string_view("no_upstream_configured_for_agent")
+                                  : sel.reject_code;
+      const bool is_anthropic =
+          (prelim_agent == policy::AgentId::kClaudeCode) ||
+          (req.target.find("/messages") != std::string::npos);
+      std::string err_json;
+      if (is_anthropic) {
+        err_json =
+            "{\"type\":\"error\",\"error\":{\"type\":\"permission_error\",\"message\":\"lexweir fail_closed: " +
+            std::string(reject_code) + "\"}}";
+      } else {
+        err_json =
+            "{\"error\":{\"message\":\"lexweir fail_closed: " +
+            std::string(reject_code) + "\",\"type\":\"policy_blocked\"}}";
+      }
       write_http_json_response(
-          client_fd,
-          404,
-          "Not Found",
-          "{\"error\":{\"message\":\"no_upstream_configured_for_agent\",\"type\":\"route_error\"}}",
-          io_timeout_ms_);
+          client_fd, code, http_status_phrase(code), err_json, io_timeout_ms_);
       return;
+    }
+
+    if (sel.failed_over) {
+      failover_requests_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const policy::AgentRouteBinding* prelim_route_binding =
+        policy_snap->resolve_route_for_agent(prelim_agent);
+    policy::RouteTrustConstraints trust_constraints{};
+    if (prelim_route_binding != nullptr) {
+      trust_constraints.allowed_tiers_mask = prelim_route_binding->allowed_tiers_mask;
+      trust_constraints.confidential_min_tier =
+          prelim_route_binding->confidential_min_tier;
     }
 
     const policy::RouteDecision route_dec = policy::evaluate_agent_route(
@@ -429,7 +648,8 @@ void GatewayServer::serve_client_connection(
         hdr_views,
         req.body,
         *target_up,
-        policy_snap->audit_only);
+        policy_snap->audit_only,
+        trust_constraints);
 
     if (route_dec.audit_logged_confidential) {
       policy_audited_requests_.fetch_add(1, std::memory_order_relaxed);
@@ -451,7 +671,7 @@ void GatewayServer::serve_client_connection(
       blocked_requests_.fetch_add(1, std::memory_order_relaxed);
       const std::uint16_t code =
           (route_dec.reject_http_status != 0) ? route_dec.reject_http_status : 403;
-      const std::string_view phrase = (code == 400) ? "Bad Request" : "Forbidden";
+      const std::string_view phrase = http_status_phrase(code);
       std::string err_json;
       if (route_dec.ingress_proto == policy::WireProto::kAnthropicMessages) {
         err_json =
@@ -571,6 +791,14 @@ void GatewayServer::serve_client_connection(
         chunk_arena,
         io_timeout_ms_);
 
+    if (tx.status_code == 429) {
+      if (has_failover_peer_for(*policy_snap, *target_up, prelim_route_binding)) {
+        const std::uint32_t effective_cooldown_sec =
+            tx.has_retry_after ? tx.retry_after_sec : target_up->cooldown_sec;
+        mark_upstream_cooldown(
+            target_up->id, effective_cooldown_sec, steady_now_ms());
+      }
+    }
     if (tx.fail_closed_502_emitted) {
       upstream_502_errors_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -597,6 +825,9 @@ GatewayMetricsSnapshot GatewayServer::metrics_snapshot() const noexcept {
   s.xml_shimmed_tool_calls = shimmed_tool_calls_.load(std::memory_order_relaxed);
   s.policy_blocked_requests = blocked_requests_.load(std::memory_order_relaxed);
   s.policy_audited_requests = policy_audited_requests_.load(std::memory_order_relaxed);
+  s.kill_switch_rejected_requests =
+      kill_switch_rejected_requests_.load(std::memory_order_relaxed);
+  s.failover_requests = failover_requests_.load(std::memory_order_relaxed);
   s.upstream_502_errors = upstream_502_errors_.load(std::memory_order_relaxed);
   s.total_ttft_us = total_ttft_us_.load(std::memory_order_relaxed);
   s.total_streamed_bytes = total_streamed_bytes_.load(std::memory_order_relaxed);

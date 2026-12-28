@@ -105,16 +105,16 @@ namespace {
 
 [[nodiscard]] bool parse_trust_tier(std::string_view s, UpstreamTrustTier& out) noexcept {
   s = strip_quotes(s);
-  if (s == "public_cloud") {
-    out = UpstreamTrustTier::kPublicCloud;
-    return true;
-  }
-  if (s == "internal_trusted") {
-    out = UpstreamTrustTier::kInternalTrusted;
+  if (s == "local_private" || s == "internal_trusted") {
+    out = UpstreamTrustTier::kLocalPrivate;
     return true;
   }
   if (s == "enterprise_zdr") {
     out = UpstreamTrustTier::kEnterpriseZdr;
+    return true;
+  }
+  if (s == "personal_paid" || s == "public_cloud") {
+    out = UpstreamTrustTier::kPersonalPaid;
     return true;
   }
   if (s == "web_session_sidecar") {
@@ -122,6 +122,59 @@ namespace {
     return true;
   }
   return false;
+}
+
+[[nodiscard]] bool parse_inline_trust_tier_list(std::string_view raw,
+                                                std::uint8_t& mask_out,
+                                                std::string& err_out) {
+  raw = trim_ws(raw);
+  if (raw.empty()) {
+    err_out = "route allowed_tiers cannot be empty";
+    return false;
+  }
+  const bool starts_bracket = (raw.front() == '[');
+  const bool ends_bracket = (raw.back() == ']');
+  if (starts_bracket != ends_bracket) {
+    err_out = "mismatched brackets in route allowed_tiers";
+    return false;
+  }
+  if (starts_bracket) {
+    raw = trim_ws(raw.substr(1, raw.size() - 2));
+  }
+  if (raw.empty()) {
+    err_out = "route allowed_tiers cannot be empty";
+    return false;
+  }
+
+  std::uint8_t mask = 0;
+  std::size_t pos = 0;
+  while (pos <= raw.size()) {
+    const std::size_t comma = raw.find(',', pos);
+    const std::string_view tok =
+        (comma == std::string_view::npos) ? raw.substr(pos)
+                                          : raw.substr(pos, comma - pos);
+    const std::string_view cleaned = strip_quotes(tok);
+    if (cleaned.empty()) {
+      err_out = "empty tier token in route allowed_tiers";
+      return false;
+    }
+    UpstreamTrustTier tier{};
+    if (!parse_trust_tier(cleaned, tier)) {
+      err_out = "invalid trust_tier in route allowed_tiers: " + std::string(cleaned);
+      return false;
+    }
+    mask |= trust_tier_bit(tier);
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    pos = comma + 1;
+  }
+  if (mask == 0) {
+    err_out = "route allowed_tiers cannot be empty";
+    return false;
+  }
+  mask_out = mask;
+  return true;
 }
 
 [[nodiscard]] bool parse_auth_mode(std::string_view s, UpstreamAuthMode& out) noexcept {
@@ -209,6 +262,206 @@ const UpstreamEndpointPolicy* RuntimeGatewayPolicy::resolve_upstream_for_agent(
   return upstreams.empty() ? nullptr : &upstreams.front();
 }
 
+FailoverSelectionResult RuntimeGatewayPolicy::select_upstream_with_failover(
+    AgentId agent,
+    std::string_view request_body,
+    std::span<const UpstreamCooldownView> cooldowns,
+    std::int64_t now_ms,
+    std::uint64_t rr_hint) const noexcept {
+  FailoverSelectionResult res{};
+  const AgentRouteBinding* route = resolve_route_for_agent(agent);
+  const UpstreamEndpointPolicy* primary = resolve_upstream_for_agent(agent);
+  if (primary == nullptr) {
+    res.reject_http_status = 404;
+    res.reject_code = "no_upstream_configured_for_agent";
+    return res;
+  }
+
+  const std::uint8_t allowed_mask =
+      (route != nullptr) ? route->allowed_tiers_mask : kAllTrustTiersMask;
+  const UpstreamTrustTier conf_min_tier =
+      (route != nullptr) ? route->confidential_min_tier
+                         : UpstreamTrustTier::kEnterpriseZdr;
+
+  const bool is_confidential = payload_contains_confidential_marker(request_body);
+  res.confidential_payload = is_confidential;
+  const bool enforce_confidential = is_confidential && !audit_only;
+
+  auto is_cooling_down = [&](std::string_view id) noexcept -> bool {
+    for (const auto& cd : cooldowns) {
+      if (cd.upstream_id == id && cd.cooldown_until_ms > now_ms) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto candidate_trust_ok = [&](const UpstreamEndpointPolicy& u) noexcept -> bool {
+    if (!trust_tier_in_mask(u.trust_tier, allowed_mask)) {
+      return false;
+    }
+    if (enforce_confidential && !trust_tier_meets_min(u.trust_tier, conf_min_tier)) {
+      return false;
+    }
+    return true;
+  };
+
+  const bool primary_allowed =
+      trust_tier_in_mask(primary->trust_tier, allowed_mask);
+  const bool primary_meets_conf =
+      !enforce_confidential ||
+      trust_tier_meets_min(primary->trust_tier, conf_min_tier);
+  const bool primary_trust_ok = primary_allowed && primary_meets_conf;
+
+  if (primary_trust_ok && !is_cooling_down(primary->id)) {
+    res.selected = primary;
+    if (is_confidential && audit_only &&
+        !trust_tier_meets_min(primary->trust_tier, conf_min_tier)) {
+      res.audit_logged_confidential = true;
+    }
+    return res;
+  }
+
+  if (!primary_allowed && no_cross_tier_failover) {
+    res.reject_http_status = 403;
+    res.reject_code = "tier_not_allowed";
+    return res;
+  }
+  if (!primary_meets_conf && no_cross_tier_failover) {
+    res.blocked_cross_tier = true;
+    res.reject_http_status = 400;
+    res.reject_code =
+        (primary->trust_tier == UpstreamTrustTier::kWebSessionSidecar)
+            ? "confidential_blocked_on_web_sidecar"
+            : "confidential_blocked_cross_tier";
+    return res;
+  }
+
+  auto pick_weighted_in_tier =
+      [&](UpstreamTrustTier target_tier) noexcept -> const UpstreamEndpointPolicy* {
+    std::uint64_t total_weight = 0;
+    for (const auto& u : upstreams) {
+      if (u.id == primary->id || u.trust_tier != target_tier ||
+          u.protocol != primary->protocol) {
+        continue;
+      }
+      if (!candidate_trust_ok(u) || is_cooling_down(u.id)) {
+        continue;
+      }
+      total_weight += (u.weight == 0 ? 1u : u.weight);
+    }
+    if (total_weight == 0) {
+      return nullptr;
+    }
+    std::uint64_t pick = rr_hint % total_weight;
+    for (const auto& u : upstreams) {
+      if (u.id == primary->id || u.trust_tier != target_tier ||
+          u.protocol != primary->protocol) {
+        continue;
+      }
+      if (!candidate_trust_ok(u) || is_cooling_down(u.id)) {
+        continue;
+      }
+      const std::uint64_t w = (u.weight == 0 ? 1u : u.weight);
+      if (pick < w) {
+        return &u;
+      }
+      pick -= w;
+    }
+    return nullptr;
+  };
+
+  // Same-tier weighted failover first (always permitted when peers share the same trust tier).
+  if (const auto* same_tier_peer = pick_weighted_in_tier(primary->trust_tier);
+      same_tier_peer != nullptr) {
+    res.selected = same_tier_peer;
+    res.failed_over = true;
+    if (is_confidential && audit_only &&
+        !trust_tier_meets_min(same_tier_peer->trust_tier, conf_min_tier)) {
+      res.audit_logged_confidential = true;
+    }
+    return res;
+  }
+
+  // Global cross-tier failover fence (defaults to fail_closed = true).
+  if (no_cross_tier_failover) {
+    for (const auto& u : upstreams) {
+      if (u.id != primary->id && u.trust_tier != primary->trust_tier &&
+          !is_cooling_down(u.id)) {
+        res.blocked_cross_tier = true;
+        break;
+      }
+    }
+    // Primary satisfies allowed_tiers and confidential_min_tier; when no healthy
+    // same-tier peer exists (single upstream or all same-tier peers cooling),
+    // do not circuit-break or emit a bogus 400 confidential_* error—route to
+    // primary so upstream 429 passes through verbatim for client-side backoff
+    // while strictly refusing any cross-tier downgrade.
+    res.selected = primary;
+    if (is_confidential && audit_only &&
+        !trust_tier_meets_min(primary->trust_tier, conf_min_tier)) {
+      res.audit_logged_confidential = true;
+    }
+    return res;
+  }
+
+  // When no_cross_tier_failover == false, try remaining allowed tiers in descending
+  // trust order (Tier 0 -> Tier 3), still strictly bounded by confidential_min_tier.
+  static constexpr UpstreamTrustTier kOrderedTiers[4] = {
+      UpstreamTrustTier::kLocalPrivate,
+      UpstreamTrustTier::kEnterpriseZdr,
+      UpstreamTrustTier::kPersonalPaid,
+      UpstreamTrustTier::kWebSessionSidecar,
+  };
+  for (UpstreamTrustTier tier : kOrderedTiers) {
+    if (tier == primary->trust_tier) {
+      continue;
+    }
+    if (const auto* cross_peer = pick_weighted_in_tier(tier);
+        cross_peer != nullptr) {
+      res.selected = cross_peer;
+      res.failed_over = true;
+      if (is_confidential && audit_only &&
+          !trust_tier_meets_min(cross_peer->trust_tier, conf_min_tier)) {
+        res.audit_logged_confidential = true;
+      }
+      return res;
+    }
+  }
+
+  // No healthy cross-tier peer satisfied trust constraints. If primary itself
+  // satisfies allowed_tiers and confidential_min_tier (merely cooling), route to
+  // primary for transparent 429 passthrough rather than returning 400 confidential_*.
+  if (primary_trust_ok) {
+    for (const auto& u : upstreams) {
+      if (u.id != primary->id && u.trust_tier != primary->trust_tier &&
+          !is_cooling_down(u.id)) {
+        res.blocked_cross_tier = true;
+        break;
+      }
+    }
+    res.selected = primary;
+    if (is_confidential && audit_only &&
+        !trust_tier_meets_min(primary->trust_tier, conf_min_tier)) {
+      res.audit_logged_confidential = true;
+    }
+    return res;
+  }
+
+  if (!primary_meets_conf) {
+    res.blocked_cross_tier = true;
+    res.reject_http_status = 400;
+    res.reject_code =
+        (primary->trust_tier == UpstreamTrustTier::kWebSessionSidecar)
+            ? "confidential_blocked_on_web_sidecar"
+            : "confidential_blocked_cross_tier";
+  } else {
+    res.reject_http_status = 403;
+    res.reject_code = "tier_not_allowed";
+  }
+  return res;
+}
+
 PolicyLoadResult parse_gateway_policy_yaml(std::string_view yaml_text,
                                            std::uint64_t next_generation) {
   enum class Section { kRoot, kListen, kUpstreams, kRoutes };
@@ -222,6 +475,10 @@ PolicyLoadResult parse_gateway_policy_yaml(std::string_view yaml_text,
     std::string target_id;
   };
   std::vector<RouteLineRef> route_refs;
+
+  bool in_allowed_tiers_list = false;
+  std::size_t route_item_indent = 0;
+  std::size_t allowed_tiers_decl_line = 0;
 
   std::size_t pos = 0;
   std::size_t line_no = 0;
@@ -250,6 +507,12 @@ PolicyLoadResult parse_gateway_policy_yaml(std::string_view yaml_text,
     }
 
     if (indent == 0) {
+      if (in_allowed_tiers_list) {
+        if (cfg->routes.empty() || cfg->routes.back().allowed_tiers_mask == 0) {
+          return make_err(allowed_tiers_decl_line, "route allowed_tiers cannot be empty");
+        }
+        in_allowed_tiers_list = false;
+      }
       const std::size_t colon = trimmed.find(':');
       if (colon == std::string_view::npos) {
         return make_err(line_no, "expected top-level YAML key: value or section:");
@@ -272,6 +535,13 @@ PolicyLoadResult parse_gateway_policy_yaml(std::string_view yaml_text,
       if (key == "audit_only") {
         if (!parse_bool_str(val, cfg->audit_only)) {
           return make_err(line_no, "invalid boolean for audit_only");
+        }
+        sec = Section::kRoot;
+        continue;
+      }
+      if (key == "no_cross_tier_failover") {
+        if (!parse_bool_str(val, cfg->no_cross_tier_failover)) {
+          return make_err(line_no, "invalid boolean for no_cross_tier_failover");
         }
         sec = Section::kRoot;
         continue;
@@ -380,6 +650,18 @@ PolicyLoadResult parse_gateway_policy_yaml(std::string_view yaml_text,
         if (!parse_auth_mode(v, cur.auth_mode)) {
           return make_err(line_no, "invalid upstream.auth_mode: " + std::string(v));
         }
+      } else if (k == "weight") {
+        std::uint32_t w = 0;
+        if (!parse_u32_str(v, w) || w == 0 || w > 10000) {
+          return make_err(line_no, "upstream.weight must be in 1..10000");
+        }
+        cur.weight = w;
+      } else if (k == "cooldown_sec") {
+        std::uint32_t c = 0;
+        if (!parse_u32_str(v, c) || c > 86400) {
+          return make_err(line_no, "upstream.cooldown_sec must be in 0..86400");
+        }
+        cur.cooldown_sec = c;
       } else {
         return make_err(line_no, "unknown upstream key: " + std::string(k));
       }
@@ -387,9 +669,28 @@ PolicyLoadResult parse_gateway_policy_yaml(std::string_view yaml_text,
     }
 
     if (sec == Section::kRoutes) {
+      if (in_allowed_tiers_list) {
+        if (indent > route_item_indent && trimmed.rfind("- ", 0) == 0) {
+          const std::string_view item_val = strip_quotes(trimmed.substr(2));
+          UpstreamTrustTier tier{};
+          if (!parse_trust_tier(item_val, tier)) {
+            return make_err(line_no,
+                            "invalid trust_tier in route allowed_tiers: " +
+                                std::string(item_val));
+          }
+          cfg->routes.back().allowed_tiers_mask |= trust_tier_bit(tier);
+          continue;
+        }
+        if (cfg->routes.empty() || cfg->routes.back().allowed_tiers_mask == 0) {
+          return make_err(allowed_tiers_decl_line, "route allowed_tiers cannot be empty");
+        }
+        in_allowed_tiers_list = false;
+      }
+
       std::string_view kv = trimmed;
       if (kv.rfind("- ", 0) == 0 || kv == "-") {
         cfg->routes.emplace_back();
+        route_item_indent = indent;
         kv = trim_ws(kv.substr(1));
         if (kv.empty()) {
           continue;
@@ -403,7 +704,8 @@ PolicyLoadResult parse_gateway_policy_yaml(std::string_view yaml_text,
         return make_err(line_no, "invalid field in routes item");
       }
       const std::string_view k = trim_ws(kv.substr(0, colon));
-      const std::string_view v = strip_quotes(kv.substr(colon + 1));
+      const std::string_view raw_v = trim_ws(kv.substr(colon + 1));
+      const std::string_view v = strip_quotes(raw_v);
       AgentRouteBinding& cur = cfg->routes.back();
 
       if (k == "agent") {
@@ -430,6 +732,23 @@ PolicyLoadResult parse_gateway_policy_yaml(std::string_view yaml_text,
                   std::string(v));
         }
         cur.reasoning_effort_max.assign(v);
+      } else if (k == "allowed_tiers") {
+        cur.has_explicit_allowed_tiers = true;
+        cur.allowed_tiers_mask = 0;
+        if (raw_v.empty()) {
+          in_allowed_tiers_list = true;
+          allowed_tiers_decl_line = line_no;
+        } else {
+          std::string list_err;
+          if (!parse_inline_trust_tier_list(raw_v, cur.allowed_tiers_mask, list_err)) {
+            return make_err(line_no, std::move(list_err));
+          }
+        }
+      } else if (k == "confidential_min_tier") {
+        if (!parse_trust_tier(v, cur.confidential_min_tier)) {
+          return make_err(line_no,
+                          "invalid route confidential_min_tier: " + std::string(v));
+        }
       } else {
         return make_err(line_no, "unknown route key: " + std::string(k));
       }
@@ -437,12 +756,22 @@ PolicyLoadResult parse_gateway_policy_yaml(std::string_view yaml_text,
     }
   }
 
+  if (in_allowed_tiers_list &&
+      (cfg->routes.empty() || cfg->routes.back().allowed_tiers_mask == 0)) {
+    return make_err(allowed_tiers_decl_line, "route allowed_tiers cannot be empty");
+  }
+
   if (cfg->upstreams.empty()) {
     return make_err(line_no, "policy.yaml must define at least one upstream");
   }
-  for (const auto& u : cfg->upstreams) {
+  for (auto& u : cfg->upstreams) {
     if (u.id.empty() || u.host.empty()) {
       return make_err(line_no, "every upstream must specify non-empty id and host");
+    }
+    // Tier 3 (web_session_sidecar) strictly forbids auth passthrough; enforce replace.
+    if (u.trust_tier == UpstreamTrustTier::kWebSessionSidecar &&
+        u.auth_mode == UpstreamAuthMode::kPassthrough) {
+      u.auth_mode = UpstreamAuthMode::kReplace;
     }
   }
 
@@ -488,11 +817,37 @@ void RcuGatewayPolicyManager::store_snapshot(
 #endif
 }
 
+std::uint64_t RcuGatewayPolicyManager::rev() const noexcept {
+  return generation_.load(std::memory_order_acquire);
+}
+
+PolicyLoadResult RcuGatewayPolicyManager::validate_yaml_draft(
+    std::string_view yaml_text) const {
+  const std::uint64_t preview_gen =
+      generation_.load(std::memory_order_acquire) + 1;
+  return parse_gateway_policy_yaml(yaml_text, preview_gen);
+}
+
 PolicyLoadResult RcuGatewayPolicyManager::reload_from_yaml(
     std::string_view yaml_text,
     const PostParseBinder& binder) {
-  const std::uint64_t next_gen =
-      generation_.load(std::memory_order_relaxed) + 1;
+  return reload_from_yaml_cas(yaml_text, /*expected_rev=*/0, binder);
+}
+
+PolicyLoadResult RcuGatewayPolicyManager::reload_from_yaml_cas(
+    std::string_view yaml_text,
+    std::uint64_t expected_rev,
+    const PostParseBinder& binder) {
+  const std::uint64_t cur_gen = generation_.load(std::memory_order_acquire);
+  if (expected_rev != 0 && cur_gen != expected_rev) {
+    return PolicyLoadResult{
+        false,
+        0,
+        "revision_conflict: expected_rev=" + std::to_string(expected_rev) +
+            " does not match active rev=" + std::to_string(cur_gen),
+        nullptr};
+  }
+  const std::uint64_t next_gen = cur_gen + 1;
   auto res = parse_gateway_policy_yaml(yaml_text, next_gen);
   if (!res.ok) {
     // TestBrokenFileIsKept: do NOT overwrite current_ or increment generation_!
@@ -506,7 +861,16 @@ PolicyLoadResult RcuGatewayPolicyManager::reload_from_yaml(
     }
     res.policy = std::move(mutable_copy);
   }
-  generation_.store(next_gen, std::memory_order_release);
+  std::uint64_t cas_expected = cur_gen;
+  if (!generation_.compare_exchange_strong(
+          cas_expected, next_gen, std::memory_order_acq_rel)) {
+    return PolicyLoadResult{
+        false,
+        0,
+        "revision_conflict: concurrent policy update advanced rev to " +
+            std::to_string(cas_expected),
+        nullptr};
+  }
   store_snapshot(res.policy);
   return res;
 }

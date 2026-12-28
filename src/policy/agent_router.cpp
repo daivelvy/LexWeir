@@ -304,10 +304,16 @@ RouteDecision evaluate_agent_route(
     std::span<const IncomingHeaderView> headers,
     std::string_view request_body,
     const UpstreamEndpointPolicy& target_upstream,
-    bool audit_only) {
+    bool audit_only,
+    RouteTrustConstraints trust_constraints) {
   RouteDecision out;
   out.egress_proto = target_upstream.protocol;
   out.tool_mode = target_upstream.tool_mode;
+  out.effective_auth_mode =
+      (target_upstream.trust_tier == UpstreamTrustTier::kWebSessionSidecar &&
+       target_upstream.auth_mode == UpstreamAuthMode::kPassthrough)
+          ? UpstreamAuthMode::kReplace
+          : target_upstream.auth_mode;
 
   if (!is_loopback_request_allowed(listen_host, headers)) {
     out.allowed = false;
@@ -366,23 +372,37 @@ RouteDecision evaluate_agent_route(
     return out;
   }
 
-  // Hard security fence: comment-scoped @confidential or private key payloads
-  // must NEVER enter a consumer web-session sidecar lacking enterprise ZDR
-  // unless audit_only is explicitly enabled.
-  if (target_upstream.trust_tier == UpstreamTrustTier::kWebSessionSidecar &&
+  // Route trust-tier allowlist fence.
+  if (!trust_tier_in_mask(target_upstream.trust_tier,
+                          trust_constraints.allowed_tiers_mask)) {
+    out.allowed = false;
+    out.reject_http_status = 403;
+    out.reject_code = "tier_not_allowed";
+    return out;
+  }
+
+  // Hard security fence: comment-scoped @confidential, .env.prod, or private key
+  // payloads must stay at or above confidential_min_tier (default: Tier 1 enterprise_zdr)
+  // and must NEVER downgrade to lower-trust tiers (Tier 2/3) unless audit_only is enabled.
+  if (!trust_tier_meets_min(target_upstream.trust_tier,
+                            trust_constraints.confidential_min_tier) &&
       payload_contains_confidential_marker(request_body)) {
     if (audit_only) {
       out.audit_logged_confidential = true;
     } else {
       out.allowed = false;
       out.reject_http_status = 400;
-      out.reject_code = "confidential_blocked_on_web_sidecar";
+      out.reject_code =
+          (target_upstream.trust_tier == UpstreamTrustTier::kWebSessionSidecar)
+              ? "confidential_blocked_on_web_sidecar"
+              : "confidential_blocked_cross_tier";
       return out;
     }
   }
 
+  // Tier 3 (web_session_sidecar) ALWAYS strips downstream auth headers and forbids passthrough.
   out.strip_client_credentials =
-      (target_upstream.auth_mode != UpstreamAuthMode::kPassthrough) ||
+      (out.effective_auth_mode != UpstreamAuthMode::kPassthrough) ||
       (out.ingress_proto != target_upstream.protocol) ||
       (target_upstream.trust_tier == UpstreamTrustTier::kWebSessionSidecar);
 
