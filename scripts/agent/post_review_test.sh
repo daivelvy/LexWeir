@@ -2,11 +2,14 @@
 set -euo pipefail
 
 # Deterministic regression test for scripts/agent/post_review.sh:
-# 1. Refuses --risk p2 (exit 3, zero mutations) when PR carries 'stop-line-hit' label.
-# 2. Fails closed (exit 3, zero mutations) when gh pr view fails on --risk p2.
-# 3. Allows --risk p0 on a 'stop-line-hit' PR, prepends SHA marker, keeps 'needs-human-review'.
-# 4. Allows --risk p2 on a clean PR, swaps 'needs-human-review' -> 'auto-reviewed:low-risk',
-#    and does not duplicate an existing SHA marker.
+# 1. Refuses --risk p1-defect, p1-manual-qa, AND p2 (exit 3, zero mutations) when PR carries 'stop-line-hit'.
+# 2. Fails closed (exit 3, zero mutations) when gh pr view fails or returns invalid JSON for any state removing needs-human-review.
+# 3. Allows --risk p0 on a 'stop-line-hit' PR, injects SHA marker, adds needs-human-review + blocked:p0, removes other states.
+# 4. Allows --risk p1-defect on a clean PR, adds changes-requested, removes needs-human-review + blocked:p0 + ready-for-manual-qa + auto-reviewed:low-risk.
+# 5. Allows --risk p1-manual-qa on a clean PR, adds ready-for-manual-qa, removes needs-human-review + blocked:p0 + changes-requested + auto-reviewed:low-risk.
+# 6. Allows --risk p2 on a clean PR, adds auto-reviewed:low-risk, removes all other state labels, and avoids duplicating an existing SHA marker.
+# 7. Supports legacy --risk p1 alias (keeps needs-human-review, removes blocked:p0 + changes-requested + ready-for-manual-qa + auto-reviewed:low-risk).
+# 8. Fails closed (exit 3, zero mutations) when --body-file contains a stale SHA marker (!= --sha).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POST_REVIEW_SRC="${SCRIPT_DIR}/post_review.sh"
@@ -18,6 +21,7 @@ STUB_BIN="${TMP_ROOT}/bin"
 LOG_FILE="${TMP_ROOT}/gh-calls.log"
 BODY_FILE="${TMP_ROOT}/body.md"
 BODY_WITH_MARKER="${TMP_ROOT}/body-marker.md"
+BODY_STALE_MARKER="${TMP_ROOT}/body-stale-marker.md"
 mkdir -p "$STUB_BIN"
 
 cat >"$BODY_FILE" <<'EOF'
@@ -30,6 +34,13 @@ cat >"$BODY_WITH_MARKER" <<'EOF'
 
 ## Review Summary
 Already tagged.
+EOF
+
+cat >"$BODY_STALE_MARKER" <<'EOF'
+<!-- lexweir-nightly-review: stale00001111 -->
+
+## Review Summary
+Stale draft from an earlier commit.
 EOF
 
 cat >"${STUB_BIN}/gh" <<'EOF'
@@ -52,6 +63,10 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "view" ]]; then
     203)
       echo "HTTP 500: GitHub API unavailable" >&2
       exit 1
+      ;;
+    204)
+      echo 'NOT_VALID_JSON'
+      exit 0
       ;;
     *)
       echo '{"labels":[]}'
@@ -84,45 +99,61 @@ exit 1
 EOF
 chmod +x "${STUB_BIN}/gh"
 
-# Case 1: stop-line-hit PR + --risk p2 MUST fail closed (exit 3) with zero comment/edit calls
-: >"$LOG_FILE"
-set +e
-ERR_OUT="$(
-  PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
-    bash "$POST_REVIEW_SRC" --pr 201 --sha abcdef01 --risk p2 --body-file "$BODY_FILE" 2>&1
-)"
-RC=$?
-set -e
-if [[ "$RC" -ne 3 ]]; then
-  echo "[FAIL] Case 1 expected exit 3 for --risk p2 on stop-line-hit PR, got rc=$RC out=$ERR_OUT" >&2
-  exit 1
-fi
-if grep -Eq "^pr (comment|edit) " "$LOG_FILE"; then
-  echo "[FAIL] Case 1 mutated PR despite stop-line-hit block! Calls:" >&2
-  cat "$LOG_FILE" >&2
-  exit 1
-fi
+assert_has_call() {
+  local desc="$1"
+  local pattern="$2"
+  if ! grep -Fq "$pattern" "$LOG_FILE"; then
+    echo "[FAIL] ${desc}: missing expected gh call '${pattern}'. Calls:" >&2
+    cat "$LOG_FILE" >&2
+    exit 1
+  fi
+}
 
-# Case 2: gh pr view API failure + --risk p2 MUST fail closed (exit 3) with zero mutations
-: >"$LOG_FILE"
-set +e
-ERR_OUT="$(
-  PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
-    bash "$POST_REVIEW_SRC" --pr 203 --sha abcdef02 --risk p2 --body-file "$BODY_FILE" 2>&1
-)"
-RC=$?
-set -e
-if [[ "$RC" -ne 3 ]]; then
-  echo "[FAIL] Case 2 expected exit 3 when gh pr view fails on --risk p2, got rc=$RC out=$ERR_OUT" >&2
-  exit 1
-fi
-if grep -Eq "^pr (comment|edit) " "$LOG_FILE"; then
-  echo "[FAIL] Case 2 mutated PR despite gh pr view failure! Calls:" >&2
-  cat "$LOG_FILE" >&2
-  exit 1
-fi
+# Case 1: stop-line-hit PR MUST fail closed (exit 3, zero mutations) for p1-defect, p1-manual-qa, AND p2
+for blocked_risk in p1-defect p1-manual-qa p2; do
+  : >"$LOG_FILE"
+  set +e
+  ERR_OUT="$(
+    PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+      bash "$POST_REVIEW_SRC" --pr 201 --sha "sha-${blocked_risk}" --risk "$blocked_risk" --body-file "$BODY_FILE" 2>&1
+  )"
+  RC=$?
+  set -e
+  if [[ "$RC" -ne 3 ]]; then
+    echo "[FAIL] Case 1 (${blocked_risk}) expected exit 3 on stop-line-hit PR, got rc=$RC out=$ERR_OUT" >&2
+    exit 1
+  fi
+  if grep -Eq "^pr (comment|edit) " "$LOG_FILE"; then
+    echo "[FAIL] Case 1 (${blocked_risk}) mutated PR despite stop-line-hit block! Calls:" >&2
+    cat "$LOG_FILE" >&2
+    exit 1
+  fi
+done
 
-# Case 3: stop-line-hit PR + --risk p0 succeeds, injects SHA marker, sets needs-human-review
+# Case 2: gh pr view API failure & invalid JSON MUST fail closed (exit 3, zero mutations)
+for blocked_risk in p1-defect p1-manual-qa p2; do
+  for bad_pr in 203 204; do
+    : >"$LOG_FILE"
+    set +e
+    ERR_OUT="$(
+      PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+        bash "$POST_REVIEW_SRC" --pr "$bad_pr" --sha "sha-api-${bad_pr}" --risk "$blocked_risk" --body-file "$BODY_FILE" 2>&1
+    )"
+    RC=$?
+    set -e
+    if [[ "$RC" -ne 3 ]]; then
+      echo "[FAIL] Case 2 (PR #${bad_pr}, ${blocked_risk}) expected exit 3 on API/JSON failure, got rc=$RC out=$ERR_OUT" >&2
+      exit 1
+    fi
+    if grep -Eq "^pr (comment|edit) " "$LOG_FILE"; then
+      echo "[FAIL] Case 2 (PR #${bad_pr}, ${blocked_risk}) mutated PR despite API/JSON failure! Calls:" >&2
+      cat "$LOG_FILE" >&2
+      exit 1
+    fi
+  done
+done
+
+# Case 3: stop-line-hit PR + --risk p0 succeeds, injects SHA marker, sets needs-human-review + blocked:p0
 : >"$LOG_FILE"
 CAP_P0="${TMP_ROOT}/captured-p0.md"
 PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_CAPTURED_BODY="$CAP_P0" \
@@ -131,28 +162,81 @@ if ! grep -Fq "<!-- lexweir-nightly-review: abcdef03 -->" "$CAP_P0"; then
   echo "[FAIL] Case 3 missing injected SHA marker in posted body." >&2
   exit 1
 fi
-if ! grep -Fq "pr edit 201 --add-label needs-human-review" "$LOG_FILE"; then
-  echo "[FAIL] Case 3 did not add needs-human-review label." >&2
-  exit 1
-fi
+assert_has_call "Case 3 (p0)" "pr edit 201 --add-label needs-human-review"
+assert_has_call "Case 3 (p0)" "pr edit 201 --add-label blocked:p0"
+assert_has_call "Case 3 (p0)" "pr edit 201 --remove-label changes-requested"
+assert_has_call "Case 3 (p0)" "pr edit 201 --remove-label ready-for-manual-qa"
+assert_has_call "Case 3 (p0)" "pr edit 201 --remove-label auto-reviewed:low-risk"
 
-# Case 4: clean PR + --risk p2 succeeds, swaps labels, and avoids duplicating existing SHA marker
+# Case 4: clean PR + --risk p1-defect adds changes-requested, removes other 4 labels
+: >"$LOG_FILE"
+PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+  bash "$POST_REVIEW_SRC" --pr 202 --sha abcdef04 --risk p1-defect --body-file "$BODY_FILE" >/dev/null
+assert_has_call "Case 4 (p1-defect)" "pr edit 202 --add-label changes-requested"
+assert_has_call "Case 4 (p1-defect)" "pr edit 202 --remove-label needs-human-review"
+assert_has_call "Case 4 (p1-defect)" "pr edit 202 --remove-label blocked:p0"
+assert_has_call "Case 4 (p1-defect)" "pr edit 202 --remove-label ready-for-manual-qa"
+assert_has_call "Case 4 (p1-defect)" "pr edit 202 --remove-label auto-reviewed:low-risk"
+
+# Case 5: clean PR + --risk p1-manual-qa adds ready-for-manual-qa, removes other 4 labels
+: >"$LOG_FILE"
+PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+  bash "$POST_REVIEW_SRC" --pr 202 --sha abcdef05 --risk p1-manual-qa --body-file "$BODY_FILE" >/dev/null
+assert_has_call "Case 5 (p1-manual-qa)" "pr edit 202 --add-label ready-for-manual-qa"
+assert_has_call "Case 5 (p1-manual-qa)" "pr edit 202 --remove-label needs-human-review"
+assert_has_call "Case 5 (p1-manual-qa)" "pr edit 202 --remove-label blocked:p0"
+assert_has_call "Case 5 (p1-manual-qa)" "pr edit 202 --remove-label changes-requested"
+assert_has_call "Case 5 (p1-manual-qa)" "pr edit 202 --remove-label auto-reviewed:low-risk"
+
+# Case 6: clean PR + --risk p2 succeeds, swaps labels, and avoids duplicating existing SHA marker
 : >"$LOG_FILE"
 CAP_P2="${TMP_ROOT}/captured-p2.md"
 PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_CAPTURED_BODY="$CAP_P2" \
   bash "$POST_REVIEW_SRC" --pr 202 --sha deadbeef1234 --risk p2 --body-file "$BODY_WITH_MARKER" >/dev/null
 MARKER_COUNT="$(grep -Fc "<!-- lexweir-nightly-review: deadbeef1234 -->" "$CAP_P2")"
 if [[ "$MARKER_COUNT" -ne 1 ]]; then
-  echo "[FAIL] Case 4 expected exactly 1 SHA marker, got ${MARKER_COUNT}" >&2
+  echo "[FAIL] Case 6 expected exactly 1 SHA marker, got ${MARKER_COUNT}" >&2
   exit 1
 fi
-if ! grep -Fq "pr edit 202 --add-label auto-reviewed:low-risk" "$LOG_FILE"; then
-  echo "[FAIL] Case 4 did not add auto-reviewed:low-risk label." >&2
-  exit 1
-fi
-if ! grep -Fq "pr edit 202 --remove-label needs-human-review" "$LOG_FILE"; then
-  echo "[FAIL] Case 4 did not remove needs-human-review label on clean PR." >&2
-  exit 1
-fi
+assert_has_call "Case 6 (p2)" "pr edit 202 --add-label auto-reviewed:low-risk"
+assert_has_call "Case 6 (p2)" "pr edit 202 --remove-label needs-human-review"
+assert_has_call "Case 6 (p2)" "pr edit 202 --remove-label blocked:p0"
+assert_has_call "Case 6 (p2)" "pr edit 202 --remove-label changes-requested"
+assert_has_call "Case 6 (p2)" "pr edit 202 --remove-label ready-for-manual-qa"
 
-echo "[PASS] post_review_test.sh verified fail-closed stop-line-hit guard, API error fail-closed, p0/p2 label swaps, and SHA marker idempotency."
+# Case 7: legacy --risk p1 alias keeps needs-human-review and cleans up other state labels
+: >"$LOG_FILE"
+PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+  bash "$POST_REVIEW_SRC" --pr 201 --sha abcdef07 --risk p1 --body-file "$BODY_FILE" >/dev/null
+assert_has_call "Case 7 (legacy p1)" "pr edit 201 --add-label needs-human-review"
+assert_has_call "Case 7 (legacy p1)" "pr edit 201 --remove-label blocked:p0"
+assert_has_call "Case 7 (legacy p1)" "pr edit 201 --remove-label changes-requested"
+assert_has_call "Case 7 (legacy p1)" "pr edit 201 --remove-label ready-for-manual-qa"
+assert_has_call "Case 7 (legacy p1)" "pr edit 201 --remove-label auto-reviewed:low-risk"
+
+# Case 8: Body file containing a mismatched SHA marker MUST fail closed (exit 3, zero mutations)
+for risk_case in p0 p2; do
+  : >"$LOG_FILE"
+  set +e
+  ERR_STALE="$(
+    PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+      bash "$POST_REVIEW_SRC" --pr 202 --sha fresh9999aaaa --risk "$risk_case" --body-file "$BODY_STALE_MARKER" 2>&1
+  )"
+  RC_STALE=$?
+  set -e
+  if [[ "$RC_STALE" -ne 3 ]]; then
+    echo "[FAIL] Case 8 (${risk_case}) expected exit 3 on stale SHA marker, got rc=${RC_STALE} out=${ERR_STALE}" >&2
+    exit 1
+  fi
+  if ! grep -Fq "stale00001111" <<<"$ERR_STALE" || ! grep -Fq "fresh9999aaaa" <<<"$ERR_STALE"; then
+    echo "[FAIL] Case 8 (${risk_case}) error message did not report mismatched SHAs: ${ERR_STALE}" >&2
+    exit 1
+  fi
+  if [[ -s "$LOG_FILE" ]]; then
+    echo "[FAIL] Case 8 (${risk_case}) invoked gh despite stale SHA marker! Calls:" >&2
+    cat "$LOG_FILE" >&2
+    exit 1
+  fi
+done
+
+echo "[PASS] post_review_test.sh verified 4-state triage labels (p0/p1-defect/p1-manual-qa/p2 + legacy p1), fail-closed stop-line-hit, API/JSON & stale-SHA-marker guards across states, and SHA marker idempotency."

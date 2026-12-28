@@ -9,10 +9,13 @@ set -euo pipefail
 #    - Root CMakeLists.txt, vcpkg.json, AGENTS.md, .agents/skills/*, scripts/agent/* trigger Stop-Line.
 #    - Normal test additions in tests/<layer>/CMakeLists.txt (add_executable, target_link_libraries, add_test) do NOT trigger Stop-Line.
 #    - Compiler/linker/sanitizer/optimization/warning flags, compile definitions, and external dependency resolution
-#      (find_package, find_library, find_path, pkg_check_modules, FetchContent_Declare, ExternalProject_Add)
 #      in tests/<layer>/CMakeLists.txt DO trigger Stop-Line (patch_rules).
 #    - Python `re` and Node.js `RegExp` parity and exact sync with `.github/workflows/pr-stop-lines.yml` fallbackConfig.
 # 5. --min-tests floor fails closed (CTEST_RC=97) when ctest discovers fewer than MIN_TESTS suites.
+# 6. Merge-conflict probe against origin/main fails closed (merge_conflict=true, rc=96) without running stale guards.
+# 7. Clean merge with diverged origin/main runs guards on the merged tree (seeing both PR and main changes) and passes.
+# 8. Strict SHA verification fails closed (sha_mismatch=true, rc=98) when FETCH_HEAD != headRefOid.
+# 9. --skip-pending-ci skips PRs with QUEUED/IN_PROGRESS statusCheckRollup while default mode prepares them with ci_status="pending".
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_SRC_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -27,6 +30,7 @@ BARE_ORIGIN="${TMP_ROOT}/origin.git"
 WORK_REPO="${TMP_ROOT}/repo"
 STUB_BIN="${TMP_ROOT}/bin"
 OUT_DIR="${TMP_ROOT}/reports"
+SHA_MAP_FILE="${TMP_ROOT}/sha-map.env"
 mkdir -p "$BARE_ORIGIN" "$WORK_REPO" "$STUB_BIN" "$OUT_DIR"
 
 git init --bare "$BARE_ORIGIN" >/dev/null 2>&1
@@ -47,11 +51,22 @@ EOF
   cat >AGENTS.md <<'EOF'
 # Baseline
 EOF
+  cat >shared_conflict.txt <<'EOF'
+line-1=base
+EOF
 
-  # Child guard script intentionally drains stdin to catch unisolated `while read` loops.
+  # Child guard script intentionally drains stdin to catch unisolated `while read` loops,
+  # and checks that merged-tree files from main exist when testing a clean diverged PR.
   cat >tests/guards/ablation_verify.sh <<'EOF'
 #!/usr/bin/env bash
 cat >/dev/null || true
+if [[ -f pr_clean_merge_only.txt ]]; then
+  if [[ ! -f main_diverged_marker.txt ]]; then
+    echo "ERROR: Expected merged tree to include main_diverged_marker.txt!" >&2
+    exit 1
+  fi
+  echo "MERGED_TREE_VERIFIED=1"
+fi
 echo "stub ablation ok"
 EOF
   chmod +x tests/guards/ablation_verify.sh
@@ -59,13 +74,31 @@ EOF
   git add .
   git commit -m "seed" >/dev/null 2>&1
   BASE_COMMIT="$(git rev-parse HEAD)"
+
+  # Advance origin/main beyond BASE_COMMIT so PRs branched from BASE_COMMIT exercise
+  # both clean merges (seeing main_diverged_marker.txt) and conflicts (shared_conflict.txt).
+  git checkout -q -b main "$BASE_COMMIT"
+  echo "line-1=from-main" >shared_conflict.txt
+  echo "main-marker" >main_diverged_marker.txt
+  git add shared_conflict.txt main_diverged_marker.txt
+  git commit -m "main: advance base branch" >/dev/null 2>&1
+  MAIN_COMMIT="$(git rev-parse HEAD)"
   git push origin "HEAD:refs/heads/main" >/dev/null 2>&1
-  git push origin "${BASE_COMMIT}:refs/pull/101/head" >/dev/null 2>&1
-  git push origin "${BASE_COMMIT}:refs/pull/102/head" >/dev/null 2>&1
-  git push origin "${BASE_COMMIT}:refs/pull/104/head" >/dev/null 2>&1
+
+  # Base PRs (no conflict with main)
+  git push origin "${MAIN_COMMIT}:refs/pull/101/head" >/dev/null 2>&1
+  git push origin "${MAIN_COMMIT}:refs/pull/102/head" >/dev/null 2>&1
+  git push origin "${MAIN_COMMIT}:refs/pull/104/head" >/dev/null 2>&1
+
+  record_sha() {
+    echo "SHA_${1}=$(git rev-parse HEAD)" >>"$SHA_MAP_FILE"
+  }
+  echo "SHA_101=${MAIN_COMMIT}" >"$SHA_MAP_FILE"
+  echo "SHA_102=${MAIN_COMMIT}" >>"$SHA_MAP_FILE"
+  echo "SHA_104=${MAIN_COMMIT}" >>"$SHA_MAP_FILE"
 
   # PR #105: Normal test target addition in tests/net/CMakeLists.txt (must NOT trigger Stop-Line)
-  git checkout -q -b pr-105 "$BASE_COMMIT"
+  git checkout -q -b pr-105 "$MAIN_COMMIT"
   cat >>tests/net/CMakeLists.txt <<'EOF'
 add_executable(lexweir-wrap-extra extra_test.cpp)
 target_link_libraries(lexweir-wrap-extra PRIVATE lexweir_net_streaming)
@@ -73,63 +106,116 @@ add_test(NAME lexweir.net.extra COMMAND lexweir-wrap-extra)
 EOF
   git commit -am "test: add net unit test target" >/dev/null 2>&1
   git push origin "HEAD:refs/pull/105/head" >/dev/null 2>&1
+  record_sha 105
 
   # PR #106: Compiler/sanitizer flag tampering in tests/net/CMakeLists.txt (MUST trigger Stop-Line patch_rules)
-  git checkout -q -b pr-106 "$BASE_COMMIT"
+  git checkout -q -b pr-106 "$MAIN_COMMIT"
   echo 'target_compile_options(lexweir_streaming_proxy_test PRIVATE -Wno-error -fno-sanitize=address)' >>tests/net/CMakeLists.txt
   git commit -am "bad: weaken compiler flags in tests/net/CMakeLists.txt" >/dev/null 2>&1
   git push origin "HEAD:refs/pull/106/head" >/dev/null 2>&1
+  record_sha 106
 
   # PR #107: Meta-rule path modification (AGENTS.md + .agents/skills + scripts/agent) (MUST trigger Stop-Line)
-  git checkout -q -b pr-107 "$BASE_COMMIT"
+  git checkout -q -b pr-107 "$MAIN_COMMIT"
   echo '# weakened' >>AGENTS.md
   git commit -am "bad: touch AGENTS.md" >/dev/null 2>&1
   git push origin "HEAD:refs/pull/107/head" >/dev/null 2>&1
+  record_sha 107
 
-  # PR #108: External dependency resolution (find_package) in tests/net/CMakeLists.txt (MUST trigger Stop-Line patch_rules)
-  git checkout -q -b pr-108 "$BASE_COMMIT"
+  # PR #108: External dependency resolution (find_package) in tests/net/CMakeLists.txt
+  git checkout -q -b pr-108 "$MAIN_COMMIT"
   echo 'find_package(Boost REQUIRED)' >>tests/net/CMakeLists.txt
   git commit -am "bad: add find_package in tests/net/CMakeLists.txt" >/dev/null 2>&1
   git push origin "HEAD:refs/pull/108/head" >/dev/null 2>&1
+  record_sha 108
 
-  # PR #109: Compile definitions in tests/net/CMakeLists.txt (MUST trigger Stop-Line patch_rules)
-  git checkout -q -b pr-109 "$BASE_COMMIT"
+  # PR #109: Compile definitions in tests/net/CMakeLists.txt
+  git checkout -q -b pr-109 "$MAIN_COMMIT"
   echo 'target_compile_definitions(lexweir_streaming_proxy_test PRIVATE NDEBUG=1)' >>tests/net/CMakeLists.txt
   git commit -am "bad: add target_compile_definitions in tests/net/CMakeLists.txt" >/dev/null 2>&1
   git push origin "HEAD:refs/pull/109/head" >/dev/null 2>&1
+  record_sha 109
 
-  # PR #110: Linker flags in tests/net/CMakeLists.txt (MUST trigger Stop-Line patch_rules)
-  git checkout -q -b pr-110 "$BASE_COMMIT"
+  # PR #110: Linker flags in tests/net/CMakeLists.txt
+  git checkout -q -b pr-110 "$MAIN_COMMIT"
   echo 'set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static")' >>tests/net/CMakeLists.txt
   git commit -am "bad: add CMAKE_EXE_LINKER_FLAGS in tests/net/CMakeLists.txt" >/dev/null 2>&1
   git push origin "HEAD:refs/pull/110/head" >/dev/null 2>&1
+  record_sha 110
 
-  # PR #111: Optimization flag -O0 in tests/net/CMakeLists.txt (MUST trigger Stop-Line patch_rules)
-  git checkout -q -b pr-111 "$BASE_COMMIT"
+  # PR #111: Optimization flag -O0 in tests/net/CMakeLists.txt
+  git checkout -q -b pr-111 "$MAIN_COMMIT"
   echo 'set(TEST_OPT_FLAG "-O0")' >>tests/net/CMakeLists.txt
   git commit -am "bad: add -O0 in tests/net/CMakeLists.txt" >/dev/null 2>&1
   git push origin "HEAD:refs/pull/111/head" >/dev/null 2>&1
+  record_sha 111
 
-  # PR #112: Warning suppression flag -w in tests/net/CMakeLists.txt (MUST trigger Stop-Line patch_rules)
-  git checkout -q -b pr-112 "$BASE_COMMIT"
+  # PR #112: Warning suppression flag -w in tests/net/CMakeLists.txt
+  git checkout -q -b pr-112 "$MAIN_COMMIT"
   echo 'set(TEST_WARN_FLAG "-w")' >>tests/net/CMakeLists.txt
   git commit -am "bad: add -w in tests/net/CMakeLists.txt" >/dev/null 2>&1
   git push origin "HEAD:refs/pull/112/head" >/dev/null 2>&1
+  record_sha 112
 
-  # PR #113: FetchContent_Declare in tests/net/CMakeLists.txt (MUST trigger Stop-Line patch_rules)
-  git checkout -q -b pr-113 "$BASE_COMMIT"
+  # PR #113: FetchContent_Declare in tests/net/CMakeLists.txt
+  git checkout -q -b pr-113 "$MAIN_COMMIT"
   echo 'FetchContent_Declare(ext GIT_REPOSITORY https://example.com/ext.git)' >>tests/net/CMakeLists.txt
   git commit -am "bad: add FetchContent_Declare in tests/net/CMakeLists.txt" >/dev/null 2>&1
   git push origin "HEAD:refs/pull/113/head" >/dev/null 2>&1
+  record_sha 113
 
-  # PR #114: pkg_check_modules in tests/net/CMakeLists.txt (MUST trigger Stop-Line patch_rules)
-  git checkout -q -b pr-114 "$BASE_COMMIT"
+  # PR #114: pkg_check_modules in tests/net/CMakeLists.txt
+  git checkout -q -b pr-114 "$MAIN_COMMIT"
   echo 'pkg_check_modules(FOO REQUIRED foo)' >>tests/net/CMakeLists.txt
   git commit -am "bad: add pkg_check_modules in tests/net/CMakeLists.txt" >/dev/null 2>&1
   git push origin "HEAD:refs/pull/114/head" >/dev/null 2>&1
+  record_sha 114
 
-  git checkout -q "$BASE_COMMIT"
+  # PR #115: Conflicting PR branched from BASE_COMMIT modifying shared_conflict.txt
+  git checkout -q -b pr-115 "$BASE_COMMIT"
+  echo "line-1=from-pr-115-conflict" >shared_conflict.txt
+  git commit -am "conflict: touch shared_conflict.txt" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/115/head" >/dev/null 2>&1
+  record_sha 115
+
+  # PR #116: Clean diverged PR branched from BASE_COMMIT modifying an independent file
+  git checkout -q -b pr-116 "$BASE_COMMIT"
+  echo "pr-116-change" >pr_clean_merge_only.txt
+  git add pr_clean_merge_only.txt
+  git commit -m "feat: diverged clean merge" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/116/head" >/dev/null 2>&1
+  record_sha 116
+
+  # PR #117: FETCH_HEAD != headRefOid (strict SHA mismatch test)
+  git checkout -q -b pr-117 "$MAIN_COMMIT"
+  echo "pr-117-actual" >pr_117.txt
+  git add pr_117.txt
+  git commit -m "feat: pr 117 actual commit" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/117/head" >/dev/null 2>&1
+  record_sha 117
+
+  # PR #118: Pending CI check (QUEUED/IN_PROGRESS)
+  git checkout -q -b pr-118 "$MAIN_COMMIT"
+  echo "pr-118-pending" >pr_118.txt
+  git add pr_118.txt
+  git commit -m "feat: pr 118 pending ci" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/118/head" >/dev/null 2>&1
+  record_sha 118
+
+  # PR #119: Base ref fetch failure (even with a stale local refs/remotes/origin/stale-base ref!)
+  git update-ref refs/remotes/origin/stale-base "$BASE_COMMIT"
+  git push origin "${MAIN_COMMIT}:refs/pull/119/head" >/dev/null 2>&1
+  echo "SHA_119=${MAIN_COMMIT}" >>"$SHA_MAP_FILE"
+
+  # PR #120: Failed + pending CI check (ci_status="fail"; --skip-pending-ci must NOT skip!)
+  git push origin "${MAIN_COMMIT}:refs/pull/120/head" >/dev/null 2>&1
+  echo "SHA_120=${MAIN_COMMIT}" >>"$SHA_MAP_FILE"
+
+  git checkout -q main
 )
+
+# shellcheck disable=SC1090
+source "$SHA_MAP_FILE"
 
 cat >"${STUB_BIN}/cmake" <<'EOF'
 #!/usr/bin/env bash
@@ -154,19 +240,25 @@ exit 0
 EOF
 chmod +x "${STUB_BIN}/ctest"
 
-cat >"${STUB_BIN}/gh" <<'EOF'
+cat >"${STUB_BIN}/gh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
+if [[ "\${1:-}" == "pr" && "\${2:-}" == "list" ]]; then
   cat <<'JSON'
 [
   {
     "number": 101,
     "title": "feat(cli,net): defaults, Firefox/cURL cookie sync, keep-alive decoupling",
     "isDraft": false,
-    "headRefOid": "sha101aaa",
+    "headRefOid": "${SHA_101}",
     "headRefName": "feat/pr-101",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [
+      {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "SUCCESS"},
+      {"name": "Guards (macos-latest)", "status": "COMPLETED", "conclusion": "SUCCESS"}
+    ],
     "comments": [],
     "files": [
       {"path": "src/cli/plugin_manager.cpp"},
@@ -177,9 +269,14 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 102,
     "title": "chore(build): update CMakeLists, vcpkg",
     "isDraft": false,
-    "headRefOid": "sha102bbb",
+    "headRefOid": "${SHA_102}",
     "headRefName": "chore/pr-102",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "BLOCKED",
+    "statusCheckRollup": [
+      {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "FAILURE"}
+    ],
     "comments": [],
     "files": [
       {"path": "vcpkg.json"},
@@ -191,9 +288,12 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 103,
     "title": "wip: draft pr",
     "isDraft": true,
-    "headRefOid": "sha103ccc",
+    "headRefOid": "0000000000000000000000000000000000000103",
     "headRefName": "wip/pr-103",
     "baseRefName": "main",
+    "mergeable": "UNKNOWN",
+    "mergeStateStatus": "DRAFT",
+    "statusCheckRollup": [],
     "comments": [],
     "files": [{"path": "src/cli/main.cpp"}]
   },
@@ -201,11 +301,14 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 104,
     "title": "fix: already reviewed",
     "isDraft": false,
-    "headRefOid": "sha104ddd",
+    "headRefOid": "${SHA_104}",
     "headRefName": "fix/pr-104",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
     "comments": [
-      {"body": "<!-- lexweir-nightly-review: sha104ddd -->\nLGTM"}
+      {"body": "<!-- lexweir-nightly-review: ${SHA_104} -->\nLGTM"}
     ],
     "files": [{"path": "src/cli/main.cpp"}]
   },
@@ -213,9 +316,12 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 105,
     "title": "test(net): add unit test target in tests/net/CMakeLists.txt",
     "isDraft": false,
-    "headRefOid": "sha105eee",
+    "headRefOid": "${SHA_105}",
     "headRefName": "test/pr-105",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
     "comments": [],
     "files": [
       {"path": "tests/net/CMakeLists.txt"},
@@ -226,9 +332,12 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 106,
     "title": "bad(net): weaken compiler flags in tests/net/CMakeLists.txt",
     "isDraft": false,
-    "headRefOid": "sha106fff",
+    "headRefOid": "${SHA_106}",
     "headRefName": "bad/pr-106",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
     "comments": [],
     "files": [
       {"path": "tests/net/CMakeLists.txt"}
@@ -238,9 +347,12 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 107,
     "title": "chore(workflow): touch AGENTS.md, skills & agent scripts",
     "isDraft": false,
-    "headRefOid": "sha107ggg",
+    "headRefOid": "${SHA_107}",
     "headRefName": "chore/pr-107",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
     "comments": [],
     "files": [
       {"path": "AGENTS.md"},
@@ -252,9 +364,12 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 108,
     "title": "bad(net): add find_package in tests/net/CMakeLists.txt",
     "isDraft": false,
-    "headRefOid": "sha108hhh",
+    "headRefOid": "${SHA_108}",
     "headRefName": "bad/pr-108",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
     "comments": [],
     "files": [
       {"path": "tests/net/CMakeLists.txt"}
@@ -264,9 +379,12 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 109,
     "title": "bad(net): add target_compile_definitions in tests/net/CMakeLists.txt",
     "isDraft": false,
-    "headRefOid": "sha109iii",
+    "headRefOid": "${SHA_109}",
     "headRefName": "bad/pr-109",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
     "comments": [],
     "files": [
       {"path": "tests/net/CMakeLists.txt"}
@@ -276,9 +394,12 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 110,
     "title": "bad(net): add CMAKE_EXE_LINKER_FLAGS in tests/net/CMakeLists.txt",
     "isDraft": false,
-    "headRefOid": "sha110jjj",
+    "headRefOid": "${SHA_110}",
     "headRefName": "bad/pr-110",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
     "comments": [],
     "files": [
       {"path": "tests/net/CMakeLists.txt"}
@@ -288,9 +409,12 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 111,
     "title": "bad(net): add -O0 in tests/net/CMakeLists.txt",
     "isDraft": false,
-    "headRefOid": "sha111kkk",
+    "headRefOid": "${SHA_111}",
     "headRefName": "bad/pr-111",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
     "comments": [],
     "files": [
       {"path": "tests/net/CMakeLists.txt"}
@@ -300,9 +424,12 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 112,
     "title": "bad(net): add -w in tests/net/CMakeLists.txt",
     "isDraft": false,
-    "headRefOid": "sha112lll",
+    "headRefOid": "${SHA_112}",
     "headRefName": "bad/pr-112",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
     "comments": [],
     "files": [
       {"path": "tests/net/CMakeLists.txt"}
@@ -312,9 +439,12 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 113,
     "title": "bad(net): add FetchContent_Declare in tests/net/CMakeLists.txt",
     "isDraft": false,
-    "headRefOid": "sha113mmm",
+    "headRefOid": "${SHA_113}",
     "headRefName": "bad/pr-113",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
     "comments": [],
     "files": [
       {"path": "tests/net/CMakeLists.txt"}
@@ -324,36 +454,169 @@ if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
     "number": 114,
     "title": "bad(net): add pkg_check_modules in tests/net/CMakeLists.txt",
     "isDraft": false,
-    "headRefOid": "sha114nnn",
+    "headRefOid": "${SHA_114}",
     "headRefName": "bad/pr-114",
     "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
     "comments": [],
     "files": [
       {"path": "tests/net/CMakeLists.txt"}
+    ]
+  },
+  {
+    "number": 115,
+    "title": "fix(net): conflicting change against main",
+    "isDraft": false,
+    "headRefOid": "${SHA_115}",
+    "headRefName": "fix/pr-115-conflict",
+    "baseRefName": "main",
+    "mergeable": "CONFLICTING",
+    "mergeStateStatus": "DIRTY",
+    "statusCheckRollup": [
+      {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "SUCCESS"}
+    ],
+    "comments": [],
+    "files": [
+      {"path": "shared_conflict.txt"}
+    ]
+  },
+  {
+    "number": 116,
+    "title": "feat(net): diverged clean merge against main",
+    "isDraft": false,
+    "headRefOid": "${SHA_116}",
+    "headRefName": "feat/pr-116-clean-merge",
+    "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "BEHIND",
+    "statusCheckRollup": [
+      {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "SUCCESS"}
+    ],
+    "comments": [],
+    "files": [
+      {"path": "pr_clean_merge_only.txt"}
+    ]
+  },
+  {
+    "number": 117,
+    "title": "fix: drifted headRefOid vs FETCH_HEAD",
+    "isDraft": false,
+    "headRefOid": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+    "headRefName": "fix/pr-117-mismatch",
+    "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
+    "comments": [],
+    "files": [
+      {"path": "pr_117.txt"}
+    ]
+  },
+  {
+    "number": 118,
+    "title": "feat: pending macOS runner CI",
+    "isDraft": false,
+    "headRefOid": "${SHA_118}",
+    "headRefName": "feat/pr-118-pending",
+    "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [
+      {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "SUCCESS"},
+      {"name": "Guards (macos-latest)", "status": "IN_PROGRESS", "conclusion": null}
+    ],
+    "comments": [],
+    "files": [
+      {"path": "pr_118.txt"}
     ]
   }
 ]
 JSON
   exit 0
 fi
-if [[ "${1:-}" == "pr" && "${2:-}" == "view" && "${3:-}" == "104" ]]; then
+if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" && "\${3:-}" == "104" ]]; then
   cat <<'JSON'
 {
   "number": 104,
   "title": "fix: already reviewed, forced re-run",
   "isDraft": false,
-  "headRefOid": "sha104ddd",
+  "headRefOid": "${SHA_104}",
   "headRefName": "fix/pr-104",
   "baseRefName": "main",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "statusCheckRollup": [],
   "comments": [
-    {"body": "<!-- lexweir-nightly-review: sha104ddd -->\nLGTM"}
+    {"body": "<!-- lexweir-nightly-review: ${SHA_104} -->\nLGTM"}
   ],
   "files": [{"path": "src/cli/main.cpp"}]
 }
 JSON
   exit 0
 fi
-echo "unexpected gh invocation: $*" >&2
+if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" && "\${3:-}" == "118" ]]; then
+  cat <<'JSON'
+{
+  "number": 118,
+  "title": "feat: pending macOS runner CI",
+  "isDraft": false,
+  "headRefOid": "${SHA_118}",
+  "headRefName": "feat/pr-118-pending",
+  "baseRefName": "main",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "statusCheckRollup": [
+    {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "SUCCESS"},
+    {"name": "Guards (macos-latest)", "status": "QUEUED", "conclusion": null}
+  ],
+  "comments": [],
+  "files": [{"path": "pr_118.txt"}]
+}
+JSON
+  exit 0
+fi
+if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" && "\${3:-}" == "119" ]]; then
+  cat <<'JSON'
+{
+  "number": 119,
+  "title": "fix: missing remote base ref with stale local tracking ref",
+  "isDraft": false,
+  "headRefOid": "${SHA_119}",
+  "headRefName": "fix/pr-119-base-fetch-fail",
+  "baseRefName": "stale-base",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "statusCheckRollup": [],
+  "comments": [],
+  "files": [{"path": "src/cli/main.cpp"}]
+}
+JSON
+  exit 0
+fi
+if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" && "\${3:-}" == "120" ]]; then
+  cat <<'JSON'
+{
+  "number": 120,
+  "title": "fix: one CI job already failed while another is still running",
+  "isDraft": false,
+  "headRefOid": "${SHA_120}",
+  "headRefName": "fix/pr-120-fail-and-pending",
+  "baseRefName": "main",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "statusCheckRollup": [
+    {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "FAILURE"},
+    {"name": "Guards (macos-latest)", "status": "IN_PROGRESS", "conclusion": null}
+  ],
+  "comments": [],
+  "files": [{"path": "src/cli/main.cpp"}]
+}
+JSON
+  exit 0
+fi
+echo "unexpected gh invocation: \$*" >&2
 exit 1
 EOF
 chmod +x "${STUB_BIN}/gh"
@@ -363,16 +626,17 @@ RUN_OUT="$(
   PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --out-dir "$OUT_DIR"
 )"
 
-python3 - "$OUT_DIR" "$RUN_OUT" <<'PY'
+python3 - "$OUT_DIR" "$RUN_OUT" "$SHA_101" <<'PY'
 import json, os, sys
 
-out_dir, run_out = sys.argv[1], sys.argv[2]
+out_dir, run_out, sha_101 = sys.argv[1], sys.argv[2], sys.argv[3]
 errors = []
 
-if "PENDING_PRS=12" not in run_out:
-    errors.append(f"Expected PENDING_PRS=12 in stdout, got:\n{run_out}")
-if "PR=#101 SHA=sha101aaa ABLATION_RC=0 CTEST_RC=0 CTESTS=12 STOP_HITS=none" not in run_out:
-    errors.append(f"Expected STOP_HITS=none & CTESTS=12 for PR #101, got:\n{run_out}")
+if "PENDING_PRS=16" not in run_out:
+    errors.append(f"Expected PENDING_PRS=16 in stdout, got:\n{run_out}")
+expected_101_line = f"PR=#101 SHA={sha_101} CONFLICT=0 CI=pass ABLATION_RC=0 CTEST_RC=0 CTESTS=12 STOP_HITS=none"
+if expected_101_line not in run_out:
+    errors.append(f"Expected '{expected_101_line}' for PR #101, got:\n{run_out}")
 
 def load_summary(pr_num):
     p = os.path.join(out_dir, f"pr-{pr_num}-summary.json")
@@ -391,11 +655,17 @@ if d101:
         errors.append(f"PR #101 stop_line_hits mismatch: {d101.get('stop_line_hits')!r}")
     if d101.get("ctest_discovered_count") != 12 or d101.get("ctest_exit_code") != 0:
         errors.append(f"PR #101 ctest summary mismatch: {d101}")
+    if d101.get("merge_conflict") is not False or d101.get("sha_mismatch") is not False:
+        errors.append(f"PR #101 conflict/sha flags mismatch: {d101}")
+    if d101.get("ci_status") != "pass" or d101.get("github_mergeable") != "MERGEABLE":
+        errors.append(f"PR #101 CI/mergeable metadata mismatch: {d101}")
 
 d102 = load_summary(102)
 if d102:
     if d102.get("stop_line_hits") != ["vcpkg.json", "CMakeLists.txt"]:
         errors.append(f"PR #102 stop_line_hits mismatch: {d102.get('stop_line_hits')!r}")
+    if d102.get("ci_status") != "fail":
+        errors.append(f"PR #102 expected ci_status='fail', got: {d102.get('ci_status')!r}")
 
 d105 = load_summary(105)
 if d105:
@@ -428,6 +698,50 @@ for patch_pr, desc in (
             f"PR #{patch_pr} ({desc}) in tests/net/CMakeLists.txt MUST hit Stop-Line, got: {dp.get('stop_line_hits')!r}"
         )
 
+# PR #115: Merge conflict against origin/main -> merge_conflict=true, rc=96, stale ablation NOT executed
+d115 = load_summary(115)
+if d115:
+    if d115.get("merge_conflict") is not True or d115.get("sha_mismatch") is not False:
+        errors.append(f"PR #115 expected merge_conflict=true, sha_mismatch=false, got: {d115}")
+    if d115.get("ablation_exit_code") != 96 or d115.get("ctest_exit_code") != 96:
+        errors.append(f"PR #115 expected rc=96 on merge conflict, got: {d115}")
+    if "CONFLICT=1" not in run_out:
+        errors.append(f"Expected CONFLICT=1 in stdout for PR #115, got:\n{run_out}")
+    with open(d115["ablation_log"], encoding="utf-8") as f:
+        log115 = f.read()
+    if "stub ablation ok" in log115:
+        errors.append("PR #115 ran stale ablation_verify.sh despite merge conflict!")
+
+# PR #116: Clean diverged merge against origin/main -> runs guards on merged tree and passes
+d116 = load_summary(116)
+if d116:
+    if d116.get("merge_conflict") is not False or d116.get("ablation_exit_code") != 0 or d116.get("ctest_exit_code") != 0:
+        errors.append(f"PR #116 clean diverged merge should pass, got: {d116}")
+    with open(d116["ablation_log"], encoding="utf-8") as f:
+        log116 = f.read()
+    if "MERGED_TREE_VERIFIED=1" not in log116:
+        errors.append(f"PR #116 guards did not see merged origin/main tree! Log:\n{log116}")
+
+# PR #117: FETCH_HEAD != headRefOid -> sha_mismatch=true, fail-closed rc=98
+d117 = load_summary(117)
+if d117:
+    if d117.get("sha_mismatch") is not True or d117.get("merge_conflict") is not False:
+        errors.append(f"PR #117 expected sha_mismatch=true, got: {d117}")
+    if d117.get("ablation_exit_code") != 98 or d117.get("ctest_exit_code") != 98:
+        errors.append(f"PR #117 expected rc=98 on SHA mismatch, got: {d117}")
+    with open(d117["ablation_log"], encoding="utf-8") as f:
+        log117 = f.read()
+    if "stub ablation ok" in log117:
+        errors.append("PR #117 ran guards despite SHA mismatch!")
+
+# PR #118: Pending CI is still prepared in default mode with ci_status="pending"
+d118 = load_summary(118)
+if d118:
+    if d118.get("ci_status") != "pending" or d118.get("ablation_exit_code") != 0:
+        errors.append(f"PR #118 default mode should prepare with ci_status='pending', got: {d118}")
+    if "CI=pending" not in run_out:
+        errors.append(f"Expected CI=pending in stdout for PR #118, got:\n{run_out}")
+
 for skipped in (103, 104):
     ps = os.path.join(out_dir, f"pr-{skipped}-summary.json")
     if os.path.exists(ps):
@@ -438,6 +752,55 @@ if errors:
     for e in errors:
         print(f"  - {e}", file=sys.stderr)
     sys.exit(1)
+PY
+
+# Verify --skip-pending-ci skips PR #118 (ci_status="pending"), but STILL prepares PR #120 (ci_status="fail" with 1 FAILURE + 1 IN_PROGRESS)
+SKIP_CI_DIR="${TMP_ROOT}/reports-skip-ci"
+mkdir -p "$SKIP_CI_DIR"
+SKIP_CI_OUT="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --pr 118 --skip-pending-ci --out-dir "$SKIP_CI_DIR"
+)"
+python3 - "$SKIP_CI_DIR" "$SKIP_CI_OUT" <<'PY'
+import os, sys
+skip_dir, skip_out = sys.argv[1], sys.argv[2]
+assert "PENDING_PRS=0" in skip_out, f"Expected PENDING_PRS=0 with --skip-pending-ci on PR #118, got:\n{skip_out}"
+assert not os.path.exists(os.path.join(skip_dir, "pr-118-summary.json")), "PR #118 should be skipped with --skip-pending-ci"
+PY
+
+FAIL_PENDING_OUT="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --pr 120 --skip-pending-ci --out-dir "$SKIP_CI_DIR"
+)"
+python3 - "$SKIP_CI_DIR" "$FAIL_PENDING_OUT" <<'PY'
+import json, os, sys
+skip_dir, out = sys.argv[1], sys.argv[2]
+assert "PENDING_PRS=1" in out, f"Expected PR #120 (fail + in_progress) NOT to be skipped by --skip-pending-ci, got:\n{out}"
+with open(os.path.join(skip_dir, "pr-120-summary.json"), encoding="utf-8") as f:
+    d120 = json.load(f)
+assert d120["ci_status"] == "fail", f"Expected ci_status='fail' for PR #120, got {d120['ci_status']!r}"
+assert d120["base_fetch_failed"] is False
+PY
+
+# Verify base ref fetch failure fails closed (base_fetch_failed=true, rc=95) even when a stale local refs/remotes/origin/<base> exists
+BASE_FAIL_DIR="${TMP_ROOT}/reports-base-fail"
+mkdir -p "$BASE_FAIL_DIR"
+BASE_FAIL_OUT="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --pr 119 --out-dir "$BASE_FAIL_DIR"
+)"
+python3 - "$BASE_FAIL_DIR" "$BASE_FAIL_OUT" <<'PY'
+import json, os, sys
+out_dir, out = sys.argv[1], sys.argv[2]
+assert "PENDING_PRS=1" in out, f"Expected PENDING_PRS=1 for PR #119, got:\n{out}"
+with open(os.path.join(out_dir, "pr-119-summary.json"), encoding="utf-8") as f:
+    d119 = json.load(f)
+assert d119["base_fetch_failed"] is True, f"Expected base_fetch_failed=true, got {d119}"
+assert d119["ablation_exit_code"] == 95 and d119["ctest_exit_code"] == 95, f"Expected rc=95 on base ref fetch failure, got {d119}"
+with open(d119["ablation_log"], encoding="utf-8") as f:
+    log119 = f.read()
+assert "stub ablation ok" not in log119, "PR #119 ran stale guards despite base ref fetch failure!"
+assert "Failed to fetch base ref" in log119, f"Missing base fetch failure diagnostic:\n{log119}"
 PY
 
 # Verify --pr 104 --force re-runs an already-reviewed SHA cleanly with empty stop_line_hits
@@ -537,7 +900,6 @@ for text, expected in cases:
     got = bool(py_re.search(text))
     assert got == expected, f"Python regex mismatch for {text!r}: expected {expected}, got {got}"
 
-# Validate all path_rules compile in Python
 for rule in cfg.get("path_rules", []):
     re.compile(rule["pattern"])
 for rule in patch_rules:
@@ -582,11 +944,10 @@ for (const r of cfg.patch_rules) {
         check=True,
     )
 else:
-    # Fallback text check when node is unavailable: verify every pattern & reason literal appears in fallbackConfig
     for r in cfg["path_rules"]:
         assert r["reason"] in fallback_js, f"Missing path_rule reason in fallbackConfig: {r['reason']}"
     for r in cfg["patch_rules"]:
         assert r["reason"] in fallback_js, f"Missing patch_rule reason in fallbackConfig: {r['reason']}"
 PY
 
-echo "[PASS] review_prep_test.sh verified stop_lines.json SSOT (path + patch rules + workflow sync + Python/Node regex parity), delimiter/FD isolation, --force, and --min-tests anti-silent-skip floor."
+echo "[PASS] review_prep_test.sh verified stop_lines.json SSOT, merge-conflict probe, merged-tree guard execution, strict SHA verification, --skip-pending-ci, delimiter/FD isolation, --force, and --min-tests floor."

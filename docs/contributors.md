@@ -10,7 +10,7 @@ Every contributor and Coding Agent MUST strictly follow this end-to-end workflow
 2. **Standardized Claim & Worktree**: Always claim an Issue and create its isolated worktree via `bash scripts/agent/claim_issue.sh [--issue <num>]` (`../lexweir-issue-<num>`, branch `feat/issue-<num>-<slug>`). Never edit directly on `main` or invent ad-hoc worktree paths/branch names.
 3. **Strict Scope Discipline**: Implement only what the claimed Issue specifies; never refactor unrelated files, expand scope, or weaken guard rules.
 4. **Hard Stop on Maintainer Stop-Lines**: If a task hits any Maintainer Stop-Line in Section 3 without explicit Maintainer authorization, stop immediately, comment the blocker on the Issue, add `needs-human-review`, and wait.
-5. **Full PR & Review Closure**: Do not leave finished work as uncommitted local diffs. Commit, run the full verification loop, push, and open a PR with all 6 required evidences (`Closes #<num>` + synchronized `docs/subsystems/*.md`). Never push directly to `main` or self-merge; merge only after CI + `/lexweir-pr-reviewer` audit via SHA-locked `gh pr merge --match-head-commit <sha>`.
+5. **Full PR & Review Closure**: Do not leave finished work as uncommitted local diffs. Commit, run the full verification loop, push, and open a PR with all 6 required evidences (`Closes #<num>` + synchronized `docs/subsystems/*.md`). Never push directly to `main` or self-merge; merge only after CI + `/lexweir-pr-reviewer` audit via SHA-locked `bash scripts/agent/merge_pr.sh --pr <num> --sha <sha>` (or `gh pr merge --match-head-commit <sha>`).
 
 ## 1. Parallel Worktree Isolation (Never Share One Working Tree)
 
@@ -18,10 +18,10 @@ When multiple developers—or multiple Coding Agents (`ZCode`, `Claude Code`, `C
 
 1. **One GitHub Issue = One Git Worktree + One Feature Branch**:
    - Never run two concurrent coding sessions inside the same checkout directory (prevents one session from staging or overwriting another session's files).
-   - Use `scripts/agent/claim_issue.sh` to atomically pick an Issue labeled `ready`, swap label to `in-progress`, and spawn an isolated worktree from `origin/main`:
+   - Use `scripts/agent/claim_issue.sh` to atomically pick the lowest-numbered unblocked `ready` Issue (skipping issues whose `Depends on #N` / `Blocked by #N` / `前置依赖 #N` blockers are still open), pre-flight validate state & branch/worktree availability before touching labels, swap `ready` -> `in-progress` (with automatic rollback on `git worktree add` failure), and spawn an isolated worktree from `origin/main` (pass `--issue <num> --force` to explicitly re-claim an already `in-progress` issue):
 
      ```bash
-     bash scripts/agent/claim_issue.sh [--issue <num>]
+     bash scripts/agent/claim_issue.sh [--issue <num>] [--force] [--dry-run]
      # Equivalent manual steps:
      # gh issue edit <num> --remove-label ready --add-label in-progress
      # git worktree add ../lexweir-issue-<num> -b feat/issue-<num>-short-name origin/main
@@ -62,4 +62,4 @@ Every PR must fill out [`.github/pull_request_template.md`](../.github/pull_requ
 3. **Full Guard & Test Output**: Exact commands run (`bash tests/guards/ablation_verify.sh` and `ctest`) and what they printed.
 4. **Explicit Unverified List**: Any platform, compiler, or upstream protocol path **not** tested in this PR must be listed explicitly as *Not Run*—never silently omitted.
 5. **Synchronized Subsystem Doc**: Updated `docs/subsystems/*.md` contract reflecting the newly merged runtime behavior.
-6. **SHA-Locked Merge**: Reviewers merge onto latest `main`, re-run gates, and merge locking the reviewed commit (`gh pr merge --match-head-commit <sha>`).
+6. **4-State Review Triage & SHA-Locked Closure**: Automated nightly audits triage PRs into 4 states via `scripts/agent/post_review.sh` (`p0` -> `needs-human-review` + `blocked:p0`; `p1-defect` -> `changes-requested`; `p1-manual-qa` -> `ready-for-manual-qa`; `p2` -> `auto-reviewed:low-risk`), failing closed on any `stop-line-hit` PR. After audit (and manual QA when applicable), Maintainers close via `bash scripts/agent/merge_pr.sh --pr <num> --sha <sha>` (SHA-locked `gh pr merge --match-head-commit <sha>`, linked-issue `in-progress` cleanup, sibling worktree removal, and clean `main` fast-forward).
