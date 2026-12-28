@@ -20,6 +20,12 @@
     "tests"
   ],
   "features": {
+    "control-plane": {
+      "description": "Build personal control plane daemon (lexweird) with RocksDB 4-CF storage.",
+      "dependencies": [
+        "rocksdb"
+      ]
+    },
     "tests": {
       "description": "Build unit, architecture guard, and integration verification suites.",
       "dependencies": [

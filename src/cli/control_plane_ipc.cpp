@@ -1,0 +1,1460 @@
+#include "cli/control_plane_ipc.hpp"
+
+#include "core/secure_zero.hpp"
+#include "net/http_message.hpp"
+#include "net/upstream_pool.hpp"
+
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
+#include <simdjson.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace lexweir::cli {
+namespace {
+
+static constexpr std::size_t kMaxIpcFrameBytes = 2 * 1024 * 1024;
+
+void json_append_escaped(std::string& out, std::string_view sv) {
+  out.push_back('"');
+  for (unsigned char ch : sv) {
+    switch (ch) {
+      case '"':
+        out.append("\\\"");
+        break;
+      case '\\':
+        out.append("\\\\");
+        break;
+      case '\b':
+        out.append("\\b");
+        break;
+      case '\f':
+        out.append("\\f");
+        break;
+      case '\n':
+        out.append("\\n");
+        break;
+      case '\r':
+        out.append("\\r");
+        break;
+      case '\t':
+        out.append("\\t");
+        break;
+      default:
+        if (ch < 0x20) {
+          char esc[8]{};
+          std::snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned>(ch));
+          out.append(esc);
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  out.push_back('"');
+}
+
+[[nodiscard]] std::string generate_token_hex(std::size_t num_bytes) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::vector<unsigned char> buf(num_bytes, 0);
+  if (RAND_bytes(buf.data(), static_cast<int>(buf.size())) != 1) {
+    core::secure_zero(buf.data(), buf.size());
+    return {};
+  }
+  std::string out;
+  out.reserve(num_bytes * 2);
+  for (unsigned char b : buf) {
+    out.push_back(kHex[(b >> 4) & 0x0Fu]);
+    out.push_back(kHex[b & 0x0Fu]);
+  }
+  core::secure_zero(buf.data(), buf.size());
+  return out;
+}
+
+[[nodiscard]] bool ensure_secure_dir_0700(const std::filesystem::path& dir,
+                                          std::string& error_out) {
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec) {
+    error_out = "cannot create directory '" + dir.string() + "': " + ec.message();
+    return false;
+  }
+  struct stat st {};
+  if (::lstat(dir.c_str(), &st) != 0) {
+    error_out = "lstat failed on '" + dir.string() + "': " + std::strerror(errno);
+    return false;
+  }
+  if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+    error_out = "directory '" + dir.string() + "' must not be a symlink";
+    return false;
+  }
+  if (st.st_uid != ::geteuid()) {
+    error_out = "directory '" + dir.string() + "' is not owned by current user";
+    return false;
+  }
+  (void)::chmod(dir.c_str(), 0700);
+  return true;
+}
+
+[[nodiscard]] bool write_atomic_0600_file(const std::string& dest_path,
+                                          std::string_view content,
+                                          std::string& error_out) {
+  const std::filesystem::path p(dest_path);
+  if (p.has_parent_path() &&
+      !ensure_secure_dir_0700(p.parent_path(), error_out)) {
+    return false;
+  }
+  const std::string suffix = generate_token_hex(8);
+  if (suffix.empty()) {
+    error_out = "CSPRNG failed generating temp suffix";
+    return false;
+  }
+  const std::string tmp_path = dest_path + ".tmp." + suffix;
+  const int fd = ::open(
+      tmp_path.c_str(),
+      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+      0600);
+  if (fd < 0) {
+    error_out = "failed opening exclusive temp file '" + tmp_path +
+                "': " + std::strerror(errno);
+    return false;
+  }
+  (void)::fchmod(fd, 0600);
+  std::size_t off = 0;
+  while (off < content.size()) {
+    const ssize_t n = ::write(fd, content.data() + off, content.size() - off);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      error_out = "write failed on '" + tmp_path + "': " + std::strerror(errno);
+      (void)::close(fd);
+      (void)::unlink(tmp_path.c_str());
+      return false;
+    }
+    off += static_cast<std::size_t>(n);
+  }
+  (void)::fsync(fd);
+  (void)::close(fd);
+
+  struct stat dst_st {};
+  if (::lstat(dest_path.c_str(), &dst_st) == 0 && S_ISLNK(dst_st.st_mode)) {
+    (void)::unlink(tmp_path.c_str());
+    error_out = "refusing to overwrite symlink '" + dest_path + "'";
+    return false;
+  }
+  if (::rename(tmp_path.c_str(), dest_path.c_str()) != 0) {
+    error_out = "rename failed '" + tmp_path + "' -> '" + dest_path +
+                "': " + std::strerror(errno);
+    (void)::unlink(tmp_path.c_str());
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] bool os_resolve_peer_uid(int client_fd, uid_t& uid_out) noexcept {
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+  uid_t euid = 0;
+  gid_t egid = 0;
+  if (::getpeereid(client_fd, &euid, &egid) != 0) {
+    return false;
+  }
+  uid_out = euid;
+  return true;
+#elif defined(__linux__)
+  struct ucred cred {};
+  socklen_t len = sizeof(cred);
+  if (::getsockopt(client_fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 ||
+      len != sizeof(cred)) {
+    return false;
+  }
+  uid_out = cred.uid;
+  return true;
+#else
+  (void)client_fd;
+  (void)uid_out;
+  return false;
+#endif
+}
+
+[[nodiscard]] bool read_line_with_timeout(int fd,
+                                          int timeout_ms,
+                                          std::string& line_out) {
+  line_out.clear();
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  std::array<char, 4096> buf{};
+
+  for (;;) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return false;
+    }
+    const int rem_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    struct pollfd pfd {};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    const int pr = ::poll(&pfd, 1, std::max(1, rem_ms));
+    if (pr < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (pr == 0) {
+      return false;
+    }
+    const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+        continue;
+      }
+      return false;
+    }
+    if (n == 0) {
+      return !line_out.empty();
+    }
+    for (ssize_t i = 0; i < n; ++i) {
+      if (buf[static_cast<std::size_t>(i)] == '\n') {
+        return true;
+      }
+      line_out.push_back(buf[static_cast<std::size_t>(i)]);
+      if (line_out.size() > kMaxIpcFrameBytes) {
+        line_out.clear();
+        return false;
+      }
+    }
+  }
+}
+
+[[nodiscard]] bool write_frame_with_timeout(int fd,
+                                            std::string_view payload,
+                                            int timeout_ms) {
+  std::string framed;
+  framed.reserve(payload.size() + 1);
+  framed.append(payload);
+  framed.push_back('\n');
+  const auto span = std::as_bytes(std::span<const char>(framed.data(), framed.size()));
+  return net::write_all_raw_fd(fd, span, timeout_ms) == net::StreamIoStatus::kOk;
+}
+
+[[nodiscard]] std::string make_error_response(policy::ControlPlaneErrorCode code,
+                                              std::string_view message,
+                                              std::uint64_t active_rev = 0) {
+  std::string out;
+  out.reserve(160 + message.size());
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":false,\"error_code\":");
+  json_append_escaped(out, policy::control_plane_error_label(code));
+  out.append(",\"error_message\":");
+  json_append_escaped(out, message);
+  out.append(",\"active_rev\":");
+  out.append(std::to_string(active_rev));
+  out.push_back('}');
+  return out;
+}
+
+[[nodiscard]] policy::ControlPlaneErrorCode classify_policy_error(
+    std::string_view err_msg) noexcept {
+  if (err_msg.find("unknown upstream") != std::string_view::npos ||
+      err_msg.find("default_upstream") != std::string_view::npos ||
+      err_msg.find("reference") != std::string_view::npos) {
+    return policy::ControlPlaneErrorCode::kPolicyReferenceError;
+  }
+  if (err_msg.find("revision_conflict") != std::string_view::npos) {
+    return policy::ControlPlaneErrorCode::kRevisionConflict;
+  }
+  if (err_msg.find("allowed_tiers") != std::string_view::npos ||
+      err_msg.find("trust_tier") != std::string_view::npos ||
+      err_msg.find("confidential_min_tier") != std::string_view::npos ||
+      err_msg.find("port") != std::string_view::npos) {
+    return policy::ControlPlaneErrorCode::kPolicyConstraintViolation;
+  }
+  return policy::ControlPlaneErrorCode::kPolicySyntaxError;
+}
+
+[[nodiscard]] policy::AgentId parse_agent_name(std::string_view name) noexcept {
+  std::string lower;
+  lower.reserve(name.size());
+  for (unsigned char c : name) {
+    lower.push_back(static_cast<char>(std::tolower(c)));
+  }
+  if (lower == "zcode") {
+    return policy::AgentId::kZCode;
+  }
+  if (lower == "claude" || lower == "claude_code" || lower == "claudecode") {
+    return policy::AgentId::kClaudeCode;
+  }
+  if (lower == "codex" || lower == "codex_cli") {
+    return policy::AgentId::kCodexCli;
+  }
+  if (lower == "gemini" || lower == "gemini_cli") {
+    return policy::AgentId::kGeminiCli;
+  }
+  return policy::AgentId::kUnknown;
+}
+
+[[nodiscard]] std::vector<policy::FieldPermissionDescriptor>
+build_personal_field_permissions() {
+  return {
+      {"listen.port", policy::FieldPermissionLevel::kEditable, "1..65535 (loopback only)", "", ""},
+      {"no_cross_tier_failover", policy::FieldPermissionLevel::kEditable, "boolean (recommended true)", "", ""},
+      {"audit_only", policy::FieldPermissionLevel::kEditable, "boolean", "", ""},
+      {"upstreams", policy::FieldPermissionLevel::kEditable, "4-tier trust_tier pool", "", ""},
+      {"routes", policy::FieldPermissionLevel::kEditable, "agent route bindings", "", ""},
+  };
+}
+
+void append_field_permissions_json(
+    std::string& out,
+    const std::vector<policy::FieldPermissionDescriptor>& perms) {
+  out.push_back('[');
+  for (std::size_t i = 0; i < perms.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    const auto& p = perms[i];
+    out.append("{\"field_path\":");
+    json_append_escaped(out, p.field_path);
+    out.append(",\"level\":");
+    json_append_escaped(out, policy::field_permission_label(p.level));
+    out.append(",\"constraint_summary\":");
+    json_append_escaped(out, p.constraint_summary);
+    out.append(",\"locked_by\":");
+    json_append_escaped(out, p.locked_by);
+    out.append(",\"reason\":");
+    json_append_escaped(out, p.reason);
+    out.push_back('}');
+  }
+  out.push_back(']');
+}
+
+struct SingleProbeOutcome {
+  bool connected{false};
+  std::uint16_t http_status{0};
+  std::string detail;
+};
+
+[[nodiscard]] SingleProbeOutcome execute_zero_token_http_probe(
+    net::UpstreamPool& pool,
+    const policy::UpstreamEndpointPolicy& upstream,
+    std::string_view probe_path,
+    int timeout_ms) {
+  SingleProbeOutcome res;
+  net::UpstreamTargetSpec spec;
+  spec.host = upstream.host;
+  spec.port = upstream.port;
+  spec.use_tls = upstream.tls;
+  spec.verify_peer_cert = true;
+
+  auto acq = pool.acquire(spec, timeout_ms);
+  if (!acq.conn.valid()) {
+    res.detail = acq.error_reason.empty() ? "upstream dial failed" : acq.error_reason;
+    return res;
+  }
+
+  std::string req;
+  req.reserve(256);
+  req.append("GET ");
+  req.append(probe_path);
+  req.append(" HTTP/1.1\r\nHost: ");
+  req.append(upstream.host);
+  req.push_back(':');
+  req.append(std::to_string(upstream.port));
+  req.append("\r\nUser-Agent: lexweird-probe/0.1\r\nAccept: application/json\r\nConnection: close\r\n");
+  if (!upstream.upstream_bearer_token.empty()) {
+    req.append("Authorization: Bearer ");
+    req.append(upstream.upstream_bearer_token);
+    req.append("\r\n");
+  }
+  req.append("\r\n");
+
+  const auto req_bytes = std::as_bytes(std::span<const char>(req.data(), req.size()));
+  const auto wst = acq.conn.write_all(req_bytes, timeout_ms);
+  if (wst != net::StreamIoStatus::kOk) {
+    res.detail = "failed sending lightweight probe request";
+    return res;
+  }
+
+  net::HttpResponseStreamParser parser;
+  std::array<std::byte, 4096> buf{};
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+  for (;;) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      res.detail = "probe response timeout";
+      return res;
+    }
+    const int rem_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    const auto rr = acq.conn.read_some(buf, std::max(1, rem_ms));
+    if (rr.bytes_transferred > 0) {
+      if (!parser.feed(std::span<const std::byte>(buf.data(), rr.bytes_transferred))) {
+        res.detail = "malformed HTTP response from upstream probe";
+        return res;
+      }
+      if (parser.headers_complete()) {
+        res.connected = true;
+        res.http_status = parser.status_code();
+        res.detail = std::string("GET ") + std::string(probe_path) +
+                     " -> HTTP " + std::to_string(res.http_status);
+        return res;
+      }
+    }
+    if (rr.status == net::StreamIoStatus::kEof) {
+      if (parser.headers_complete()) {
+        res.connected = true;
+        res.http_status = parser.status_code();
+        res.detail = std::string("GET ") + std::string(probe_path) +
+                     " -> HTTP " + std::to_string(res.http_status);
+        return res;
+      }
+      res.detail = "upstream closed connection before HTTP status headers";
+      return res;
+    }
+    if (rr.status != net::StreamIoStatus::kOk) {
+      res.detail = (rr.status == net::StreamIoStatus::kTimeout)
+                       ? "probe read timeout"
+                       : "upstream peer read error";
+      return res;
+    }
+  }
+}
+
+}  // namespace
+
+std::string resolve_default_control_socket_path() {
+  return (std::filesystem::path(resolve_lexweir_data_dir()) / "ctl.sock").string();
+}
+
+ControlPlaneIpcServer::ControlPlaneIpcServer(
+    ControlPlaneStore& store,
+    policy::RcuGatewayPolicyManager& policy_mgr,
+    net::GatewayServer* gateway_server,
+    policy::RcuGatewayPolicyManager::PostParseBinder policy_binder,
+    net::UpstreamPool::DialCallback probe_dialer)
+    : store_(store),
+      policy_mgr_(policy_mgr),
+      gateway_server_(gateway_server),
+      policy_binder_(std::move(policy_binder)),
+      probe_dialer_(std::move(probe_dialer)) {}
+
+ControlPlaneIpcServer::~ControlPlaneIpcServer() { stop(); }
+
+void ControlPlaneIpcServer::set_peer_uid_resolver_for_test(PeerUidResolver resolver) {
+  std::lock_guard<std::mutex> lock(state_mu_);
+  peer_uid_resolver_ = std::move(resolver);
+}
+
+void ControlPlaneIpcServer::set_sighup_notifier_for_test(SighupNotifier notifier) {
+  std::lock_guard<std::mutex> lock(state_mu_);
+  sighup_notifier_ = std::move(notifier);
+}
+
+bool ControlPlaneIpcServer::start(const ControlPlaneEndpointConfig& config,
+                                  std::string& error_out) {
+  if (running_.load(std::memory_order_acquire)) {
+    error_out = "ControlPlaneIpcServer is already running";
+    return false;
+  }
+
+  config_ = config;
+  if (config_.transport == ControlPlaneTransportKind::kWindowsNamedPipe) {
+    error_out =
+        "Windows Named Pipe transport adapter is reserved for Windows builds; "
+        "use kUnixDomainSocket on POSIX hosts";
+    return false;
+  }
+
+  if (config_.endpoint_path.empty()) {
+    config_.endpoint_path = resolve_default_control_socket_path();
+  }
+  if (!config_.override_expected_uid) {
+    config_.expected_uid = ::geteuid();
+  }
+  if (config_.io_timeout_ms <= 0) {
+    config_.io_timeout_ms = 5000;
+  }
+
+  const std::filesystem::path sock_path(config_.endpoint_path);
+  if (sock_path.has_parent_path() &&
+      !ensure_secure_dir_0700(sock_path.parent_path(), error_out)) {
+    return false;
+  }
+
+  struct sockaddr_un addr {};
+  if (config_.endpoint_path.size() >= sizeof(addr.sun_path)) {
+    error_out = "UDS path exceeds sockaddr_un::sun_path limit: '" +
+                config_.endpoint_path + "'";
+    return false;
+  }
+
+  struct stat existing_st {};
+  if (::lstat(config_.endpoint_path.c_str(), &existing_st) == 0) {
+    if (!S_ISSOCK(existing_st.st_mode)) {
+      error_out = "refusing to remove non-socket file at '" +
+                  config_.endpoint_path + "'";
+      return false;
+    }
+    if (::unlink(config_.endpoint_path.c_str()) != 0) {
+      error_out = "failed unlinking stale socket '" + config_.endpoint_path +
+                  "': " + std::strerror(errno);
+      return false;
+    }
+  }
+
+  const std::string fresh_token = generate_token_hex(32);
+  if (fresh_token.empty()) {
+    error_out = "CSPRNG failed generating IPC session token";
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    session_token_.wipe();
+    session_token_.value = fresh_token;
+  }
+
+  if (!config_.token_file_path.empty()) {
+    if (!write_atomic_0600_file(config_.token_file_path, fresh_token + "\n", error_out)) {
+      return false;
+    }
+  }
+
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) {
+    error_out = std::string("socket(AF_UNIX) failed: ") + std::strerror(errno);
+    return false;
+  }
+  (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+  net::configure_stream_fd_nonblocking_nosigpipe(fd);
+
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, config_.endpoint_path.data(), config_.endpoint_path.size());
+  addr.sun_path[config_.endpoint_path.size()] = '\0';
+
+  if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+    error_out = "bind(AF_UNIX, '" + config_.endpoint_path +
+                "') failed: " + std::strerror(errno);
+    (void)::close(fd);
+    return false;
+  }
+  (void)::chmod(config_.endpoint_path.c_str(), 0600);
+
+  if (::listen(fd, 32) != 0) {
+    error_out = std::string("listen(AF_UNIX) failed: ") + std::strerror(errno);
+    (void)::close(fd);
+    (void)::unlink(config_.endpoint_path.c_str());
+    return false;
+  }
+
+  stop_requested_.store(false, std::memory_order_release);
+  listen_fd_.store(fd, std::memory_order_release);
+  running_.store(true, std::memory_order_release);
+  accept_thread_ = std::thread([this]() { accept_loop(); });
+  return true;
+}
+
+void ControlPlaneIpcServer::stop() noexcept {
+  stop_requested_.store(true, std::memory_order_release);
+  const int fd = listen_fd_.load(std::memory_order_acquire);
+  if (fd >= 0) {
+    (void)::shutdown(fd, SHUT_RDWR);
+  }
+  if (accept_thread_.joinable()) {
+    accept_thread_.join();
+  }
+  const int fd_close = listen_fd_.exchange(-1, std::memory_order_acq_rel);
+  if (fd_close >= 0) {
+    (void)::close(fd_close);
+  }
+  if (!config_.endpoint_path.empty()) {
+    struct stat st {};
+    if (::lstat(config_.endpoint_path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode)) {
+      (void)::unlink(config_.endpoint_path.c_str());
+    }
+  }
+  if (!config_.token_file_path.empty()) {
+    struct stat st {};
+    if (::lstat(config_.token_file_path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+      (void)::unlink(config_.token_file_path.c_str());
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    session_token_.wipe();
+  }
+  running_.store(false, std::memory_order_release);
+}
+
+std::string ControlPlaneIpcServer::endpoint_path() const {
+  return config_.endpoint_path;
+}
+
+std::string ControlPlaneIpcServer::session_token() const {
+  std::lock_guard<std::mutex> lock(state_mu_);
+  return session_token_.value;
+}
+
+bool ControlPlaneIpcServer::verify_session_token(
+    std::string_view candidate) const noexcept {
+  std::lock_guard<std::mutex> lock(state_mu_);
+  if (session_token_.value.empty() ||
+      candidate.size() != session_token_.value.size()) {
+    return false;
+  }
+  return CRYPTO_memcmp(
+             candidate.data(), session_token_.value.data(), candidate.size()) == 0;
+}
+
+void ControlPlaneIpcServer::accept_loop() noexcept {
+  while (!stop_requested_.load(std::memory_order_acquire)) {
+    const int fd = listen_fd_.load(std::memory_order_acquire);
+    if (fd < 0) {
+      break;
+    }
+    struct pollfd pfd {};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    const int pr = ::poll(&pfd, 1, 50);
+    if (pr <= 0) {
+      continue;
+    }
+    for (;;) {
+      const int client_fd = ::accept(fd, nullptr, nullptr);
+      if (client_fd < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      (void)::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+      net::configure_stream_fd_nonblocking_nosigpipe(client_fd);
+      handle_client_fd(client_fd);
+      (void)::close(client_fd);
+    }
+  }
+}
+
+void ControlPlaneIpcServer::handle_client_fd(int client_fd) noexcept {
+  uid_t peer_uid = static_cast<uid_t>(-1);
+  bool resolved = false;
+  {
+    PeerUidResolver custom;
+    {
+      std::lock_guard<std::mutex> lock(state_mu_);
+      custom = peer_uid_resolver_;
+    }
+    if (custom) {
+      resolved = custom(client_fd, peer_uid);
+    } else {
+      resolved = os_resolve_peer_uid(client_fd, peer_uid);
+    }
+  }
+
+  const bool uid_ok = resolved && (peer_uid == config_.expected_uid);
+
+  std::string raw_line;
+  if (!read_line_with_timeout(client_fd, config_.io_timeout_ms, raw_line)) {
+    return;
+  }
+
+  const std::string reply = dispatch_json_request(raw_line, uid_ok, peer_uid);
+  (void)write_frame_with_timeout(client_fd, reply, config_.io_timeout_ms);
+}
+
+std::string ControlPlaneIpcServer::dispatch_json_request(std::string_view raw_json,
+                                                         bool peer_uid_authorized,
+                                                         uid_t /*peer_uid*/) {
+  const std::uint64_t current_rev = policy_mgr_.rev();
+
+  if (!peer_uid_authorized) {
+    return make_error_response(
+        policy::ControlPlaneErrorCode::kUnauthorized,
+        "UDS peer UID does not match daemon owner UID",
+        current_rev);
+  }
+
+  simdjson::dom::parser parser;
+  simdjson::dom::element root;
+  if (parser.parse(raw_json).get(root) != simdjson::SUCCESS || !root.is_object()) {
+    return make_error_response(
+        policy::ControlPlaneErrorCode::kInvalidRequest,
+        "IPC request must be a valid JSON object",
+        current_rev);
+  }
+
+  simdjson::dom::object obj = root.get_object().value();
+
+  std::string_view token_sv;
+  if (obj["token"].get_string().get(token_sv) != simdjson::SUCCESS ||
+      !verify_session_token(token_sv)) {
+    return make_error_response(
+        policy::ControlPlaneErrorCode::kUnauthorized,
+        "missing or invalid IPC session token",
+        current_rev);
+  }
+
+  std::string_view op_sv;
+  if (obj["op"].get_string().get(op_sv) != simdjson::SUCCESS) {
+    return make_error_response(
+        policy::ControlPlaneErrorCode::kInvalidRequest,
+        "missing required string field 'op'",
+        current_rev);
+  }
+
+  if (op_sv == "status_query") {
+    bool include_upstreams = true;
+    bool include_field_perms = false;
+    (void)obj["include_upstreams"].get_bool().get(include_upstreams);
+    (void)obj["include_field_permissions"].get_bool().get(include_field_perms);
+    return handle_status_query(include_upstreams, include_field_perms);
+  }
+
+  if (op_sv == "validate_draft") {
+    std::string_view yaml_sv;
+    if (obj["yaml_text"].get_string().get(yaml_sv) != simdjson::SUCCESS) {
+      return make_error_response(
+          policy::ControlPlaneErrorCode::kInvalidRequest,
+          "validate_draft requires string field 'yaml_text'",
+          current_rev);
+    }
+    return handle_validate_draft(yaml_sv);
+  }
+
+  if (op_sv == "publish_policy") {
+    std::string_view yaml_sv;
+    if (obj["yaml_text"].get_string().get(yaml_sv) != simdjson::SUCCESS) {
+      return make_error_response(
+          policy::ControlPlaneErrorCode::kInvalidRequest,
+          "publish_policy requires string field 'yaml_text'",
+          current_rev);
+    }
+    std::uint64_t expected_rev = 0;
+    (void)obj["expected_rev"].get_uint64().get(expected_rev);
+    return handle_publish_policy(yaml_sv, expected_rev);
+  }
+
+  if (op_sv == "set_kill_switch") {
+    bool active = false;
+    if (obj["active"].get_bool().get(active) != simdjson::SUCCESS) {
+      return make_error_response(
+          policy::ControlPlaneErrorCode::kInvalidRequest,
+          "set_kill_switch requires boolean field 'active'",
+          current_rev);
+    }
+    std::string_view reason_sv;
+    (void)obj["reason"].get_string().get(reason_sv);
+    return handle_set_kill_switch(active, reason_sv);
+  }
+
+  if (op_sv == "probe_upstream") {
+    std::string_view upstream_sv;
+    (void)obj["upstream_id"].get_string().get(upstream_sv);
+    std::uint64_t timeout_u64 = 2000;
+    (void)obj["timeout_ms"].get_uint64().get(timeout_u64);
+    const std::uint32_t timeout_ms =
+        static_cast<std::uint32_t>(std::clamp<std::uint64_t>(timeout_u64, 100, 15000));
+    return handle_probe_upstream(upstream_sv, timeout_ms);
+  }
+
+  if (op_sv == "list_field_permissions") {
+    return handle_list_field_permissions();
+  }
+
+  if (op_sv == "put_credential") {
+    std::string_view id_sv;
+    std::string_view kind_sv;
+    std::string_view secret_sv;
+    if (obj["id"].get_string().get(id_sv) != simdjson::SUCCESS ||
+        obj["kind"].get_string().get(kind_sv) != simdjson::SUCCESS ||
+        obj["secret"].get_string().get(secret_sv) != simdjson::SUCCESS) {
+      return make_error_response(
+          policy::ControlPlaneErrorCode::kInvalidRequest,
+          "put_credential requires string fields 'id', 'kind', and 'secret'",
+          current_rev);
+    }
+    return handle_put_credential(id_sv, kind_sv, secret_sv);
+  }
+
+  if (op_sv == "list_credentials") {
+    return handle_list_credentials();
+  }
+
+  if (op_sv == "delete_credential") {
+    std::string_view id_sv;
+    if (obj["id"].get_string().get(id_sv) != simdjson::SUCCESS) {
+      return make_error_response(
+          policy::ControlPlaneErrorCode::kInvalidRequest,
+          "delete_credential requires string field 'id'",
+          current_rev);
+    }
+    return handle_delete_credential(id_sv);
+  }
+
+  if (op_sv == "agent_hosting_preview" || op_sv == "agent_hosting_apply" ||
+      op_sv == "agent_hosting_status" || op_sv == "agent_hosting_restore") {
+    std::string_view agent_sv;
+    if (obj["agent"].get_string().get(agent_sv) != simdjson::SUCCESS) {
+      return make_error_response(
+          policy::ControlPlaneErrorCode::kInvalidRequest,
+          "agent hosting operation requires string field 'agent'",
+          current_rev);
+    }
+    std::string_view target_override_sv;
+    (void)obj["target_path"].get_string().get(target_override_sv);
+    bool force_drift = false;
+    (void)obj["force_overwrite_drift"].get_bool().get(force_drift);
+    return handle_agent_hosting(op_sv, agent_sv, target_override_sv, force_drift);
+  }
+
+  return make_error_response(
+      policy::ControlPlaneErrorCode::kInvalidRequest,
+      "unknown ControlPlane op",
+      current_rev);
+}
+
+std::string ControlPlaneIpcServer::handle_status_query(
+    bool include_upstreams,
+    bool include_field_permissions) {
+  const auto snap = policy_mgr_.active();
+  const net::GatewayMetricsSnapshot m =
+      (gateway_server_ != nullptr) ? gateway_server_->metrics_snapshot()
+                                    : net::GatewayMetricsSnapshot{};
+  const bool gw_running =
+      (gateway_server_ != nullptr) && gateway_server_->is_running();
+  const bool kill_active =
+      (gateway_server_ != nullptr) && gateway_server_->is_kill_switch_active();
+  const std::uint16_t bound_port =
+      (gateway_server_ != nullptr && gateway_server_->bound_port() != 0)
+          ? gateway_server_->bound_port()
+          : (snap ? snap->listen_port : 0);
+  const std::string listen_host = snap ? snap->listen_host : "127.0.0.1";
+
+  std::string out;
+  out.reserve(512);
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":true,\"error_code\":\"ok\",\"error_message\":\"\"");
+  out.append(",\"gateway_running\":");
+  out.append(gw_running ? "true" : "false");
+  out.append(",\"kill_switch_active\":");
+  out.append(kill_active ? "true" : "false");
+  out.append(",\"audit_only\":");
+  out.append((snap && snap->audit_only) ? "true" : "false");
+  out.append(",\"no_cross_tier_failover\":");
+  out.append((snap && snap->no_cross_tier_failover) ? "true" : "false");
+  out.append(",\"active_rev\":");
+  out.append(std::to_string(policy_mgr_.rev()));
+  out.append(",\"listen_host\":");
+  json_append_escaped(out, listen_host);
+  out.append(",\"listen_port\":");
+  out.append(std::to_string(bound_port));
+  out.append(",\"total_requests\":");
+  out.append(std::to_string(m.total_requests));
+  out.append(",\"policy_blocked_requests\":");
+  out.append(std::to_string(m.policy_blocked_requests));
+  out.append(",\"policy_audited_requests\":");
+  out.append(std::to_string(m.policy_audited_requests));
+  out.append(",\"kill_switch_rejected_requests\":");
+  out.append(std::to_string(m.kill_switch_rejected_requests));
+
+  out.append(",\"upstreams\":[");
+  if (include_upstreams && snap != nullptr) {
+    const std::int64_t now_ms = net::GatewayServer::current_steady_ms();
+    for (std::size_t i = 0; i < snap->upstreams.size(); ++i) {
+      if (i > 0) {
+        out.push_back(',');
+      }
+      const auto& up = snap->upstreams[i];
+      const std::int64_t until_ms =
+          (gateway_server_ != nullptr)
+              ? gateway_server_->upstream_cooldown_until_ms(up.id)
+              : 0;
+      const bool in_cd = until_ms > now_ms;
+      const std::int64_t rem_ms = in_cd ? (until_ms - now_ms) : 0;
+
+      out.append("{\"id\":");
+      json_append_escaped(out, up.id);
+      out.append(",\"trust_tier\":");
+      json_append_escaped(out, policy::trust_tier_label(up.trust_tier));
+      out.append(",\"weight\":");
+      out.append(std::to_string(up.weight));
+      out.append(",\"cooldown_sec\":");
+      out.append(std::to_string(up.cooldown_sec));
+      out.append(",\"in_cooldown\":");
+      out.append(in_cd ? "true" : "false");
+      out.append(",\"cooldown_remaining_ms\":");
+      out.append(std::to_string(rem_ms));
+      out.push_back('}');
+    }
+  }
+  out.push_back(']');
+
+  out.append(",\"field_permissions\":");
+  if (include_field_permissions) {
+    append_field_permissions_json(out, build_personal_field_permissions());
+  } else {
+    out.append("[]");
+  }
+  out.push_back('}');
+  return out;
+}
+
+std::string ControlPlaneIpcServer::handle_validate_draft(std::string_view yaml_text) {
+  const auto res = policy_mgr_.validate_yaml_draft(yaml_text);
+  const std::uint64_t active_rev = policy_mgr_.rev();
+
+  std::string out;
+  out.reserve(256);
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":");
+  out.append(res.ok ? "true" : "false");
+  out.append(",\"error_code\":");
+  json_append_escaped(
+      out,
+      policy::control_plane_error_label(
+          res.ok ? policy::ControlPlaneErrorCode::kOk
+                 : classify_policy_error(res.error_message)));
+  out.append(",\"error_line\":");
+  out.append(std::to_string(res.error_line));
+  out.append(",\"error_message\":");
+  json_append_escaped(out, res.error_message);
+  out.append(",\"active_rev\":");
+  out.append(std::to_string(active_rev));
+  out.push_back('}');
+  return out;
+}
+
+std::string ControlPlaneIpcServer::handle_publish_policy(
+    std::string_view yaml_text,
+    std::uint64_t expected_rev) {
+  const std::uint64_t prev_rev = policy_mgr_.rev();
+
+  // 1. Validate draft first without mutating live RCU snapshot or disk.
+  const auto dry = policy_mgr_.validate_yaml_draft(yaml_text);
+  if (!dry.ok) {
+    std::string out;
+    out.reserve(256);
+    out.append("{\"protocol_version\":");
+    out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+    out.append(",\"ok\":false,\"error_code\":");
+    json_append_escaped(
+        out, policy::control_plane_error_label(classify_policy_error(dry.error_message)));
+    out.append(",\"error_line\":");
+    out.append(std::to_string(dry.error_line));
+    out.append(",\"error_message\":");
+    json_append_escaped(out, dry.error_message);
+    out.append(",\"previous_rev\":");
+    out.append(std::to_string(prev_rev));
+    out.append(",\"published_rev\":");
+    out.append(std::to_string(prev_rev));
+    out.push_back('}');
+    return out;
+  }
+
+  // 2. Atomically switch RCU snapshot via optimistic CAS.
+  const auto rel =
+      policy_mgr_.reload_from_yaml_cas(yaml_text, expected_rev, policy_binder_);
+  if (!rel.ok) {
+    const auto code = classify_policy_error(rel.error_message);
+    std::string out;
+    out.reserve(256);
+    out.append("{\"protocol_version\":");
+    out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+    out.append(",\"ok\":false,\"error_code\":");
+    json_append_escaped(out, policy::control_plane_error_label(code));
+    out.append(",\"error_line\":");
+    out.append(std::to_string(rel.error_line));
+    out.append(",\"error_message\":");
+    json_append_escaped(out, rel.error_message);
+    out.append(",\"previous_rev\":");
+    out.append(std::to_string(prev_rev));
+    out.append(",\"published_rev\":");
+    out.append(std::to_string(policy_mgr_.rev()));
+    out.push_back('}');
+    return out;
+  }
+
+  const std::uint64_t published_rev = rel.policy->rev();
+
+  // 3. Persist immutable compiled snapshot to RocksDB cf_config.
+  std::string store_err;
+  if (!store_.save_active_policy(yaml_text, published_rev, store_err)) {
+    return make_error_response(
+        policy::ControlPlaneErrorCode::kInternalError, store_err, published_rev);
+  }
+
+  // 4. Write atomic immutable policy.yaml snapshot file when configured.
+  if (!config_.policy_snapshot_path.empty()) {
+    std::string file_err;
+    if (!write_atomic_0600_file(config_.policy_snapshot_path, yaml_text, file_err)) {
+      return make_error_response(
+          policy::ControlPlaneErrorCode::kInternalError, file_err, published_rev);
+    }
+  }
+
+  // 5. Deliver SIGHUP to target gateway PID (or test hook) for external RCU switch.
+  bool sighup_sent = false;
+  if (config_.target_gateway_pid > 0) {
+    SighupNotifier custom_sighup;
+    {
+      std::lock_guard<std::mutex> lock(state_mu_);
+      custom_sighup = sighup_notifier_;
+    }
+    std::string hup_err;
+    if (custom_sighup) {
+      if (!custom_sighup(config_.target_gateway_pid, hup_err)) {
+        return make_error_response(
+            policy::ControlPlaneErrorCode::kInternalError, hup_err, published_rev);
+      }
+      sighup_sent = true;
+    } else {
+      if (::kill(config_.target_gateway_pid, SIGHUP) != 0) {
+        return make_error_response(
+            policy::ControlPlaneErrorCode::kInternalError,
+            std::string("failed delivering SIGHUP to gateway pid: ") + std::strerror(errno),
+            published_rev);
+      }
+      sighup_sent = true;
+    }
+  }
+
+  std::string out;
+  out.reserve(256);
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":true,\"error_code\":\"ok\",\"error_line\":0,\"error_message\":\"\"");
+  out.append(",\"previous_rev\":");
+  out.append(std::to_string(prev_rev));
+  out.append(",\"published_rev\":");
+  out.append(std::to_string(published_rev));
+  out.append(",\"sighup_sent\":");
+  out.append(sighup_sent ? "true" : "false");
+  out.push_back('}');
+  return out;
+}
+
+std::string ControlPlaneIpcServer::handle_set_kill_switch(bool active,
+                                                          std::string_view /*reason*/) {
+  const std::uint64_t rev = policy_mgr_.rev();
+  if (gateway_server_ == nullptr) {
+    return make_error_response(
+        policy::ControlPlaneErrorCode::kInternalError,
+        "no in-process GatewayServer attached for Kill Switch control",
+        rev);
+  }
+  const bool prev = gateway_server_->is_kill_switch_active();
+  gateway_server_->set_kill_switch(active);
+
+  std::string out;
+  out.reserve(192);
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":true,\"error_code\":\"ok\",\"error_message\":\"\"");
+  out.append(",\"previous_active\":");
+  out.append(prev ? "true" : "false");
+  out.append(",\"active\":");
+  out.append(active ? "true" : "false");
+  out.append(",\"active_rev\":");
+  out.append(std::to_string(rev));
+  out.push_back('}');
+  return out;
+}
+
+std::string ControlPlaneIpcServer::handle_probe_upstream(
+    std::string_view upstream_id,
+    std::uint32_t timeout_ms) {
+  const std::uint64_t rev = policy_mgr_.rev();
+  const auto t0 = std::chrono::steady_clock::now();
+
+  if (upstream_id.empty()) {
+    const bool alive = (gateway_server_ == nullptr) || gateway_server_->is_running();
+    std::string out;
+    out.reserve(192);
+    out.append("{\"protocol_version\":");
+    out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+    out.append(",\"ok\":true,\"error_code\":\"ok\",\"reachable\":");
+    out.append(alive ? "true" : "false");
+    out.append(",\"latency_ms\":0,\"http_status\":");
+    out.append(alive ? "200" : "503");
+    out.append(",\"active_rev\":");
+    out.append(std::to_string(rev));
+    out.append(",\"detail\":\"local control-plane liveness (zero inference tokens)\"}");
+    return out;
+  }
+
+  const auto snap = policy_mgr_.active();
+  const auto* up = snap ? snap->find_upstream_by_id(upstream_id) : nullptr;
+  if (up == nullptr) {
+    return make_error_response(
+        policy::ControlPlaneErrorCode::kUpstreamNotFound,
+        "upstream id not found in active policy",
+        rev);
+  }
+
+  net::UpstreamPool probe_pool(probe_dialer_, 0);
+  SingleProbeOutcome outcome;
+
+  if (up->trust_tier == policy::UpstreamTrustTier::kWebSessionSidecar) {
+    // Lightweight Web Session liveness probe: GET /readyz (zero inference tokens).
+    outcome = execute_zero_token_http_probe(
+        probe_pool, *up, "/readyz", static_cast<int>(timeout_ms));
+    if (outcome.connected && outcome.http_status == 404) {
+      const std::string models_path =
+          up->base_path_prefix.empty() ? "/v1/models" : (up->base_path_prefix + "/models");
+      outcome = execute_zero_token_http_probe(
+          probe_pool, *up, models_path, static_cast<int>(timeout_ms));
+    }
+  } else {
+    const std::string models_path =
+        up->base_path_prefix.empty() ? "/v1/models" : (up->base_path_prefix + "/models");
+    outcome = execute_zero_token_http_probe(
+        probe_pool, *up, models_path, static_cast<int>(timeout_ms));
+  }
+
+  const auto elapsed_ms = static_cast<std::uint32_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - t0)
+          .count());
+  const bool reachable =
+      outcome.connected && outcome.http_status >= 200 && outcome.http_status < 400;
+
+  std::string out;
+  out.reserve(256);
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":");
+  out.append(outcome.connected ? "true" : "false");
+  out.append(",\"error_code\":");
+  json_append_escaped(
+      out,
+      policy::control_plane_error_label(
+          outcome.connected ? policy::ControlPlaneErrorCode::kOk
+                            : policy::ControlPlaneErrorCode::kProbeFailed));
+  out.append(",\"reachable\":");
+  out.append(reachable ? "true" : "false");
+  out.append(",\"latency_ms\":");
+  out.append(std::to_string(elapsed_ms));
+  out.append(",\"http_status\":");
+  out.append(std::to_string(outcome.http_status));
+  out.append(",\"active_rev\":");
+  out.append(std::to_string(rev));
+  out.append(",\"detail\":");
+  json_append_escaped(out, outcome.detail);
+  out.push_back('}');
+  return out;
+}
+
+std::string ControlPlaneIpcServer::handle_list_field_permissions() {
+  std::string out;
+  out.reserve(512);
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":true,\"error_code\":\"ok\",\"active_rev\":");
+  out.append(std::to_string(policy_mgr_.rev()));
+  out.append(",\"field_permissions\":");
+  append_field_permissions_json(out, build_personal_field_permissions());
+  out.push_back('}');
+  return out;
+}
+
+std::string ControlPlaneIpcServer::handle_put_credential(std::string_view id,
+                                                         std::string_view kind,
+                                                         std::string_view secret) {
+  CredentialMetadata meta;
+  std::string err;
+  if (!store_.put_credential(id, kind, secret, meta, err)) {
+    return make_error_response(
+        policy::ControlPlaneErrorCode::kInvalidRequest, err, policy_mgr_.rev());
+  }
+
+  // Write-only contract: response returns ONLY masked tail preview, never plaintext.
+  std::string out;
+  out.reserve(256);
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":true,\"error_code\":\"ok\",\"credential\":{\"id\":");
+  json_append_escaped(out, meta.id);
+  out.append(",\"kind\":");
+  json_append_escaped(out, meta.kind);
+  out.append(",\"masked_preview\":");
+  json_append_escaped(out, meta.masked_preview);
+  out.append(",\"updated_at_ms\":");
+  out.append(std::to_string(meta.updated_at_ms));
+  out.append("}}");
+  return out;
+}
+
+std::string ControlPlaneIpcServer::handle_list_credentials() {
+  std::string err;
+  const auto creds = store_.list_credentials(err);
+  if (!err.empty()) {
+    return make_error_response(
+        policy::ControlPlaneErrorCode::kInternalError, err, policy_mgr_.rev());
+  }
+
+  std::string out;
+  out.reserve(256);
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":true,\"error_code\":\"ok\",\"credentials\":[");
+  for (std::size_t i = 0; i < creds.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    out.append("{\"id\":");
+    json_append_escaped(out, creds[i].id);
+    out.append(",\"kind\":");
+    json_append_escaped(out, creds[i].kind);
+    out.append(",\"masked_preview\":");
+    json_append_escaped(out, creds[i].masked_preview);
+    out.append(",\"updated_at_ms\":");
+    out.append(std::to_string(creds[i].updated_at_ms));
+    out.push_back('}');
+  }
+  out.append("]}");
+  return out;
+}
+
+std::string ControlPlaneIpcServer::handle_delete_credential(std::string_view id) {
+  bool existed = false;
+  std::string err;
+  if (!store_.delete_credential(id, existed, err)) {
+    return make_error_response(
+        policy::ControlPlaneErrorCode::kInvalidRequest, err, policy_mgr_.rev());
+  }
+  std::string out;
+  out.reserve(128);
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":true,\"error_code\":\"ok\",\"deleted\":");
+  out.append(existed ? "true" : "false");
+  out.push_back('}');
+  return out;
+}
+
+std::string ControlPlaneIpcServer::handle_agent_hosting(
+    std::string_view op,
+    std::string_view agent_name,
+    std::string_view target_path_override,
+    bool force_overwrite_drift) {
+  const policy::AgentId agent = parse_agent_name(agent_name);
+  if (agent == policy::AgentId::kUnknown) {
+    return make_error_response(
+        policy::ControlPlaneErrorCode::kInvalidRequest,
+        "unknown agent name (expected zcode, claude, codex, or gemini)",
+        policy_mgr_.rev());
+  }
+
+  AgentHostingOptions opts;
+  opts.home_dir_override = config_.agent_home_dir_override;
+  opts.target_path_override.assign(target_path_override);
+  opts.force_overwrite_drift = force_overwrite_drift;
+
+  const auto snap = policy_mgr_.active();
+  const std::string listen_host = snap ? snap->listen_host : "127.0.0.1";
+  const std::uint16_t listen_port =
+      (gateway_server_ != nullptr && gateway_server_->bound_port() != 0)
+          ? gateway_server_->bound_port()
+          : (snap ? snap->listen_port : 3425);
+
+  if (op == "agent_hosting_preview") {
+    const auto prev = preview_agent_hosting(agent, listen_host, listen_port, opts);
+    if (!prev.ok) {
+      return make_error_response(
+          policy::ControlPlaneErrorCode::kInternalError,
+          prev.error_message,
+          policy_mgr_.rev());
+    }
+    std::string out;
+    out.reserve(512 + prev.unified_diff.size());
+    out.append("{\"protocol_version\":");
+    out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+    out.append(",\"ok\":true,\"error_code\":\"ok\",\"agent\":");
+    json_append_escaped(out, policy::agent_id_label(agent));
+    out.append(",\"target_path\":");
+    json_append_escaped(out, prev.target_path);
+    out.append(",\"file_existed\":");
+    out.append(prev.file_existed ? "true" : "false");
+    out.append(",\"original_sha256\":");
+    json_append_escaped(out, prev.original_sha256);
+    out.append(",\"proposed_sha256\":");
+    json_append_escaped(out, prev.proposed_sha256);
+    out.append(",\"unified_diff\":");
+    json_append_escaped(out, prev.unified_diff);
+    out.push_back('}');
+    return out;
+  }
+
+  if (op == "agent_hosting_apply") {
+    const auto applied =
+        apply_agent_hosting(store_, agent, listen_host, listen_port, opts);
+    if (!applied.ok) {
+      return make_error_response(
+          applied.state == AgentHostingState::kDrift
+              ? policy::ControlPlaneErrorCode::kRevisionConflict
+              : policy::ControlPlaneErrorCode::kInternalError,
+          applied.error_message,
+          policy_mgr_.rev());
+    }
+    std::string out;
+    out.reserve(512 + applied.unified_diff.size());
+    out.append("{\"protocol_version\":");
+    out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+    out.append(",\"ok\":true,\"error_code\":\"ok\",\"agent\":");
+    json_append_escaped(out, policy::agent_id_label(agent));
+    out.append(",\"state\":");
+    json_append_escaped(out, agent_hosting_state_label(applied.state));
+    out.append(",\"target_path\":");
+    json_append_escaped(out, applied.target_path);
+    out.append(",\"original_sha256\":");
+    json_append_escaped(out, applied.original_sha256);
+    out.append(",\"managed_sha256\":");
+    json_append_escaped(out, applied.managed_sha256);
+    out.append(",\"unified_diff\":");
+    json_append_escaped(out, applied.unified_diff);
+    out.push_back('}');
+    return out;
+  }
+
+  if (op == "agent_hosting_status") {
+    const auto st = inspect_agent_hosting_status(store_, agent, opts);
+    if (!st.ok) {
+      return make_error_response(
+          policy::ControlPlaneErrorCode::kInternalError,
+          st.error_message,
+          policy_mgr_.rev());
+    }
+    std::string out;
+    out.reserve(384);
+    out.append("{\"protocol_version\":");
+    out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+    out.append(",\"ok\":true,\"error_code\":\"ok\",\"agent\":");
+    json_append_escaped(out, policy::agent_id_label(agent));
+    out.append(",\"state\":");
+    json_append_escaped(out, agent_hosting_state_label(st.state));
+    out.append(",\"target_path\":");
+    json_append_escaped(out, st.target_path);
+    out.append(",\"file_exists\":");
+    out.append(st.file_exists ? "true" : "false");
+    out.append(",\"original_sha256\":");
+    json_append_escaped(out, st.original_sha256);
+    out.append(",\"managed_sha256\":");
+    json_append_escaped(out, st.managed_sha256);
+    out.append(",\"current_sha256\":");
+    json_append_escaped(out, st.current_sha256);
+    out.push_back('}');
+    return out;
+  }
+
+  // agent_hosting_restore
+  const auto restored = restore_agent_hosting(store_, agent, opts);
+  if (!restored.ok) {
+    return make_error_response(
+        policy::ControlPlaneErrorCode::kInternalError,
+        restored.error_message,
+        policy_mgr_.rev());
+  }
+  std::string out;
+  out.reserve(384);
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":true,\"error_code\":\"ok\",\"agent\":");
+  json_append_escaped(out, policy::agent_id_label(agent));
+  out.append(",\"target_path\":");
+  json_append_escaped(out, restored.target_path);
+  out.append(",\"restored_file_existed\":");
+  out.append(restored.restored_file_existed ? "true" : "false");
+  out.append(",\"expected_original_sha256\":");
+  json_append_escaped(out, restored.expected_original_sha256);
+  out.append(",\"restored_sha256\":");
+  json_append_escaped(out, restored.restored_sha256);
+  out.push_back('}');
+  return out;
+}
+
+ControlPlaneIpcClient::ControlPlaneIpcClient(std::string socket_path,
+                                             std::string session_token,
+                                             int timeout_ms)
+    : socket_path_(std::move(socket_path)),
+      session_token_(std::move(session_token)),
+      timeout_ms_(timeout_ms > 0 ? timeout_ms : 5000) {}
+
+bool ControlPlaneIpcClient::send_json(std::string_view request_json,
+                                      std::string& response_json_out,
+                                      std::string& error_out) const {
+  struct sockaddr_un addr {};
+  if (socket_path_.empty() || socket_path_.size() >= sizeof(addr.sun_path)) {
+    error_out = "invalid UDS socket path";
+    return false;
+  }
+
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) {
+    error_out = std::string("socket(AF_UNIX) failed: ") + std::strerror(errno);
+    return false;
+  }
+  (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, socket_path_.data(), socket_path_.size());
+  addr.sun_path[socket_path_.size()] = '\0';
+
+  if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+    error_out = "connect(AF_UNIX, '" + socket_path_ +
+                "') failed: " + std::strerror(errno);
+    (void)::close(fd);
+    return false;
+  }
+  net::configure_stream_fd_nonblocking_nosigpipe(fd);
+
+  std::string wire_payload(request_json);
+  // Convenience: if caller provided a session token on the client and did not
+  // manually embed `"token"` in the JSON object, inject it cleanly.
+  if (!session_token_.empty() && wire_payload.find("\"token\"") == std::string::npos &&
+      !wire_payload.empty() && wire_payload.front() == '{') {
+    std::string injected = "{\"token\":";
+    json_append_escaped(injected, session_token_);
+    if (wire_payload.size() > 2) {
+      injected.push_back(',');
+    }
+    injected.append(wire_payload.substr(1));
+    wire_payload = std::move(injected);
+  }
+
+  if (!write_frame_with_timeout(fd, wire_payload, timeout_ms_)) {
+    error_out = "failed writing IPC request to UDS socket";
+    (void)::close(fd);
+    return false;
+  }
+
+  if (!read_line_with_timeout(fd, timeout_ms_, response_json_out)) {
+    error_out = "failed reading IPC response from UDS socket";
+    (void)::close(fd);
+    return false;
+  }
+  (void)::close(fd);
+  return true;
+}
+
+}  // namespace lexweir::cli

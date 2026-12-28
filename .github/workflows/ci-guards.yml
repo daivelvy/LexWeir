@@ -35,7 +35,8 @@ jobs:
             pkg-config \
             libssl-dev \
             libllhttp-dev \
-            libsimdjson-dev
+            libsimdjson-dev \
+            librocksdb-dev
 
       - name: Install guard & subsystem test dependencies (macOS)
         if: runner.os == 'macOS'
@@ -43,7 +44,7 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: 1
           HOMEBREW_NO_INSTALL_CLEANUP: 1
         run: |
-          for pkg in llhttp simdjson openssl@3; do
+          for pkg in llhttp simdjson openssl@3 rocksdb; do
             brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
           done
 
@@ -70,3 +71,15 @@ jobs:
             exit 1
           fi
           ctest --test-dir build-guards --output-on-failure
+
+      - name: Verify Optional Personal Control Plane Build (LEXWEIR_ENABLE_CONTROL_PLANE=ON)
+        run: |
+          cmake -S . -B build-control-plane -DLEXWEIR_GUARDS_ONLY=ON -DLEXWEIR_ENABLE_CONTROL_PLANE=ON
+          cmake --build build-control-plane --parallel
+          CP_TEST_COUNT="$(ctest --test-dir build-control-plane -N | awk '/Total Tests:/ {print $3}' | tail -n 1)"
+          echo "Discovered Control-Plane CTest suites: ${CP_TEST_COUNT:-0}"
+          if [[ -z "${CP_TEST_COUNT}" || "${CP_TEST_COUNT}" -lt 14 ]]; then
+            echo "ERROR: Expected at least 14 CTest suites with LEXWEIR_ENABLE_CONTROL_PLANE=ON, got '${CP_TEST_COUNT:-0}'." >&2
+            exit 1
+          fi
+          ctest --test-dir build-control-plane --output-on-failure

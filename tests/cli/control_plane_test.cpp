@@ -1,0 +1,808 @@
+#include "cli/agent_hosting.hpp"
+#include "cli/control_plane_ipc.hpp"
+#include "cli/control_plane_store.hpp"
+#include "guard_test_harness.hpp"
+#include "net/gateway_server.hpp"
+#include "policy/policy_loader.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <simdjson.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+struct TempDirGuard {
+  fs::path path;
+
+  explicit TempDirGuard(std::string_view tag) {
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    path = fs::temp_directory_path() /
+           ("lexw_cp_" + std::string(tag) + "_" + std::to_string(::getpid()) + "_" +
+            std::to_string(ts));
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    fs::create_directories(path, ec);
+  }
+
+  ~TempDirGuard() {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+  }
+};
+
+std::string read_file_bytes(const fs::path& p) {
+  std::ifstream ifs(p, std::ios::binary);
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  return oss.str();
+}
+
+void write_file_bytes(const fs::path& p, std::string_view data) {
+  fs::create_directories(p.parent_path());
+  std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+  ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+}
+
+std::string json_escape_str(std::string_view s) {
+  std::string out = "\"";
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':
+        out.append("\\\"");
+        break;
+      case '\\':
+        out.append("\\\\");
+        break;
+      case '\n':
+        out.append("\\n");
+        break;
+      case '\r':
+        out.append("\\r");
+        break;
+      case '\t':
+        out.append("\\t");
+        break;
+      default:
+        out.push_back(static_cast<char>(c));
+        break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+lexweir::cli::ControlPlaneStoreOptions make_test_store_options(const fs::path& dir) {
+  lexweir::cli::ControlPlaneStoreOptions opts;
+  opts.db_dir = (dir / "control-plane.db").string();
+  opts.master_key_mode = lexweir::cli::MasterKeyMode::kInMemoryForTest;
+  for (std::size_t i = 0; i < opts.test_master_key.size(); ++i) {
+    opts.test_master_key[i] = static_cast<std::uint8_t>(0xA0u + i);
+  }
+  opts.traffic_redacted_fifo_max_bytes = 32ULL * 1024ULL * 1024ULL;
+  opts.cache_default_ttl_sec = 60;
+  return opts;
+}
+
+std::string sample_policy_yaml(std::uint16_t sidecar_port, std::uint16_t paid_port) {
+  std::ostringstream oss;
+  oss << "listen:\n"
+      << "  host: 127.0.0.1\n"
+      << "  port: 3425\n"
+      << "  workers: 1\n"
+      << "no_cross_tier_failover: true\n"
+      << "upstreams:\n"
+      << "  - id: local_sidecar\n"
+      << "    host: 127.0.0.1\n"
+      << "    port: " << sidecar_port << "\n"
+      << "    tls: false\n"
+      << "    base_path_prefix: /v1\n"
+      << "    protocol: openai_chat\n"
+      << "    tool_mode: xml_shim\n"
+      << "    trust_tier: web_session_sidecar\n"
+      << "    auth_mode: replace\n"
+      << "  - id: paid_api\n"
+      << "    host: 127.0.0.1\n"
+      << "    port: " << paid_port << "\n"
+      << "    tls: false\n"
+      << "    base_path_prefix: /v1\n"
+      << "    protocol: openai_chat\n"
+      << "    tool_mode: native\n"
+      << "    trust_tier: personal_paid\n"
+      << "    auth_mode: passthrough\n"
+      << "routes:\n"
+      << "  - agent: zcode\n"
+      << "    default_upstream: local_sidecar\n"
+      << "  - agent: claude\n"
+      << "    default_upstream: paid_api\n";
+  return oss.str();
+}
+
+// Minimal loopback HTTP stub for zero-token probe verification.
+class LoopbackProbeStub {
+ public:
+  explicit LoopbackProbeStub(std::uint16_t readyz_status = 200,
+                             std::uint16_t models_status = 200)
+      : readyz_status_(readyz_status), models_status_(models_status) {}
+
+  ~LoopbackProbeStub() { stop(); }
+
+  bool start() {
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd_ < 0) {
+      return false;
+    }
+    int opt = 1;
+    (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(0);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listen_fd_, 8) != 0) {
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+      return false;
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+      return false;
+    }
+    port_ = ntohs(addr.sin_port);
+    stop_.store(false);
+    th_ = std::thread([this]() { run(); });
+    return true;
+  }
+
+  void stop() {
+    stop_.store(true);
+    if (listen_fd_ >= 0) {
+      (void)::shutdown(listen_fd_, SHUT_RDWR);
+    }
+    if (th_.joinable()) {
+      th_.join();
+    }
+    if (listen_fd_ >= 0) {
+      (void)::close(listen_fd_);
+      listen_fd_ = -1;
+    }
+  }
+
+  std::uint16_t port() const noexcept { return port_; }
+  void set_readyz_status(std::uint16_t st) noexcept { readyz_status_.store(st); }
+
+  std::vector<std::string> observed_targets() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return targets_;
+  }
+
+ private:
+  void run() {
+    while (!stop_.load()) {
+      struct pollfd pfd {};
+      pfd.fd = listen_fd_;
+      pfd.events = POLLIN;
+      const int pr = ::poll(&pfd, 1, 50);
+      if (pr <= 0) {
+        continue;
+      }
+      const int cfd = ::accept(listen_fd_, nullptr, nullptr);
+      if (cfd < 0) {
+        if (stop_.load()) {
+          break;
+        }
+        continue;
+      }
+      char buf[2048]{};
+      const ssize_t n = ::recv(cfd, buf, sizeof(buf) - 1, 0);
+      if (n > 0) {
+        std::string req(buf, static_cast<std::size_t>(n));
+        const std::size_t sp1 = req.find(' ');
+        const std::size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
+        std::string target;
+        if (sp1 != std::string::npos && sp2 != std::string::npos) {
+          target = req.substr(sp1 + 1, sp2 - sp1 - 1);
+          std::lock_guard<std::mutex> lk(mu_);
+          targets_.push_back(target);
+        }
+        std::uint16_t code = 404;
+        if (target == "/readyz") {
+          code = readyz_status_.load();
+        } else if (target == "/v1/models") {
+          code = models_status_.load();
+        }
+        std::ostringstream resp;
+        resp << "HTTP/1.1 " << code << " OK\r\nContent-Type: application/json\r\n"
+             << "Content-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+        const std::string r = resp.str();
+        (void)::send(cfd, r.data(), r.size(), 0);
+      }
+      (void)::close(cfd);
+    }
+  }
+
+  int listen_fd_{-1};
+  std::uint16_t port_{0};
+  std::atomic<bool> stop_{false};
+  std::atomic<std::uint16_t> readyz_status_{200};
+  std::atomic<std::uint16_t> models_status_{200};
+  std::thread th_;
+  mutable std::mutex mu_;
+  std::vector<std::string> targets_;
+};
+
+}  // namespace
+
+TEST(ControlPlaneRocksDbAndIpc, RocksDbFourColumnFamiliesPersistAcrossRestart) {
+  TempDirGuard tmp("4cf");
+  const auto opts = make_test_store_options(tmp.path);
+
+  {
+    lexweir::cli::ControlPlaneStore store;
+    std::string err;
+    ASSERT_TRUE(store.open(opts, err)) << err;
+    ASSERT_TRUE(store.is_open());
+
+    const auto cfs = store.column_family_names();
+    ASSERT_EQ(cfs.size(), 4u);
+    EXPECT_EQ(cfs[0], "cf_config");
+    EXPECT_EQ(cfs[1], "cf_audit_meta");
+    EXPECT_EQ(cfs[2], "cf_traffic_redacted");
+    EXPECT_EQ(cfs[3], "cf_cache");
+    EXPECT_EQ(store.traffic_redacted_fifo_max_bytes(), 32ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(store.cache_default_ttl_sec(), 60u);
+
+    ASSERT_TRUE(store.save_active_policy("listen:\n  port: 3425\n", 7, err)) << err;
+    ASSERT_TRUE(store.put_audit_meta_entry("audit:1", "{\"decision\":\"allow\"}", err)) << err;
+    ASSERT_TRUE(store.put_redacted_traffic_summary("tr:1", "{\"summary\":\"__LEXW_SEC_0001_\"}", err)) << err;
+
+    // Defense-in-depth: cf_traffic_redacted must reject raw private key plaintext.
+    std::string reject_err;
+    EXPECT_FALSE(store.put_redacted_traffic_summary(
+        "tr:bad",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----",
+        reject_err));
+
+    ASSERT_TRUE(store.put_cache_entry("models:paid", "[\"gpt-5\"]", 30, err)) << err;
+
+    std::string cached;
+    ASSERT_TRUE(store.get_cache_entry("models:paid", cached, err));
+    EXPECT_EQ(cached, "[\"gpt-5\"]");
+
+    // Simulate far-future timestamp to prove TTL expiry rejects stale cache entries.
+    const std::int64_t far_future_ms = 4102444800000LL;  // year 2100
+    std::string expired;
+    EXPECT_FALSE(store.get_cache_entry("models:paid", expired, err, far_future_ms));
+
+    store.close();
+  }
+
+  // Reopen same RocksDB directory and assert 4-CF persistence across restart.
+  {
+    lexweir::cli::ControlPlaneStore reopened;
+    std::string err;
+    ASSERT_TRUE(reopened.open(opts, err)) << err;
+
+    const auto cfs = reopened.column_family_names();
+    ASSERT_EQ(cfs.size(), 4u);
+
+    std::string yaml;
+    std::uint64_t rev = 0;
+    ASSERT_TRUE(reopened.load_active_policy(yaml, rev, err)) << err;
+    EXPECT_EQ(rev, 7u);
+    EXPECT_EQ(yaml, "listen:\n  port: 3425\n");
+
+    std::string audit_val;
+    ASSERT_TRUE(reopened.get_audit_meta_entry("audit:1", audit_val, err));
+    EXPECT_EQ(audit_val, "{\"decision\":\"allow\"}");
+
+    std::string redacted_val;
+    ASSERT_TRUE(reopened.get_redacted_traffic_summary("tr:1", redacted_val, err));
+    EXPECT_EQ(redacted_val, "{\"summary\":\"__LEXW_SEC_0001_\"}");
+
+    std::string cached_val;
+    ASSERT_TRUE(reopened.get_cache_entry("models:paid", cached_val, err));
+    EXPECT_EQ(cached_val, "[\"gpt-5\"]");
+  }
+
+  // Also verify kLocalFileOnly creates a 0600 master.key file and decrypts across restart.
+  {
+    TempDirGuard key_tmp("localkey");
+    lexweir::cli::ControlPlaneStoreOptions file_opts;
+    file_opts.db_dir = (key_tmp.path / "db").string();
+    file_opts.master_key_file = (key_tmp.path / "master.key").string();
+    file_opts.master_key_mode = lexweir::cli::MasterKeyMode::kLocalFileOnly;
+
+    std::string err;
+    {
+      lexweir::cli::ControlPlaneStore s1;
+      ASSERT_TRUE(s1.open(file_opts, err)) << err;
+      lexweir::cli::CredentialMetadata meta;
+      ASSERT_TRUE(s1.put_credential("local_key_cred", "api_key", "sk-local-file-master-9999", meta, err)) << err;
+      EXPECT_EQ(meta.masked_preview, "****9999");
+      struct stat kst {};
+      ASSERT_EQ(::lstat(file_opts.master_key_file.c_str(), &kst), 0);
+      EXPECT_EQ(kst.st_mode & 0777, 0600u);
+    }
+    {
+      lexweir::cli::ControlPlaneStore s2;
+      ASSERT_TRUE(s2.open(file_opts, err)) << err;
+      lexweir::cli::ScrubbedSecret dec;
+      ASSERT_TRUE(s2.decrypt_credential_internal("local_key_cred", dec, err)) << err;
+      EXPECT_EQ(dec.value, "sk-local-file-master-9999");
+    }
+  }
+}
+
+TEST(ControlPlaneRocksDbAndIpc, WriteOnlyCredentialsEncryptedAtRestAndMaskedOverIpc) {
+  TempDirGuard tmp("creds");
+  const auto opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  const std::string init_yaml = sample_policy_yaml(4982, 4983);
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(init_yaml, 1);
+  ASSERT_TRUE(parsed.ok);
+  lexweir::policy::RcuGatewayPolicyManager policy_mgr(parsed.policy);
+
+  lexweir::cli::ControlPlaneIpcServer ipc(store, policy_mgr);
+  lexweir::cli::ControlPlaneEndpointConfig ep;
+  ep.endpoint_path = (tmp.path / "ctl.sock").string();
+  ep.token_file_path = (tmp.path / "ctl.token").string();
+  ASSERT_TRUE(ipc.start(ep, err)) << err;
+
+  const std::string api_secret = "sk-live-CANARY-9988776655443322-SECRET7890";
+  const std::string cookie_secret = "__Secure-1PSID=g.a000CANARYCOOKIE998877; OSID=tok4321";
+
+  lexweir::cli::ControlPlaneIpcClient client(ipc.endpoint_path(), ipc.session_token());
+
+  std::string put_api_resp;
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"put_credential\",\"id\":\"openai_main\",\"kind\":\"api_key\",\"secret\":" +
+          json_escape_str(api_secret) + "}",
+      put_api_resp,
+      err)) << err;
+  EXPECT_TRUE(put_api_resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(put_api_resp.find("****7890") != std::string::npos);
+  EXPECT_TRUE(put_api_resp.find(api_secret) == std::string::npos);
+  EXPECT_TRUE(put_api_resp.find("CANARY-99887766") == std::string::npos);
+
+  std::string put_cookie_resp;
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"put_credential\",\"id\":\"gemini_cookie\",\"kind\":\"cookie\",\"secret\":" +
+          json_escape_str(cookie_secret) + "}",
+      put_cookie_resp,
+      err)) << err;
+  EXPECT_TRUE(put_cookie_resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(put_cookie_resp.find("****4321") != std::string::npos);
+  EXPECT_TRUE(put_cookie_resp.find(cookie_secret) == std::string::npos);
+
+  std::string list_resp;
+  ASSERT_TRUE(client.send_json("{\"op\":\"list_credentials\"}", list_resp, err)) << err;
+  EXPECT_TRUE(list_resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(list_resp.find("****7890") != std::string::npos);
+  EXPECT_TRUE(list_resp.find("****4321") != std::string::npos);
+  EXPECT_TRUE(list_resp.find(api_secret) == std::string::npos);
+  EXPECT_TRUE(list_resp.find(cookie_secret) == std::string::npos);
+  EXPECT_TRUE(list_resp.find("CANARYCOOKIE") == std::string::npos);
+
+  // Internal daemon decryption works cleanly with RAII scrub.
+  {
+    lexweir::cli::ScrubbedSecret decrypted;
+    ASSERT_TRUE(store.decrypt_credential_internal("openai_main", decrypted, err)) << err;
+    EXPECT_EQ(decrypted.value, api_secret);
+  }
+
+  ipc.stop();
+  store.close();
+
+  // Verify ZERO plaintext credential strings appear anywhere in RocksDB files on disk.
+  std::size_t scanned_db_files = 0;
+  for (const auto& entry : fs::recursive_directory_iterator(opts.db_dir)) {
+    if (!entry.is_regular_file()) {
+      continue;
+    }
+    ++scanned_db_files;
+    const std::string raw = read_file_bytes(entry.path());
+    EXPECT_TRUE(raw.find(api_secret) == std::string::npos)
+        << "Plaintext API key leaked into RocksDB file: " << entry.path().string();
+    EXPECT_TRUE(raw.find("CANARY-99887766") == std::string::npos)
+        << "Plaintext API key fragment leaked into RocksDB file: " << entry.path().string();
+    EXPECT_TRUE(raw.find("CANARYCOOKIE") == std::string::npos)
+        << "Plaintext cookie leaked into RocksDB file: " << entry.path().string();
+  }
+  EXPECT_TRUE(scanned_db_files >= 3u);
+}
+
+TEST(ControlPlaneRocksDbAndIpc, UdsDraftValidatePublishSighupAndAuthRejection) {
+  TempDirGuard tmp("ipc");
+  const auto opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  const std::string init_yaml = sample_policy_yaml(4982, 4983);
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(init_yaml, 1);
+  ASSERT_TRUE(parsed.ok);
+  lexweir::policy::RcuGatewayPolicyManager policy_mgr(parsed.policy);
+  lexweir::net::GatewayServer gateway(policy_mgr);
+  ASSERT_TRUE(gateway.start_tcp_listener("127.0.0.1", 0, 1));
+
+  const fs::path snapshot_file = tmp.path / "active_policy.yaml";
+  write_file_bytes(snapshot_file, init_yaml);
+
+  int sighup_count = 0;
+  pid_t sighup_target = 0;
+
+  lexweir::cli::ControlPlaneIpcServer ipc(store, policy_mgr, &gateway);
+  ipc.set_sighup_notifier_for_test([&](pid_t pid, std::string& /*err_out*/) {
+    ++sighup_count;
+    sighup_target = pid;
+    return true;
+  });
+
+  lexweir::cli::ControlPlaneEndpointConfig ep;
+  ep.endpoint_path = (tmp.path / "ctl.sock").string();
+  ep.token_file_path = (tmp.path / "ctl.token").string();
+  ep.policy_snapshot_path = snapshot_file.string();
+  ep.target_gateway_pid = ::getpid();
+  ASSERT_TRUE(ipc.start(ep, err)) << err;
+
+  // Verify 0600 permissions on UDS socket & token file.
+  struct stat sock_st {};
+  ASSERT_EQ(::lstat(ep.endpoint_path.c_str(), &sock_st), 0);
+  EXPECT_EQ(sock_st.st_mode & 0777, 0600u);
+
+  // 1. Missing token MUST fail closed with unauthorized.
+  lexweir::cli::ControlPlaneIpcClient unauth_client(ipc.endpoint_path(), "");
+  std::string resp;
+  ASSERT_TRUE(unauth_client.send_json("{\"op\":\"status_query\"}", resp, err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":false") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"error_code\":\"unauthorized\"") != std::string::npos);
+
+  // 2. Wrong token MUST fail closed with unauthorized.
+  lexweir::cli::ControlPlaneIpcClient wrong_tok_client(
+      ipc.endpoint_path(), "0000000000000000000000000000000000000000000000000000000000000000");
+  ASSERT_TRUE(wrong_tok_client.send_json("{\"op\":\"status_query\"}", resp, err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":false") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"error_code\":\"unauthorized\"") != std::string::npos);
+
+  // 3. Valid token + same UID succeeds on status_query.
+  lexweir::cli::ControlPlaneIpcClient client(ipc.endpoint_path(), ipc.session_token());
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"status_query\",\"include_upstreams\":true,\"include_field_permissions\":true}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"active_rev\":1") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"gateway_running\":true") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"local_sidecar\"") != std::string::npos);
+
+  // 4. Dangling default_upstream MUST fail validation & MUST NOT overwrite live snapshot!
+  const std::string bad_yaml =
+      "listen:\n"
+      "  host: 127.0.0.1\n"
+      "  port: 3425\n"
+      "upstreams:\n"
+      "  - id: only_real\n"
+      "    host: 127.0.0.1\n"
+      "    port: 4982\n"
+      "    tls: false\n"
+      "routes:\n"
+      "  - agent: zcode\n"
+      "    default_upstream: dangling_nonexistent_upstream\n";
+
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"publish_policy\",\"yaml_text\":" + json_escape_str(bad_yaml) + "}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":false") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"error_code\":\"policy_reference_error\"") != std::string::npos);
+  EXPECT_EQ(policy_mgr.rev(), 1u);
+  EXPECT_EQ(sighup_count, 0);
+  EXPECT_EQ(read_file_bytes(snapshot_file), init_yaml);
+
+  // 5. Valid draft dry-run succeeds without mutating rev.
+  const std::string next_yaml = sample_policy_yaml(4990, 4991);
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"validate_draft\",\"yaml_text\":" + json_escape_str(next_yaml) + "}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_EQ(policy_mgr.rev(), 1u);
+
+  // 6. Publish valid draft with CAS expected_rev=1 -> increments rev 1 -> 2, persists & sends SIGHUP.
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"publish_policy\",\"expected_rev\":1,\"yaml_text\":" +
+          json_escape_str(next_yaml) + "}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"previous_rev\":1") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"published_rev\":2") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"sighup_sent\":true") != std::string::npos);
+  EXPECT_EQ(policy_mgr.rev(), 2u);
+  EXPECT_EQ(sighup_count, 1);
+  EXPECT_EQ(sighup_target, ::getpid());
+  EXPECT_EQ(read_file_bytes(snapshot_file), next_yaml);
+
+  // 7. Optimistic CAS conflict on stale expected_rev=1 fails closed.
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"publish_policy\",\"expected_rev\":1,\"yaml_text\":" +
+          json_escape_str(init_yaml) + "}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":false") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"error_code\":\"revision_conflict\"") != std::string::npos);
+  EXPECT_EQ(policy_mgr.rev(), 2u);
+
+  // 8. Kill switch toggle over UDS toggles GatewayServer atomically.
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"set_kill_switch\",\"active\":true,\"reason\":\"incident\"}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(gateway.is_kill_switch_active());
+
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"set_kill_switch\",\"active\":false,\"reason\":\"resolved\"}",
+      resp,
+      err)) << err;
+  EXPECT_FALSE(gateway.is_kill_switch_active());
+
+  // 9. Foreign peer UID MUST be rejected even with the valid session token!
+  const uid_t foreign_uid = ::geteuid() + 1;
+  ipc.set_peer_uid_resolver_for_test([foreign_uid](int /*fd*/, uid_t& uid_out) {
+    uid_out = foreign_uid;
+    return true;
+  });
+  ASSERT_TRUE(client.send_json("{\"op\":\"status_query\"}", resp, err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":false") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"error_code\":\"unauthorized\"") != std::string::npos);
+
+  // 10. Reserved Windows Named Pipe transport adapter returns explicit non-crash diagnostic on POSIX.
+  {
+    lexweir::cli::ControlPlaneIpcServer win_ipc(store, policy_mgr);
+    lexweir::cli::ControlPlaneEndpointConfig win_ep;
+    win_ep.transport = lexweir::cli::ControlPlaneTransportKind::kWindowsNamedPipe;
+    win_ep.endpoint_path = R"(\\.\pipe\lexweir-ctl)";
+    std::string win_err;
+    EXPECT_FALSE(win_ipc.start(win_ep, win_err));
+    EXPECT_TRUE(win_err.find("Windows Named Pipe") != std::string::npos);
+  }
+
+  ipc.stop();
+  gateway.stop();
+}
+
+TEST(ControlPlaneRocksDbAndIpc, LightweightZeroTokenUpstreamProbe) {
+  TempDirGuard tmp("probe");
+  LoopbackProbeStub stub(200, 200);
+  ASSERT_TRUE(stub.start());
+
+  const auto opts = make_test_store_options(tmp.path);
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  const std::string yaml = sample_policy_yaml(stub.port(), stub.port());
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(yaml, 1);
+  ASSERT_TRUE(parsed.ok);
+  lexweir::policy::RcuGatewayPolicyManager policy_mgr(parsed.policy);
+
+  lexweir::cli::ControlPlaneIpcServer ipc(store, policy_mgr);
+  lexweir::cli::ControlPlaneEndpointConfig ep;
+  ep.endpoint_path = (tmp.path / "ctl.sock").string();
+  ASSERT_TRUE(ipc.start(ep, err)) << err;
+
+  lexweir::cli::ControlPlaneIpcClient client(ipc.endpoint_path(), ipc.session_token());
+
+  // 1. Web Session sidecar probe hits GET /readyz (200).
+  std::string resp;
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"probe_upstream\",\"upstream_id\":\"local_sidecar\",\"timeout_ms\":2000}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"reachable\":true") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"http_status\":200") != std::string::npos);
+
+  // 2. Web Session sidecar 401 unauthorized reports reachable=false, http_status=401.
+  stub.set_readyz_status(401);
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"probe_upstream\",\"upstream_id\":\"local_sidecar\",\"timeout_ms\":2000}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"reachable\":false") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"http_status\":401") != std::string::npos);
+
+  // 3. Commercial API upstream probe hits GET /v1/models (zero inference tokens).
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"probe_upstream\",\"upstream_id\":\"paid_api\",\"timeout_ms\":2000}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"reachable\":true") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"http_status\":200") != std::string::npos);
+
+  // Verify zero inference endpoints (/chat/completions, /messages) were ever touched.
+  const auto targets = stub.observed_targets();
+  ASSERT_EQ(targets.size(), 3u);
+  EXPECT_EQ(targets[0], "/readyz");
+  EXPECT_EQ(targets[1], "/readyz");
+  EXPECT_EQ(targets[2], "/v1/models");
+
+  // 4. Unknown upstream fails closed with upstream_not_found.
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"probe_upstream\",\"upstream_id\":\"does_not_exist\"}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":false") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"error_code\":\"upstream_not_found\"") != std::string::npos);
+
+  ipc.stop();
+  stub.stop();
+}
+
+TEST(ControlPlaneRocksDbAndIpc, ReversibleAgentHostingDiffBackupDriftAndLosslessRestore) {
+  TempDirGuard tmp("hosting");
+  const fs::path fake_home = tmp.path / "home";
+  const auto opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  const std::string yaml = sample_policy_yaml(4982, 4983);
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(yaml, 1);
+  ASSERT_TRUE(parsed.ok);
+  lexweir::policy::RcuGatewayPolicyManager policy_mgr(parsed.policy);
+
+  lexweir::cli::ControlPlaneIpcServer ipc(store, policy_mgr);
+  lexweir::cli::ControlPlaneEndpointConfig ep;
+  ep.endpoint_path = (tmp.path / "ctl.sock").string();
+  ep.agent_home_dir_override = fake_home.string();
+  ASSERT_TRUE(ipc.start(ep, err)) << err;
+
+  lexweir::cli::ControlPlaneIpcClient client(ipc.endpoint_path(), ipc.session_token());
+
+  // Seed realistic ~/.zcode/v2/config.json and ~/.claude/settings.json inside isolated fake_home.
+  const fs::path zcode_cfg = fake_home / ".zcode" / "v2" / "config.json";
+  const std::string orig_zcode =
+      "{\n"
+      "  \"theme\": \"dark\",\n"
+      "  \"model\": \"claude-sonnet-4\",\n"
+      "  \"openaiBaseUrl\": \"https://api.openai.com/v1\"\n"
+      "}\n";
+  write_file_bytes(zcode_cfg, orig_zcode);
+  const std::string orig_zcode_sha = lexweir::cli::compute_bytes_sha256_hex(orig_zcode);
+
+  // 1. Preview diff MUST NOT modify disk.
+  std::string resp;
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_preview\",\"agent\":\"zcode\"}", resp, err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(resp.find("127.0.0.1:3425/agent/zcode/v1") != std::string::npos);
+  EXPECT_TRUE(resp.find("--- ") != std::string::npos);
+  EXPECT_EQ(read_file_bytes(zcode_cfg), orig_zcode);
+
+  // 2. Apply hosting -> backs up original + SHA-256 to cf_config & writes managed config.
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_apply\",\"agent\":\"zcode\"}", resp, err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"state\":\"managed\"") != std::string::npos);
+  const std::string managed_zcode = read_file_bytes(zcode_cfg);
+  EXPECT_TRUE(managed_zcode.find("http://127.0.0.1:3425/agent/zcode/v1") != std::string::npos);
+  EXPECT_TRUE(managed_zcode.find("\"theme\": \"dark\"") != std::string::npos ||
+              managed_zcode.find("\"theme\":\"dark\"") != std::string::npos);
+
+  // 3. Status reports managed.
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_status\",\"agent\":\"zcode\"}", resp, err)) << err;
+  EXPECT_TRUE(resp.find("\"state\":\"managed\"") != std::string::npos);
+
+  // 4. Manual external tamper MUST trigger `drift` via SHA-256 comparison!
+  write_file_bytes(zcode_cfg, managed_zcode + "\n// manual user edit\n");
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_status\",\"agent\":\"zcode\"}", resp, err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"state\":\"drift\"") != std::string::npos);
+
+  // Re-applying while drifted without force_overwrite_drift MUST fail closed.
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_apply\",\"agent\":\"zcode\"}", resp, err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":false") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"error_code\":\"revision_conflict\"") != std::string::npos);
+
+  // 5. One-click restore recovers exact original bytes & SHA-256!
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_restore\",\"agent\":\"zcode\"}", resp, err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(resp.find(orig_zcode_sha) != std::string::npos);
+
+  const std::string restored_zcode = read_file_bytes(zcode_cfg);
+  EXPECT_EQ(restored_zcode, orig_zcode);
+  EXPECT_EQ(lexweir::cli::compute_bytes_sha256_hex(restored_zcode), orig_zcode_sha);
+
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_status\",\"agent\":\"zcode\"}", resp, err)) << err;
+  EXPECT_TRUE(resp.find("\"state\":\"unmanaged\"") != std::string::npos);
+
+  // 6. Also verify Claude Code (JSON env), Codex (TOML), and Gemini CLI (created from scratch -> unlinked on restore).
+  const fs::path claude_cfg = fake_home / ".claude" / "settings.json";
+  const std::string orig_claude = "{\"env\":{\"FOO\":\"bar\"},\"permissions\":{\"allow\":[]}}\n";
+  write_file_bytes(claude_cfg, orig_claude);
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_apply\",\"agent\":\"claude\"}", resp, err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":true") != std::string::npos);
+  const std::string managed_claude = read_file_bytes(claude_cfg);
+  EXPECT_TRUE(managed_claude.find("http://127.0.0.1:3425/agent/claude\"") != std::string::npos);
+  EXPECT_TRUE(managed_claude.find("\"FOO\"") != std::string::npos);
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_restore\",\"agent\":\"claude\"}", resp, err)) << err;
+  EXPECT_EQ(read_file_bytes(claude_cfg), orig_claude);
+
+  const fs::path codex_cfg = fake_home / ".codex" / "config.toml";
+  const std::string orig_codex = "model = \"o3\"\nopenai_base_url = \"https://api.openai.com/v1\"\n";
+  write_file_bytes(codex_cfg, orig_codex);
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_apply\",\"agent\":\"codex\"}", resp, err)) << err;
+  EXPECT_TRUE(read_file_bytes(codex_cfg).find("http://127.0.0.1:3425/agent/codex/v1") !=
+              std::string::npos);
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_restore\",\"agent\":\"codex\"}", resp, err)) << err;
+  EXPECT_EQ(read_file_bytes(codex_cfg), orig_codex);
+
+  // Gemini CLI originally did not exist -> restore cleanly unlinks it.
+  const fs::path gemini_cfg = fake_home / ".gemini" / "settings.json";
+  EXPECT_FALSE(fs::exists(gemini_cfg));
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_apply\",\"agent\":\"gemini\"}", resp, err)) << err;
+  EXPECT_TRUE(fs::exists(gemini_cfg));
+  EXPECT_TRUE(read_file_bytes(gemini_cfg).find("http://127.0.0.1:3425/agent/gemini") !=
+              std::string::npos);
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_restore\",\"agent\":\"gemini\"}", resp, err)) << err;
+  EXPECT_FALSE(fs::exists(gemini_cfg));
+
+  // 7. Symlink target MUST fail closed.
+  const fs::path real_target = tmp.path / "real.json";
+  const fs::path sym_target = tmp.path / "sym.json";
+  write_file_bytes(real_target, "{}");
+  fs::create_symlink(real_target, sym_target);
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"agent_hosting_apply\",\"agent\":\"zcode\",\"target_path\":" +
+          json_escape_str(sym_target.string()) + "}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":false") != std::string::npos);
+
+  ipc.stop();
+}
+
+int main() {
+  return lexweir::guards::harness::run_all_tests();
+}
