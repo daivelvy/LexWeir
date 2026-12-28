@@ -20,14 +20,14 @@ bash scripts/agent/review_prep.sh
 ```
 
 - Pass `--pr <num>` to inspect a single PR, or `--force` to re-review even if the latest `headRefOid` was already reviewed.
-- `review_prep.sh` lists open non-draft PRs, skips PRs whose latest commit SHA already has a `<!-- lexweir-nightly-review: <sha> -->` comment, checks out each target PR in an isolated detached temporary `git worktree`, runs `ablation_verify.sh` and `cmake -DLEXWEIR_GUARDS_ONLY=ON` + `ctest`, cleans up the temporary worktree automatically, and writes structured reports under `/tmp/lexweir-review-reports/`.
+- `review_prep.sh` lists open non-draft PRs, skips PRs whose latest commit SHA already has a `<!-- lexweir-nightly-review: <sha> -->` comment, checks out each target PR in an isolated detached temporary `git worktree`, evaluates trusted `scripts/agent/stop_lines.json` path & patch rules, runs `ablation_verify.sh` and `cmake -DLEXWEIR_GUARDS_ONLY=ON` + `ctest` (enforcing `--min-tests 12` against silent dependency skips), cleans up the temporary worktree automatically, and writes structured reports under `/tmp/lexweir-review-reports/`.
 - If `review_prep.sh` reports 0 pending PRs, summarize that no unreviewed PRs are open and stop.
 
 ### 2. Perform Semantic Risk Triage (P0 -> P1 -> P2)
 For each prepared PR, inspect its diff (`gh pr diff <num>`), PR body, linked issue, CI rollup, and local guard logs from `review_prep.sh`.
 
 #### P0 — Hard Blocker (any hit -> `p0`, label `needs-human-review`)
-- Touches Maintainer Stop-Lines: `vcpkg.json`, `CMakeLists.txt` compiler/sanitizer flags, `.github/workflows/`, weakened `tests/guards/`, `docs/rfcs/`, new outbound network endpoint/telemetry, weakened `web_session_sidecar` or `@confidential` `fail_closed` fences, or reversed `docs/code-standards.md` boundaries.
+- Touches Maintainer Stop-Lines (`scripts/agent/stop_lines.json`): `vcpkg.json`, root `CMakeLists.txt`, compiler/linker/sanitizer flags, compile definitions, or external dependency resolution (`find_package`/`find_library`/`pkg_check_modules`/`FetchContent`) in `tests/<layer>/CMakeLists.txt`, `.github/workflows/`, `tests/guards/`, `docs/rfcs/`, `docs/code-standards.md`, `AGENTS.md`, `.agents/skills/`, `scripts/agent/`, new outbound network endpoint/telemetry, weakened `web_session_sidecar` or `@confidential` `fail_closed` fences, or reversed `docs/code-standards.md` boundaries.
 - Violates local UI / console security red lines: UI/API endpoints listening on non-loopback interfaces (not `127.0.0.1`), missing `Host` DNS-rebinding checks, or exposing plaintext cookies, API keys, or session secrets.
 - Violates C++20 architectural red lines: `L0 -> L4` layering breach, I/O/network/thread headers in `src/pipeline/`, Boost/`<regex>`/eager static `RE2`, mutexes or condition variables in `src/core/`, `src/pipeline/`, `src/net/`, steady-state heap allocations outside `ChunkArena`, or secrets not scrubbed via `SessionArena` + `core::secure_zero`.
 - Any CI check or local `ablation_verify.sh` / `ctest` gate failed.
@@ -54,7 +54,7 @@ bash scripts/agent/post_review.sh \
   --body-file /tmp/lexweir-review-reports/pr-<num>-comment.md
 ```
 
-`post_review.sh` injects `<!-- lexweir-nightly-review: <sha> -->`, posts the PR comment, and swaps `needs-human-review` vs `auto-reviewed:low-risk` deterministically.
+`post_review.sh` injects `<!-- lexweir-nightly-review: <sha> -->`, posts the PR comment, and swaps `needs-human-review` vs `auto-reviewed:low-risk` deterministically (failing closed with exit code `3` if `--risk p2` is attempted on a PR carrying `stop-line-hit`).
 
 ### 4. Final Summary
 Output a concise table/list of reviewed PRs grouped by `P0/P1 (needs human review)` and `P2 (ready for SHA-locked merge)`.

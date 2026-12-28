@@ -14,12 +14,72 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
-      - name: Check Maintainer Stop-Line Paths & Label PR
+      - name: Check Maintainer Stop-Line Paths & Patch Rules
         uses: actions/github-script@v7
         with:
           script: |
             const { owner, repo } = context.repo;
-            const pull_number = context.payload.pull_request.number;
+            const pr = context.payload.pull_request;
+            const pull_number = pr.number;
+            const baseSha = pr.base && pr.base.sha ? pr.base.sha : 'main';
+
+            // Embedded fallback mirrors scripts/agent/stop_lines.json for bootstrap
+            // before stop_lines.json lands on the base branch.
+            const fallbackConfig = {
+              path_rules: [
+                { pattern: '^vcpkg\\.json$', reason: '第三方依赖变更 (vcpkg.json)' },
+                { pattern: '^CMakeLists\\.txt$', reason: '根构建配置或编译器/Sanitizer 标志变更 (CMakeLists.txt)' },
+                { pattern: '^(?!tests/[^/]+/CMakeLists\\.txt$).*(^|/)CMakeLists\\.txt$', reason: '非测试层 CMakeLists.txt 变更' },
+                { pattern: '^\\.github/workflows/', reason: 'CI/门禁工作流变更 (.github/workflows/)' },
+                { pattern: '^tests/guards/', reason: '架构/安全守卫脚本变更 (tests/guards/)' },
+                { pattern: '^docs/rfcs/', reason: '禁止在仓库内引入 docs/rfcs/' },
+                { pattern: '^docs/code-standards\\.md$', reason: '架构/产品边界规范变更 (docs/code-standards.md)' },
+                { pattern: '^AGENTS\\.md$', reason: 'Agent 强制契约变更 (AGENTS.md)' },
+                { pattern: '^\\.agents/skills/', reason: 'Agent Skill 流程规则变更 (.agents/skills/)' },
+                { pattern: '^scripts/agent/', reason: '自动化工作流/守卫脚本变更 (scripts/agent/)' },
+              ],
+              patch_rules: [
+                {
+                  file_pattern: '^tests/[^/]+/CMakeLists\\.txt$',
+                  changed_line_pattern: '(target_compile_options|add_compile_options|target_link_options|add_link_options|target_compile_definitions|add_definitions|add_compile_definitions|CMAKE_CXX_FLAGS|CMAKE_C_FLAGS|CMAKE_EXE_LINKER_FLAGS|CMAKE_SHARED_LINKER_FLAGS|CMAKE_MODULE_LINKER_FLAGS|CMAKE_STATIC_LINKER_FLAGS|COMPILE_OPTIONS|LINK_OPTIONS|COMPILE_FLAGS|LINK_FLAGS|COMPILE_DEFINITIONS|-fsanitize|-fno-sanitize|-Wno-|-Werror|(?:^|[\\s"\'(;])-O(?:[0-3sfgz]|fast)(?:$|[\\s"\')=;])|(?:^|[\\s"\'(;])-w(?:$|[\\s"\');])|find_package|find_library|find_path|pkg_check_modules|FetchContent_Declare|ExternalProject_Add)',
+                  reason: '测试层 CMakeLists.txt 修改了编译/链接/Sanitizer 标志、宏定义或外部依赖探测',
+                },
+              ],
+            };
+
+            // Always read stop_lines.json from the trusted base commit so a PR cannot
+            // weaken Stop-Line rules in the same commit that violates them.
+            let stopConfig = fallbackConfig;
+            try {
+              const resp = await github.rest.repos.getContent({
+                owner,
+                repo,
+                path: 'scripts/agent/stop_lines.json',
+                ref: baseSha,
+              });
+              if (resp && resp.data && resp.data.content) {
+                const decoded = Buffer.from(resp.data.content, 'base64').toString('utf8');
+                const parsed = JSON.parse(decoded);
+                if (Array.isArray(parsed.path_rules) && Array.isArray(parsed.patch_rules)) {
+                  stopConfig = parsed;
+                }
+              }
+            } catch (err) {
+              if (!err || err.status !== 404) {
+                throw err;
+              }
+              core.info(`scripts/agent/stop_lines.json not found on base ${baseSha}; using embedded fallback.`);
+            }
+
+            const pathRules = stopConfig.path_rules.map(r => ({
+              re: new RegExp(r.pattern),
+              reason: r.reason,
+            }));
+            const patchRules = stopConfig.patch_rules.map(r => ({
+              fileRe: new RegExp(r.file_pattern),
+              lineRe: new RegExp(r.changed_line_pattern),
+              reason: r.reason,
+            }));
 
             const files = await github.paginate(github.rest.pulls.listFiles, {
               owner,
@@ -28,19 +88,31 @@ jobs:
               per_page: 100,
             });
 
-            const stopLineRules = [
-              { pattern: /^vcpkg\.json$/, reason: '第三方依赖变更 (vcpkg.json)' },
-              { pattern: /(^|\/)CMakeLists\.txt$/, reason: '构建或编译器/Sanitizer 配置变更 (CMakeLists.txt)' },
-              { pattern: /^\.github\/workflows\//, reason: 'CI/门禁工作流变更 (.github/workflows/)' },
-              { pattern: /^tests\/guards\//, reason: '架构/安全守卫脚本变更 (tests/guards/)' },
-              { pattern: /^docs\/rfcs\//, reason: '禁止在仓库内引入 docs/rfcs/' },
-              { pattern: /^docs\/code-standards\.md$/, reason: '架构/产品边界规范变更 (docs/code-standards.md)' },
-            ];
-
             const hits = [];
             for (const f of files) {
-              for (const rule of stopLineRules) {
-                if (rule.pattern.test(f.filename)) {
+              let matched = false;
+              for (const rule of pathRules) {
+                if (rule.re.test(f.filename)) {
+                  hits.push(`- \`${f.filename}\` — ${rule.reason}`);
+                  matched = true;
+                  break;
+                }
+              }
+              if (matched) continue;
+
+              for (const rule of patchRules) {
+                if (!rule.fileRe.test(f.filename)) continue;
+                if (typeof f.patch !== 'string') {
+                  hits.push(`- \`${f.filename}\` — ${rule.reason}（diff 过大被截断，fail-closed 需人工复核）`);
+                  break;
+                }
+                const lines = f.patch.split('\n');
+                const flagHit = lines.some(line => {
+                  if (line.startsWith('+++') || line.startsWith('---')) return false;
+                  if (!line.startsWith('+') && !line.startsWith('-')) return false;
+                  return rule.lineRe.test(line.slice(1));
+                });
+                if (flagHit) {
                   hits.push(`- \`${f.filename}\` — ${rule.reason}`);
                   break;
                 }
@@ -68,7 +140,7 @@ jobs:
                 marker,
                 '### ⚠️ 命中 Maintainer Stop-Line（需人工审核）',
                 '',
-                '以下改动触碰了 LexWeir 人工止损红线，已自动标记 `stop-line-hit` 与 `needs-human-review`，禁止自动合并：',
+                '以下改动触碰了 LexWeir 人工止损红线（规则源：`scripts/agent/stop_lines.json` @ base），已自动标记 `stop-line-hit` 与 `needs-human-review`，禁止自动合并：',
                 '',
                 ...hits,
               ].join('\n');
@@ -81,9 +153,9 @@ jobs:
             } else if (existing) {
               const body = [
                 marker,
-                '### ✅ Stop-Line 路径检查已通过',
+                '### ✅ Stop-Line 路径与补丁检查已通过',
                 '',
-                '当前最新提交未触碰 Maintainer Stop-Line 受保护路径。',
+                '当前最新提交未触碰 Maintainer Stop-Line 受保护路径或受限编译/链接/依赖规则。',
               ].join('\n');
               await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
               try {

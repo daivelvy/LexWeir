@@ -1,6 +1,14 @@
 find_package(OpenSSL QUIET PATHS /opt/homebrew/opt/openssl@3 /opt/homebrew/opt/openssl@4 /opt/homebrew /usr/local)
+# Root CMakeLists.txt traverses L0 -> L4 (pipeline, net before cli), so GLOBAL imported targets
+# created by tests/{pipeline,net}/CMakeLists.txt also satisfy llhttp/simdjson when CONFIG lookup misses.
 find_package(llhttp CONFIG QUIET PATHS /opt/homebrew /usr/local)
+if(TARGET llhttp::llhttp OR TARGET llhttp::llhttp_static)
+  set(llhttp_FOUND TRUE)
+endif()
 find_package(simdjson CONFIG QUIET PATHS /opt/homebrew /usr/local)
+if(TARGET simdjson::simdjson)
+  set(simdjson_FOUND TRUE)
+endif()
 find_package(Threads REQUIRED)
 
 add_library(lexweir_cli_wrap STATIC
