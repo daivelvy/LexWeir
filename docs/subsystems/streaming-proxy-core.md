@@ -9,14 +9,16 @@
 
 `GatewayServer` binds a non-blocking loopback TCP socket (`127.0.0.1:3425` for `lexweir serve`, or `127.0.0.1:0` ephemeral port via `getsockname` for `lexweir wrap`) and dispatches accepted connections across Shared-Nothing worker threads without data-plane mutexes:
 
-1. Loads the active immutable `RuntimeGatewayPolicy` from `RcuGatewayPolicyManager` (hot-reloaded atomically on `SIGHUP`).
-2. Evaluates `policy::evaluate_agent_route` (`403 confidential_blocked_on_web_sidecar`, `403 dns_rebinding_blocked`, `400 duplicate_v1_prefix`) and strips downstream commercial credentials (`Authorization`, `x-api-key`, `x-goog-api-key`, `anthropic-beta`, `anthropic-version`) on cross-channel and `web_session_sidecar` routes.
-3. Selects and chains the active `PipelineHook`:
+1. Loads the active immutable `RuntimeGatewayPolicy` from `RcuGatewayPolicyManager` (hot-reloaded atomically on `SIGHUP` with monotonically increasing `rev()`).
+2. Checks the lock-free atomic emergency Kill Switch (`set_kill_switch` / `is_kill_switch_active`): while active, all proxied `/agent/*` and `/v1/*` requests fail closed immediately with `503 gateway_killed` and zero upstream dials, while disabling resumes forwarding seamlessly without restarting listeners.
+3. Selects the target upstream via `RuntimeGatewayPolicy::select_upstream_with_failover` backed by a fixed-capacity lock-free atomic 429 cooldown table (`cooldown_sec`, zero mutexes, zero steady-state heap): HTTP `429` responses mark the upstream in cooldown so subsequent requests switch to healthy same-tier peers by `weight` while honoring `no_cross_tier_failover`, `allowed_tiers`, and `confidential_min_tier`.
+4. Evaluates `policy::evaluate_agent_route` (`400 confidential_blocked_on_web_sidecar`, `400 confidential_blocked_cross_tier`, `403 tier_not_allowed`, `403 dns_rebinding_blocked`, `400 duplicate_v1_prefix`, `503 cross_tier_failover_blocked`) and strips downstream commercial credentials (`Authorization`, `x-api-key`, `x-goog-api-key`, `anthropic-beta`, `anthropic-version`) on cross-channel and `web_session_sidecar` (Tier 3 forced `auth_mode: replace`) routes.
+5. Selects and chains the active `PipelineHook`:
    - `PassThroughHook` when `IngressProto == EgressProto` and `ToolMode::kNative`;
    - `PromptToolShimHook` when `ZCode` (`kOpenAiChat`) calls a text-only `Gemini Web` sidecar (`kXmlShim`);
    - `ProtocolBridgeHook` when `Claude Code` (`kAnthropicMessages`) calls a native OpenAI upstream (`GLM`, `DeepSeek`, `vLLM`);
    - `ChainedBridgeAndShimHook` when `Claude Code` (`kAnthropicMessages`) calls a text-only `Gemini Web` sidecar (`Anthropic <-> OpenAI <-> XML Tool Shim`).
-4. Exposes `GET /healthz` returning JSON liveness, active `policy_generation`, and atomic request/shimmed-tool counters.
+6. Exposes `GET /healthz` returning JSON liveness (`"ok"` or `"killed"`), active `policy_generation` / `policy_rev`, `kill_switch` state, and atomic request/shimmed-tool/audit/kill-switch counters.
 
 ## 2. Dual-Mode Upstream Pool, Backpressure & Anti-Pool-Poisoning
 

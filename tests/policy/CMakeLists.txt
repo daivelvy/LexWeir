@@ -38,3 +38,20 @@ add_test(
   NAME lexweir.policy.sighup_rcu_hot_reload
   COMMAND lexweir_policy_hot_reload_test
 )
+
+add_executable(lexweir_control_plane_protocol_test
+  control_plane_protocol_test.cpp
+)
+target_include_directories(lexweir_control_plane_protocol_test PRIVATE
+  "${CMAKE_SOURCE_DIR}/src"
+  "${CMAKE_SOURCE_DIR}/tests/guards"
+)
+target_link_libraries(lexweir_control_plane_protocol_test PRIVATE
+  lexweir_policy_router
+  lexweir_build_flags
+)
+
+add_test(
+  NAME lexweir.policy.control_plane_protocol
+  COMMAND lexweir_control_plane_protocol_test
+)

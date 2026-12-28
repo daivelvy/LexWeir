@@ -1068,6 +1068,287 @@ routes:
       << "expected idle keep-alive reclaim < 800ms, got " << idle_elapsed_ms << "ms";
 }
 
+TEST(GatewayE2ETest, KillSwitchFailsClosed503AcrossAgentsAndResumesCleanly) {
+  using namespace lexweir::net;
+  using namespace lexweir::policy;
+
+  const auto loaded = parse_gateway_policy_yaml(kGeminiWebPolicyYaml, 1);
+  ASSERT_TRUE(loaded.ok);
+  RcuGatewayPolicyManager policy_mgr(loaded.policy);
+  GatewayServer gateway(policy_mgr);
+
+  int upstream_dials = 0;
+  auto run_request = [&](std::string_view path,
+                         std::string_view req_body,
+                         bool expect_upstream,
+                         std::uint16_t& status_out,
+                         std::string& resp_body_out) {
+    int cli_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, cli_pair), 0);
+    int up_pair[2]{-1, -1};
+    std::thread upstream;
+    if (expect_upstream) {
+      ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, up_pair), 0);
+      upstream = std::thread([&]() {
+        configure_stream_fd_nonblocking_nosigpipe(up_pair[1]);
+        HttpRequestParser rp;
+        std::array<std::byte, 4096> buf{};
+        while (!rp.message_complete()) {
+          const auto r = read_some_raw_fd(up_pair[1], buf, 5000);
+          if (r.status != StreamIoStatus::kOk) {
+            break;
+          }
+          (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+        }
+        static constexpr std::string_view kOkJson =
+            R"({"id":"cmpl-ks","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"resumed_ok"},"finish_reason":"stop"}]})";
+        const std::string resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+            std::to_string(kOkJson.size()) + "\r\n\r\n" + std::string(kOkJson);
+        (void)send_all(up_pair[1], resp);
+        ::close(up_pair[1]);
+      });
+    }
+
+    std::thread client([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(cli_pair[0]);
+      std::string http_req;
+      if (req_body.empty()) {
+        http_req = "GET " + std::string(path) +
+                   " HTTP/1.1\r\nHost: 127.0.0.1:3425\r\nConnection: close\r\n\r\n";
+      } else {
+        http_req = "POST " + std::string(path) +
+                   " HTTP/1.1\r\nHost: 127.0.0.1:3425\r\nConnection: close\r\nContent-Length: " +
+                   std::to_string(req_body.size()) + "\r\n\r\n" + std::string(req_body);
+      }
+      (void)send_all(cli_pair[0], http_req);
+      resp_body_out = read_full_http_response_body(cli_pair[0], &status_out);
+      ::close(cli_pair[0]);
+    });
+
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) {
+      ++upstream_dials;
+      return up_pair[0];
+    });
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(cli_pair[1], pool, sa, ca);
+    ::close(cli_pair[1]);
+
+    client.join();
+    if (upstream.joinable()) {
+      upstream.join();
+    }
+  };
+
+  // 1. Activate lock-free Kill Switch: /agent/zcode and /agent/claude MUST return 503 gateway_killed with 0 dials
+  EXPECT_FALSE(gateway.is_kill_switch_active());
+  gateway.set_kill_switch(true);
+  EXPECT_TRUE(gateway.is_kill_switch_active());
+
+  std::uint16_t st = 0;
+  std::string body;
+  run_request("/agent/zcode/v1/chat/completions",
+              R"({"model":"gemini","messages":[{"role":"user","content":"hi"}]})",
+              /*expect_upstream=*/false, st, body);
+  EXPECT_EQ(st, 503);
+  EXPECT_TRUE(body.find("gateway_killed") != std::string::npos);
+
+  run_request("/agent/claude/v1/messages",
+              R"({"model":"claude","max_tokens":16,"messages":[{"role":"user","content":"hi"}]})",
+              /*expect_upstream=*/false, st, body);
+  EXPECT_EQ(st, 503);
+  EXPECT_TRUE(body.find("gateway_killed") != std::string::npos);
+  EXPECT_EQ(upstream_dials, 0);
+  EXPECT_EQ(gateway.metrics_snapshot().kill_switch_rejected_requests, 2u);
+
+  // /healthz remains reachable and reports kill_switch:true and policy_rev:1
+  run_request("/healthz", "", /*expect_upstream=*/false, st, body);
+  EXPECT_EQ(st, 200);
+  EXPECT_TRUE(body.find("\"kill_switch\":true") != std::string::npos);
+  EXPECT_TRUE(body.find("\"policy_rev\":1") != std::string::npos);
+
+  // 2. Disable Kill Switch: traffic resumes seamlessly without restart
+  gateway.set_kill_switch(false);
+  EXPECT_FALSE(gateway.is_kill_switch_active());
+  run_request("/agent/zcode/v1/chat/completions",
+              R"({"model":"gemini","stream":false,"messages":[{"role":"user","content":"hi"}]})",
+              /*expect_upstream=*/true, st, body);
+  EXPECT_EQ(st, 200);
+  EXPECT_EQ(upstream_dials, 1);
+  EXPECT_TRUE(body.find("resumed_ok") != std::string::npos);
+}
+
+TEST(GatewayE2ETest, FailsOverWithinSameTierOn429AndBlocksCrossTierDowngradeForConfidential) {
+  using namespace lexweir::net;
+  using namespace lexweir::policy;
+
+  static constexpr std::string_view kPooledPolicyYaml = R"(
+no_cross_tier_failover: true
+listen:
+  host: 127.0.0.1
+  port: 3425
+  workers: 1
+upstreams:
+  - id: zdr_a
+    host: 127.0.0.1
+    port: 9101
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: enterprise_zdr
+    weight: 2
+    cooldown_sec: 60
+
+  - id: zdr_b
+    host: 127.0.0.1
+    port: 9102
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: enterprise_zdr
+    weight: 1
+    cooldown_sec: 60
+
+  - id: web_sidecar
+    host: 127.0.0.1
+    port: 4982
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: web_session_sidecar
+    auth_mode: passthrough
+    weight: 1
+    cooldown_sec: 60
+
+routes:
+  - agent: zcode
+    default_upstream: zdr_a
+    allowed_tiers: [enterprise_zdr, web_session_sidecar]
+    confidential_min_tier: enterprise_zdr
+)";
+
+  const auto loaded = parse_gateway_policy_yaml(kPooledPolicyYaml, 1);
+  ASSERT_TRUE(loaded.ok) << loaded.error_message;
+  EXPECT_EQ(loaded.policy->find_upstream_by_id("web_sidecar")->auth_mode,
+            UpstreamAuthMode::kReplace);
+
+  RcuGatewayPolicyManager policy_mgr(loaded.policy);
+  GatewayServer gateway(policy_mgr);
+
+  std::vector<std::uint16_t> dialed_ports;
+
+  auto run_tx = [&](std::string_view body_payload,
+                    std::uint16_t upstream_status_to_emit,
+                    std::string_view upstream_json_body,
+                    bool expect_dial,
+                    std::uint16_t& status_out,
+                    std::string& resp_out) {
+    int cli_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, cli_pair), 0);
+    int up_pair[2]{-1, -1};
+    std::thread upstream;
+    if (expect_dial) {
+      ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, up_pair), 0);
+      upstream = std::thread([&]() {
+        configure_stream_fd_nonblocking_nosigpipe(up_pair[1]);
+        HttpRequestParser rp;
+        std::array<std::byte, 4096> buf{};
+        while (!rp.message_complete()) {
+          const auto r = read_some_raw_fd(up_pair[1], buf, 5000);
+          if (r.status != StreamIoStatus::kOk) {
+            break;
+          }
+          (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+        }
+        const std::string status_line =
+            (upstream_status_to_emit == 429) ? "HTTP/1.1 429 Too Many Requests\r\n"
+                                             : "HTTP/1.1 200 OK\r\n";
+        const std::string resp =
+            status_line +
+            "Content-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+            std::to_string(upstream_json_body.size()) + "\r\n\r\n" +
+            std::string(upstream_json_body);
+        (void)send_all(up_pair[1], resp);
+        ::close(up_pair[1]);
+      });
+    }
+
+    std::thread client([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(cli_pair[0]);
+      const std::string req =
+          "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+          "Host: 127.0.0.1:3425\r\n"
+          "Connection: close\r\n"
+          "Content-Length: " +
+          std::to_string(body_payload.size()) + "\r\n\r\n" +
+          std::string(body_payload);
+      (void)send_all(cli_pair[0], req);
+      resp_out = read_full_http_response_body(cli_pair[0], &status_out);
+      ::close(cli_pair[0]);
+    });
+
+    UpstreamPool pool([&](const UpstreamTargetSpec& spec, int) {
+      dialed_ports.push_back(spec.port);
+      return up_pair[0];
+    });
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(cli_pair[1], pool, sa, ca);
+    ::close(cli_pair[1]);
+
+    client.join();
+    if (upstream.joinable()) {
+      upstream.join();
+    }
+  };
+
+  static constexpr std::string_view kConfReq =
+      R"({"model":"corp-pro","stream":false,"messages":[{"role":"user","content":"// @confidential\nvoid VaultKey();"}]})";
+  static constexpr std::string_view kNormalReq =
+      R"({"model":"corp-pro","stream":false,"messages":[{"role":"user","content":"hello world"}]})";
+
+  std::uint16_t st = 0;
+  std::string body;
+
+  // 1. Primary zdr_a (port 9101) returns HTTP 429 -> enters cooldown
+  run_tx(kConfReq, 429, R"({"error":"rate_limited"})", true, st, body);
+  EXPECT_EQ(st, 429);
+  ASSERT_EQ(dialed_ports.size(), 1u);
+  EXPECT_EQ(dialed_ports[0], 9101);
+
+  // 2. Next @confidential request automatically switches within Tier 1 to zdr_b (port 9102)
+  run_tx(kConfReq, 200,
+         R"({"id":"zdr_b_ok","choices":[{"message":{"content":"served_by_zdr_b"}}]})",
+         true, st, body);
+  EXPECT_EQ(st, 200);
+  EXPECT_TRUE(body.find("served_by_zdr_b") != std::string::npos);
+  ASSERT_EQ(dialed_ports.size(), 2u);
+  EXPECT_EQ(dialed_ports[1], 9102);
+  EXPECT_EQ(gateway.metrics_snapshot().failover_requests, 1u);
+
+  // 3. zdr_b (port 9102) also triggers 429 -> all Tier 1 accounts now cooling down
+  run_tx(kNormalReq, 429, R"({"error":"rate_limited_b"})", true, st, body);
+  EXPECT_EQ(st, 429);
+  ASSERT_EQ(dialed_ports.size(), 3u);
+  EXPECT_EQ(dialed_ports[2], 9102);
+
+  // 4. @confidential request MUST fail closed with ZERO dials to Tier 3 web_sidecar (4982)!
+  run_tx(kConfReq, 200, "{}", false, st, body);
+  EXPECT_EQ(st, 400);
+  EXPECT_TRUE(body.find("confidential_blocked_cross_tier") != std::string::npos);
+  EXPECT_EQ(dialed_ports.size(), 3u);
+
+  // 5. Non-confidential request ALSO fails closed under no_cross_tier_failover=true with ZERO dials to 4982!
+  run_tx(kNormalReq, 200, "{}", false, st, body);
+  EXPECT_EQ(st, 503);
+  EXPECT_TRUE(body.find("cross_tier_failover_blocked") != std::string::npos);
+  EXPECT_EQ(dialed_ports.size(), 3u);
+}
+
 int main() {
   return lexweir::guards::harness::run_all_tests();
 }
