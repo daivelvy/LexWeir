@@ -16,6 +16,7 @@ set -euo pipefail
 # 7. Clean merge with diverged origin/main runs guards on the merged tree (seeing both PR and main changes) and passes.
 # 8. Strict SHA verification fails closed (sha_mismatch=true, rc=98) when FETCH_HEAD != headRefOid.
 # 9. --skip-pending-ci skips PRs with QUEUED/IN_PROGRESS statusCheckRollup while default mode prepares them with ci_status="pending".
+# 10. Per-PR `git worktree add --detach` failure fails closed (worktree_add_failed=true, rc=94) and continues processing remaining PRs.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_SRC_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -211,6 +212,12 @@ EOF
   git push origin "${MAIN_COMMIT}:refs/pull/120/head" >/dev/null 2>&1
   echo "SHA_120=${MAIN_COMMIT}" >>"$SHA_MAP_FILE"
 
+  # PR #121 & #122: Multi-PR loop resilience when `git worktree add --detach` fails on PR #121
+  git push origin "${MAIN_COMMIT}:refs/pull/121/head" >/dev/null 2>&1
+  echo "SHA_121=${MAIN_COMMIT}" >>"$SHA_MAP_FILE"
+  git push origin "${MAIN_COMMIT}:refs/pull/122/head" >/dev/null 2>&1
+  echo "SHA_122=${MAIN_COMMIT}" >>"$SHA_MAP_FILE"
+
   git checkout -q main
 )
 
@@ -244,6 +251,41 @@ cat >"${STUB_BIN}/gh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "\${1:-}" == "pr" && "\${2:-}" == "list" ]]; then
+  if [[ "\${STUB_GH_LIST_MODE:-default}" == "wt-fail" ]]; then
+    cat <<'JSON'
+[
+  {
+    "number": 121,
+    "title": "fix: PR A whose worktree add fails",
+    "isDraft": false,
+    "headRefOid": "${SHA_121}",
+    "headRefName": "fix/pr-121-wt-fail",
+    "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
+    "comments": [],
+    "files": [{"path": "tests/net/CMakeLists.txt"}]
+  },
+  {
+    "number": 122,
+    "title": "feat: PR B processed cleanly after PR A worktree failure",
+    "isDraft": false,
+    "headRefOid": "${SHA_122}",
+    "headRefName": "feat/pr-122-after-wt-fail",
+    "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [
+      {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "SUCCESS"}
+    ],
+    "comments": [],
+    "files": [{"path": "src/cli/main.cpp"}]
+  }
+]
+JSON
+    exit 0
+  fi
   cat <<'JSON'
 [
   {
@@ -655,8 +697,8 @@ if d101:
         errors.append(f"PR #101 stop_line_hits mismatch: {d101.get('stop_line_hits')!r}")
     if d101.get("ctest_discovered_count") != 12 or d101.get("ctest_exit_code") != 0:
         errors.append(f"PR #101 ctest summary mismatch: {d101}")
-    if d101.get("merge_conflict") is not False or d101.get("sha_mismatch") is not False:
-        errors.append(f"PR #101 conflict/sha flags mismatch: {d101}")
+    if d101.get("merge_conflict") is not False or d101.get("sha_mismatch") is not False or d101.get("worktree_add_failed") is not False:
+        errors.append(f"PR #101 conflict/sha/wt flags mismatch: {d101}")
     if d101.get("ci_status") != "pass" or d101.get("github_mergeable") != "MERGEABLE":
         errors.append(f"PR #101 CI/mergeable metadata mismatch: {d101}")
 
@@ -950,4 +992,60 @@ else:
         assert r["reason"] in fallback_js, f"Missing patch_rule reason in fallbackConfig: {r['reason']}"
 PY
 
-echo "[PASS] review_prep_test.sh verified stop_lines.json SSOT, merge-conflict probe, merged-tree guard execution, strict SHA verification, --skip-pending-ci, delimiter/FD isolation, --force, and --min-tests floor."
+# Verify per-PR `git worktree add --detach` failure on PR #121 fails closed (worktree_add_failed=true, rc=94)
+# AND continues processing PR #122 cleanly without aborting the loop.
+WT_FAIL_BIN="${TMP_ROOT}/wt-fail-bin"
+WT_FAIL_DIR="${TMP_ROOT}/reports-wt-fail"
+REAL_GIT="$(command -v git)"
+mkdir -p "$WT_FAIL_BIN" "$WT_FAIL_DIR"
+cat >"${WT_FAIL_BIN}/git" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "worktree" && "\${2:-}" == "add" && "\$*" == *"pr-121-"* ]]; then
+  echo "fatal: simulated git worktree add failure for PR 121" >&2
+  exit 128
+fi
+exec "${REAL_GIT}" "\$@"
+EOF
+chmod +x "${WT_FAIL_BIN}/git"
+
+set +e
+WT_FAIL_OUT="$(
+  cd "$WORK_REPO" &&
+  PATH="${WT_FAIL_BIN}:${STUB_BIN}:${PATH}" STUB_GH_LIST_MODE="wt-fail" STUB_CTEST_COUNT=12 \
+    bash scripts/agent/review_prep.sh --out-dir "$WT_FAIL_DIR" 2>&1
+)"
+WT_FAIL_RC=$?
+set -e
+if [[ "$WT_FAIL_RC" -ne 0 ]]; then
+  echo "[FAIL] review_prep.sh aborted multi-PR loop (rc=${WT_FAIL_RC}) when git worktree add failed on PR #121! Output:" >&2
+  printf '%s\n' "$WT_FAIL_OUT" >&2
+  exit 1
+fi
+python3 - "$WT_FAIL_DIR" "$WT_FAIL_OUT" <<'PY'
+import json, os, sys
+
+out_dir, out = sys.argv[1], sys.argv[2]
+assert "PENDING_PRS=2" in out, f"Expected PENDING_PRS=2 after PR #121 worktree failure + PR #122 success, got:\n{out}"
+assert "PR=#121 " in out and "ABLATION_RC=94 CTEST_RC=94" in out, f"Missing rc=94 status line for PR #121:\n{out}"
+assert "PR=#122 " in out and "ABLATION_RC=0 CTEST_RC=0 CTESTS=12" in out, f"Missing clean pass status line for PR #122:\n{out}"
+
+with open(os.path.join(out_dir, "pr-121-summary.json"), encoding="utf-8") as f:
+    d121 = json.load(f)
+assert d121["worktree_add_failed"] is True, f"Expected worktree_add_failed=true for PR #121, got {d121}"
+assert d121["base_fetch_failed"] is False and d121["sha_mismatch"] is False and d121["merge_conflict"] is False
+assert d121["ablation_exit_code"] == 94 and d121["ctest_exit_code"] == 94
+assert d121["stop_line_hits"] == ["tests/net/CMakeLists.txt"], f"Expected fail-closed patch_rule Stop-Line hit when worktree add fails: {d121}"
+assert any("worktree add failed" in r.get("reason", "") for r in d121["stop_line_reasons"]), f"Expected 'worktree add failed' reason: {d121}"
+with open(d121["ablation_log"], encoding="utf-8") as f:
+    log121 = f.read()
+assert "simulated git worktree add failure for PR 121" in log121, f"Missing captured worktree stderr in log:\n{log121}"
+assert "stub ablation ok" not in log121, "PR #121 should not have run ablation after worktree add failure!"
+
+with open(os.path.join(out_dir, "pr-122-summary.json"), encoding="utf-8") as f:
+    d122 = json.load(f)
+assert d122["worktree_add_failed"] is False, f"Expected worktree_add_failed=false for PR #122, got {d122}"
+assert d122["ablation_exit_code"] == 0 and d122["ctest_exit_code"] == 0 and d122["ctest_discovered_count"] == 12
+assert d122["stop_line_hits"] == []
+PY
+
+echo "[PASS] review_prep_test.sh verified stop_lines.json SSOT, merge-conflict probe, merged-tree guard execution, strict SHA verification, per-PR worktree-add fail-closed isolation, --skip-pending-ci, delimiter/FD isolation, --force, and --min-tests floor."

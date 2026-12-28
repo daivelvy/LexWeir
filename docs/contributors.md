@@ -18,7 +18,7 @@ When multiple developers—or multiple Coding Agents (`ZCode`, `Claude Code`, `C
 
 1. **One GitHub Issue = One Git Worktree + One Feature Branch**:
    - Never run two concurrent coding sessions inside the same checkout directory (prevents one session from staging or overwriting another session's files).
-   - Use `scripts/agent/claim_issue.sh` to atomically pick the lowest-numbered unblocked `ready` Issue (skipping issues whose `Depends on #N` / `Blocked by #N` / `前置依赖 #N` blockers are still open), pre-flight validate state & branch/worktree availability before touching labels, swap `ready` -> `in-progress` (with automatic rollback on `git worktree add` failure), and spawn an isolated worktree from `origin/main` (pass `--issue <num> --force` to explicitly re-claim an already `in-progress` issue):
+   - Use `scripts/agent/claim_issue.sh` to atomically pick the lowest-numbered unblocked `ready` Issue (stripping fenced code blocks before scanning `Depends on #N` / `Blocked by #N` / `前置依赖 #N` blockers), pre-flight validate state & branch/worktree availability before touching labels, swap `ready` -> `in-progress` (with automatic rollback on `git worktree add` failure), and spawn an isolated worktree from `origin/main` (pass `--issue <num> --force` to explicitly re-claim an already `in-progress` issue):
 
      ```bash
      bash scripts/agent/claim_issue.sh [--issue <num>] [--force] [--dry-run]
@@ -42,7 +42,7 @@ To keep the repository strictly free of stale design proposals that poison Codin
 5. **UI / Interface Incremental Workflow (Magpie Style)**:
    - UI proposals, wireframes, screenshots, and interaction state specs live directly in **GitHub Issues** (no `docs/rfcs/` and no separate spec repo).
    - Merged UI routes, state transitions, and JSON API contracts are maintained as a normal subsystem under `docs/subsystems/` (for example, `docs/subsystems/gui-shell.md`) recording **only** current merged runtime truth.
-   - Split non-trivial UI work into small incremental Issues (read-only API contract -> minimal UI MVP -> interactive write actions). Every local UI endpoint must bind strictly to `127.0.0.1`, enforce `Host` DNS-rebinding checks, and never expose plaintext cookies or session secrets. Close code, automated tests, subsystem doc updates, and manual visual checks in the **same PR**.
+   - Split non-trivial UI work into small incremental Issues (read-only API contract -> minimal UI MVP -> interactive write actions). Every local UI endpoint must bind strictly to `127.0.0.1` (statically enforced by `LOOPBACK_ONLY_BIND` in `tests/guards/arch_guard_test.cpp`), enforce `Host` DNS-rebinding checks, and never expose plaintext cookies or session secrets. For UI PRs, perform headless browser screenshot verification across **normal, empty, and error states** whenever a headless browser tool is available (recording verification evidence in the PR); if unavailable in the current environment, disclose the gap explicitly in the PR's `Explicit Unverified List`. Close code, automated tests, subsystem doc updates, and visual checks in the **same PR**.
 
 ## 3. Maintainer Stop-Lines (What Halts Autonomous Merge)
 

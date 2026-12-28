@@ -20,9 +20,15 @@ struct StrippedCodeLine {
   std::string code;  // Comments & string/char literal bodies replaced with spaces
 };
 
+struct StringLiteral {
+  std::size_t line{1};
+  std::string value;
+};
+
 struct ScannedTranslationUnit {
   std::vector<IncludeDirective> includes;
   std::vector<StrippedCodeLine> lines;
+  std::vector<StringLiteral> string_literals;
 };
 
 // Lexical C++20 scanner that strips // line comments, /* ... */ block comments,
@@ -47,6 +53,8 @@ inline ScannedTranslationUnit scan_cpp_source(std::string_view src) {
   int brace_depth = 0;
   int line_start_brace_depth = 0;
   std::string clean_line;
+  std::string cur_string;
+  std::size_t cur_string_line = 1;
 
   auto flush_line = [&]() {
     // Parse #include directive if present on this stripped line.
@@ -122,6 +130,8 @@ inline ScannedTranslationUnit scan_cpp_source(std::string_view src) {
     if (c == '\n') {
       if (state == State::kLineComment) {
         state = State::kCode;
+      } else if (state == State::kRawStringLiteral) {
+        cur_string += '\n';
       }
       try_extract_include(i, clean_line, current_line);
       flush_line();
@@ -157,6 +167,8 @@ inline ScannedTranslationUnit scan_cpp_source(std::string_view src) {
               (nl == std::string_view::npos || paren < nl)) {
             raw_delim = ")" + std::string(src.substr(i + 2, paren - (i + 2))) + "\"";
             state = State::kRawStringLiteral;
+            cur_string.clear();
+            cur_string_line = current_line;
             clean_line += "\"\"";
             i = paren + 1;
             break;
@@ -164,6 +176,8 @@ inline ScannedTranslationUnit scan_cpp_source(std::string_view src) {
         }
         if (c == '"') {
           state = State::kStringLiteral;
+          cur_string.clear();
+          cur_string_line = current_line;
           clean_line += '"';
           ++i;
           break;
@@ -204,13 +218,19 @@ inline ScannedTranslationUnit scan_cpp_source(std::string_view src) {
 
       case State::kStringLiteral: {
         if (c == '\\' && i + 1 < src.size() && src[i + 1] != '\n') {
+          cur_string += c;
+          cur_string += src[i + 1];
           clean_line += "  ";
           i += 2;
         } else if (c == '"') {
           state = State::kCode;
+          out.string_literals.push_back(
+              StringLiteral{cur_string_line, std::move(cur_string)});
+          cur_string.clear();
           clean_line += '"';
           ++i;
         } else {
+          cur_string += c;
           clean_line += ' ';
           ++i;
         }
@@ -220,9 +240,13 @@ inline ScannedTranslationUnit scan_cpp_source(std::string_view src) {
       case State::kRawStringLiteral: {
         if (src.substr(i, raw_delim.size()) == raw_delim) {
           state = State::kCode;
+          out.string_literals.push_back(
+              StringLiteral{cur_string_line, std::move(cur_string)});
+          cur_string.clear();
           clean_line += ' ';
           i += raw_delim.size();
         } else {
+          cur_string += c;
           clean_line += ' ';
           ++i;
         }
@@ -265,6 +289,25 @@ inline bool contains_identifier_token(std::string_view code,
     const bool left_ok = (pos == 0) || !is_ident_char(code[pos - 1]);
     const std::size_t end = pos + token.size();
     const bool right_ok = (end >= code.size()) || !is_ident_char(code[end]);
+    if (left_ok && right_ok) {
+      return true;
+    }
+    pos += 1;
+  }
+  return false;
+}
+
+inline bool contains_ipv4_wildcard(std::string_view text) noexcept {
+  constexpr std::string_view kWildcard = "0.0.0.0";
+  auto is_digit = [](char ch) noexcept {
+    return ch >= '0' && ch <= '9';
+  };
+
+  std::size_t pos = 0;
+  while ((pos = text.find(kWildcard, pos)) != std::string_view::npos) {
+    const bool left_ok = (pos == 0) || !is_digit(text[pos - 1]);
+    const std::size_t end = pos + kWildcard.size();
+    const bool right_ok = (end >= text.size()) || !is_digit(text[end]);
     if (left_ok && right_ok) {
       return true;
     }

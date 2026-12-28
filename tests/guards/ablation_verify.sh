@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Magpie-style "Break it on purpose" (Red-Green Ablation) verification runner.
-# Verifies 6 C++20 physical/memory mutations + 2 multi-contributor doc/naming
+# Verifies 7 C++20 physical/memory/security mutations + 2 multi-contributor doc/naming
 # mutations all fail RED, then verifies the clean working tree passes GREEN.
 
 set -euo pipefail
@@ -59,7 +59,7 @@ expect_doc_red() {
   fi
 }
 
-echo "[2/3] Running 8 Break-It-On-Purpose (Red) ablation mutations..."
+echo "[2/3] Running 9 Break-It-On-Purpose (Red) ablation mutations..."
 
 # Mutation 1: Upward physical layer dependency (L1 pipeline -> L3 net)
 reset_scratch_repo
@@ -96,13 +96,18 @@ static const RE2 kEagerGlobalRegex("sk-[a-zA-Z0-9]{32}");
 EOF
 expect_cpp_red "Namespace-scope eager static RE2 compilation"
 
-# Mutation 7: Proposal doc reintroduced under docs/rfcs/ instead of GitHub Issues
+# Mutation 7: Wildcard bind literal ("0.0.0.0") in src/net/ (LOOPBACK_ONLY_BIND)
+reset_scratch_repo
+printf '\ninline constexpr const char* kWildcardBind = "0.0.0.0";\n' >> "${TMP_WORK}/mutated/src/net/upstream_tier.hpp"
+expect_cpp_red "Wildcard bind literal \"0.0.0.0\" in src/net (LOOPBACK_ONLY_BIND)"
+
+# Mutation 8: Proposal doc reintroduced under docs/rfcs/ instead of GitHub Issues
 reset_scratch_repo
 mkdir -p "${TMP_WORK}/mutated/docs/rfcs"
 printf '# Stale Proposal\n' > "${TMP_WORK}/mutated/docs/rfcs/stale-proposal.md"
 expect_doc_red "Proposal doc reintroduced under docs/rfcs/ instead of GitHub Issues"
 
-# Mutation 8: Legacy 'aigw' naming drift reintroduced
+# Mutation 9: Legacy 'aigw' naming drift reintroduced
 reset_scratch_repo
 printf '\n// legacy __AIGW_SEC_0001_ drift\n' >> "${TMP_WORK}/mutated/src/pipeline/pipeline_types.hpp"
 expect_doc_red "Deprecated 'aigw' naming drift in source tree"
@@ -112,4 +117,4 @@ echo "[3/3] Running Clean-Tree (Green) architecture, arena zero-heap & doc contr
 "${TMP_WORK}/arena_budget_guard_test"
 "${PYTHON_BIN}" "${REPO_ROOT}/tests/guards/doc_contract_guard.py" "${REPO_ROOT}"
 
-echo "ALL MULTI-CONTRIBUTOR C++20 & DOC CONTRACT GUARDS VERIFIED (8 RED ABLATIONS + 3 GREEN SUITES)."
+echo "ALL MULTI-CONTRIBUTOR C++20 & DOC CONTRACT GUARDS VERIFIED (9 RED ABLATIONS + 3 GREEN SUITES)."
