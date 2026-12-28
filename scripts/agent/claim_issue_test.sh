@@ -7,6 +7,7 @@ set -euo pipefail
 # 3. `--issue <num>` rejects already `in-progress` issue (exit 4) unless `--force` is passed.
 # 4. `--issue <num>` rejects non-OPEN issue (exit 3) with zero mutations.
 # 5. Auto-pickup skips lower-numbered `ready` issues with open blockers (`Depends on #N`, `Blocked by #N`, `前置依赖 #N`),
+#    ignores blocker references inside fenced code blocks (``` and ~~~),
 #    claims the next unblocked `ready` issue (including one whose dependency is CLOSED),
 #    and returns QUEUE_EMPTY=1 + ALL_BLOCKED=1 cleanly when all `ready` issues are blocked.
 
@@ -85,6 +86,13 @@ if [[ "${1:-}" == "issue" && "${2:-}" == "list" ]]; then
   {"number":61,"title":"Blocked By Chinese Dep 59","state":"OPEN","labels":[{"name":"ready"}],"body":"- **接口前置依赖**：需先合入 #59"}
 ]
 JSON
+    elif [[ "$MODE" == "fenced" ]]; then
+      cat <<'JSON'
+[
+  {"number":63,"title":"Fenced Then Real Blocker","state":"OPEN","labels":[{"name":"ready"}],"body":"```markdown\nDepends on #999\n```\nReal blocker: Depends on #59"},
+  {"number":64,"title":"Only Fenced Code Block Refs","state":"OPEN","labels":[{"name":"ready"}],"body":"Example only:\n```text\nDepends on #999\nBlocked by #59\n```\n~~~markdown\n前置依赖 #58\n~~~\nNo real blockers."}
+]
+JSON
     else
       cat <<'JSON'
 [
@@ -96,14 +104,17 @@ JSON
     fi
     exit 0
   else
-    # Open issues list: #58 and #59 are OPEN; #10 is NOT in open list (CLOSED)
+    # Open issues list: #58, #59, #999 are OPEN; #10 is NOT in open list (CLOSED)
     cat <<'JSON'
 [
   {"number":58},
   {"number":59},
   {"number":60},
   {"number":61},
-  {"number":62}
+  {"number":62},
+  {"number":63},
+  {"number":64},
+  {"number":999}
 ]
 JSON
     exit 0
@@ -305,4 +316,38 @@ if grep -Fq "issue edit" "$LOG_FILE"; then
   exit 1
 fi
 
-echo "[PASS] claim_issue_test.sh verified pre-flight branch/state checks, worktree-failure label rollback, --force re-claim, and dependency-aware auto-pickup."
+# Case 5c: Fenced code block `Depends on #999` / `Blocked by #59` / `前置依赖 #58` does NOT falsely block claiming #64,
+# while a real `Depends on #59` AFTER a closed fence in #63 STILL blocks #63 (and ignores fenced #999).
+: >"$LOG_FILE"
+OUT5C="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_LIST_MODE="fenced" \
+    bash scripts/agent/claim_issue.sh
+)"
+if ! grep -Fq "SKIPPED_BLOCKED=#63 (waiting on #59)" <<<"$OUT5C"; then
+  echo "[FAIL] Case 5c expected #63 to be skipped only on real blocker #59 (ignoring fenced #999), got:\n$OUT5C" >&2
+  exit 1
+fi
+if grep -Fq "#999" <<<"$OUT5C"; then
+  echo "[FAIL] Case 5c leaked fenced #999 into blocker output:\n$OUT5C" >&2
+  exit 1
+fi
+if grep -Fq "SKIPPED_BLOCKED=#64" <<<"$OUT5C"; then
+  echo "[FAIL] Case 5c falsely blocked #64 on fenced code block refs:\n$OUT5C" >&2
+  exit 1
+fi
+if ! grep -Fq "ISSUE_NUMBER=64" <<<"$OUT5C"; then
+  echo "[FAIL] Case 5c expected ISSUE_NUMBER=64 to be claimed, got:\n$OUT5C" >&2
+  exit 1
+fi
+if [[ ! -d "${TMP_ROOT}/lexweir-issue-64" ]]; then
+  echo "[FAIL] Case 5c expected worktree ${TMP_ROOT}/lexweir-issue-64 to exist." >&2
+  exit 1
+fi
+if ! grep -Fq "issue edit 64 --remove-label ready --add-label in-progress" "$LOG_FILE"; then
+  echo "[FAIL] Case 5c did not claim issue #64. Calls:" >&2
+  cat "$LOG_FILE" >&2
+  exit 1
+fi
+
+echo "[PASS] claim_issue_test.sh verified pre-flight branch/state checks, worktree-failure label rollback, --force re-claim, fenced-code-block blocker filtering, and dependency-aware auto-pickup."

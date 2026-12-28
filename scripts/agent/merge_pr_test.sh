@@ -16,6 +16,8 @@ set -euo pipefail
 # 5. Dirty matching worktree is preserved with a WARNING to stderr (and local branch kept while checked out),
 #    while an unrelated worktree on a different branch referenced in `Closes` is also preserved.
 # 6. Remote branch deletion failure surfaces a clear WARNING to stderr (not silently hidden).
+# 7. Local `main` fast-forward failure (diverged local `main`) and unreachable base `git fetch` failure
+#    both warn on stderr instead of aborting before `git worktree prune`, and stale prunable worktrees are pruned.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MERGE_PR_SRC="${SCRIPT_DIR}/merge_pr.sh"
@@ -36,6 +38,10 @@ UNRELATED_78="${TMP_ROOT}/lexweir-issue-78"
 WT_79="${TMP_ROOT}/lexweir-issue-79"
 WT_80="${TMP_ROOT}/lexweir-issue-80"
 WT_81="${TMP_ROOT}/lexweir-issue-81"
+WT_82="${TMP_ROOT}/lexweir-issue-82"
+WT_83="${TMP_ROOT}/lexweir-issue-83"
+WT_STALE_1="${TMP_ROOT}/lexweir-stale-prune-1"
+WT_STALE_2="${TMP_ROOT}/lexweir-stale-prune-2"
 STUB_BIN="${TMP_ROOT}/bin"
 LOG_FILE="${TMP_ROOT}/gh-calls.log"
 mkdir -p "$BARE_ORIGIN" "$WORK_REPO" "$UNRELATED_78" "$STUB_BIN"
@@ -137,6 +143,34 @@ JSON
 JSON
       exit 0
       ;;
+    305)
+      cat <<JSON
+{
+  "number": 305,
+  "state": "OPEN",
+  "headRefOid": "\${STUB_PR305_SHA:?}",
+  "headRefName": "feat/issue-82-diverge-prune",
+  "baseRefName": "main",
+  "body": "Closes #82",
+  "labels": [{"name": "auto-reviewed:low-risk"}]
+}
+JSON
+      exit 0
+      ;;
+    306)
+      cat <<JSON
+{
+  "number": 306,
+  "state": "OPEN",
+  "headRefOid": "\${STUB_PR306_SHA:?}",
+  "headRefName": "feat/issue-83-fetch-fail-prune",
+  "baseRefName": "nonexistent-base-ref",
+  "body": "Closes #83",
+  "labels": [{"name": "auto-reviewed:low-risk"}]
+}
+JSON
+      exit 0
+      ;;
     *)
       echo "unexpected pr view: \$*" >&2
       exit 1
@@ -151,6 +185,10 @@ if [[ "\${1:-}" == "pr" && "\${2:-}" == "merge" ]]; then
     TARGET_SHA="\${STUB_PR303_SHA:?}"
   elif [[ "\$PR_NUM" == "304" ]]; then
     TARGET_SHA="\${STUB_PR304_SHA:?}"
+  elif [[ "\$PR_NUM" == "305" ]]; then
+    TARGET_SHA="\${STUB_PR305_SHA:?}"
+  elif [[ "\$PR_NUM" == "306" ]]; then
+    TARGET_SHA="\${STUB_PR306_SHA:?}"
   fi
   # Simulate GitHub advancing origin/main to TARGET_SHA upon merge
   git --git-dir="${BARE_ORIGIN}" update-ref refs/heads/main "\${TARGET_SHA}"
@@ -408,4 +446,102 @@ if ! grep -Fq "WARNING:" "$ERR6" || ! grep -Fq "origin/feat/issue-81-remote-fail
   exit 1
 fi
 
-echo "[PASS] merge_pr_test.sh verified SHA mismatch fail-closed, closed PR fail-closed, fenced-code-block filtering, --dry-run, branch-matched clean worktree removal (no --force/rm -rf), dirty worktree preservation with warning, unrelated Closes path preservation, remote delete error warning, linked-issue untagging, and local main fast-forward."
+# Case 7a: Diverged local `main` causes `git merge --ff-only` to fail -> warns on stderr, still runs `git worktree prune`.
+(
+  cd "$WORK_REPO"
+  git worktree add "$WT_82" -b feat/issue-82-diverge-prune origin/main >/dev/null 2>&1
+  (
+    cd "$WT_82"
+    echo "feature 82" >feature82.txt
+    git add feature82.txt
+    git commit -m "feat: implement issue 82" >/dev/null 2>&1
+    git push origin feat/issue-82-diverge-prune >/dev/null 2>&1
+  )
+  # Create a stale prunable worktree entry (directory deleted without `git worktree remove`)
+  git worktree add "$WT_STALE_1" -b feat/stale-prune-1 origin/main >/dev/null 2>&1
+  rm -rf "$WT_STALE_1"
+  # Diverge local `main` with a local-only commit so `git merge --ff-only origin/main` MUST fail
+  echo "local diverged commit" >local-diverged.txt
+  git add local-diverged.txt
+  git commit -m "local: diverge main" >/dev/null 2>&1
+)
+PR305_SHA="$(git -C "$WT_82" rev-parse HEAD)"
+
+if ! git -C "$WORK_REPO" worktree list --porcelain | grep -Fq "lexweir-stale-prune-1"; then
+  echo "[FAIL] Case 7a setup failed: expected stale prunable worktree entry before merge_pr.sh" >&2
+  exit 1
+fi
+
+: >"$LOG_FILE"
+ERR7A="${TMP_ROOT}/case7a.stderr"
+set +e
+OUT7A="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_PR305_SHA="$PR305_SHA" \
+    bash scripts/agent/merge_pr.sh --pr 305 --sha "$PR305_SHA" --method squash 2>"$ERR7A"
+)"
+RC7A=$?
+set -e
+if [[ "$RC7A" -ne 0 ]]; then
+  echo "[FAIL] Case 7a merge_pr.sh aborted (rc=${RC7A}) on diverged main fast-forward failure instead of warning and pruning! stderr:" >&2
+  cat "$ERR7A" >&2
+  exit 1
+fi
+if ! grep -Fq "WARNING:" "$ERR7A" || ! grep -Fq "Failed to fast-forward local 'main'" "$ERR7A"; then
+  echo "[FAIL] Case 7a expected WARNING on stderr for diverged main fast-forward failure! stderr:" >&2
+  cat "$ERR7A" >&2
+  exit 1
+fi
+if [[ -e "$WT_82" ]]; then
+  echo "[FAIL] Case 7a did not remove clean matching worktree ${WT_82}!" >&2
+  exit 1
+fi
+if git -C "$WORK_REPO" worktree list --porcelain | grep -Fq "lexweir-stale-prune-1"; then
+  echo "[FAIL] Case 7a did NOT execute 'git worktree prune' after fast-forward failure! Worktrees:" >&2
+  git -C "$WORK_REPO" worktree list --porcelain >&2
+  exit 1
+fi
+
+# Case 7b: Unreachable base ref `git fetch` failure -> warns on stderr, still runs `git worktree prune`.
+(
+  cd "$WORK_REPO"
+  git worktree add "$WT_83" -b feat/issue-83-fetch-fail-prune origin/main >/dev/null 2>&1
+  (
+    cd "$WT_83"
+    echo "feature 83" >feature83.txt
+    git add feature83.txt
+    git commit -m "feat: implement issue 83" >/dev/null 2>&1
+    git push origin feat/issue-83-fetch-fail-prune >/dev/null 2>&1
+  )
+  git worktree add "$WT_STALE_2" -b feat/stale-prune-2 origin/main >/dev/null 2>&1
+  rm -rf "$WT_STALE_2"
+)
+PR306_SHA="$(git -C "$WT_83" rev-parse HEAD)"
+
+: >"$LOG_FILE"
+ERR7B="${TMP_ROOT}/case7b.stderr"
+set +e
+OUT7B="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_PR306_SHA="$PR306_SHA" \
+    bash scripts/agent/merge_pr.sh --pr 306 --sha "$PR306_SHA" --method squash 2>"$ERR7B"
+)"
+RC7B=$?
+set -e
+if [[ "$RC7B" -ne 0 ]]; then
+  echo "[FAIL] Case 7b merge_pr.sh aborted (rc=${RC7B}) on base fetch failure instead of warning and pruning! stderr:" >&2
+  cat "$ERR7B" >&2
+  exit 1
+fi
+if ! grep -Fq "WARNING:" "$ERR7B" || ! grep -Fq "Failed to fetch 'origin/nonexistent-base-ref'" "$ERR7B"; then
+  echo "[FAIL] Case 7b expected WARNING on stderr for base fetch failure! stderr:" >&2
+  cat "$ERR7B" >&2
+  exit 1
+fi
+if git -C "$WORK_REPO" worktree list --porcelain | grep -Fq "lexweir-stale-prune-2"; then
+  echo "[FAIL] Case 7b did NOT execute 'git worktree prune' after fetch failure! Worktrees:" >&2
+  git -C "$WORK_REPO" worktree list --porcelain >&2
+  exit 1
+fi
+
+echo "[PASS] merge_pr_test.sh verified SHA mismatch fail-closed, closed PR fail-closed, fenced-code-block filtering, --dry-run, branch-matched clean worktree removal (no --force/rm -rf), dirty worktree preservation with warning, unrelated Closes path preservation, remote delete error warning, linked-issue untagging, local main fast-forward, and reliable git worktree prune on fetch/ff-only failure."

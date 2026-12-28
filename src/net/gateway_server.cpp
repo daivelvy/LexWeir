@@ -160,7 +160,7 @@ class ChainedBridgeAndShimHook final : public pipeline::PipelineHook {
   policy::UpstreamEndpointPolicy dummy;
   dummy.id = "probe";
   dummy.host = "127.0.0.1";
-  const auto probe = policy::evaluate_agent_route("0.0.0.0", raw_target, headers, {}, dummy);
+  const auto probe = policy::evaluate_agent_route("preclassify-probe", raw_target, headers, {}, dummy);
   return probe.agent;
 }
 

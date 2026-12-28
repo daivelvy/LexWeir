@@ -39,7 +39,7 @@ Violating the project workflow or improvising outside these rules is strictly fo
 Never run only a single cherry-picked unit test. Every PR must pass and report:
 
 ```bash
-# 1. 8-way C++20 architecture, zero-heap & doc contract Red-Green ablation gates
+# 1. 9-way C++20 architecture, zero-heap, loopback & doc contract Red-Green ablation gates
 bash tests/guards/ablation_verify.sh
 
 # 2. CMake + CTest guard & contract target verification

@@ -276,10 +276,13 @@ for issue_num in "${LINKED_ISSUES[@]+"${LINKED_ISSUES[@]}"}"; do
   gh issue edit "$issue_num" --remove-label in-progress >/dev/null 2>&1 || true
 done
 
-# 6. Fast-forward clean local base branch & prune worktrees
-git -C "$REPO_ROOT" fetch origin "$BASE_REF"
-if [[ "$CUR_BRANCH" == "$BASE_REF" && -z "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
-  git -C "$REPO_ROOT" merge --ff-only "origin/${BASE_REF}"
+# 6. Fast-forward clean local base branch & prune worktrees reliably
+if ! FETCH_OUT="$(git -C "$REPO_ROOT" fetch origin "$BASE_REF" 2>&1)"; then
+  echo "WARNING: Failed to fetch 'origin/${BASE_REF}' (skipping local fast-forward; will still prune worktrees): ${FETCH_OUT}" >&2
+elif [[ "$CUR_BRANCH" == "$BASE_REF" && -z "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
+  if ! FF_OUT="$(git -C "$REPO_ROOT" merge --ff-only "origin/${BASE_REF}" 2>&1)"; then
+    echo "WARNING: Failed to fast-forward local '${BASE_REF}' to 'origin/${BASE_REF}' (will still prune worktrees): ${FF_OUT}" >&2
+  fi
 else
   echo "NOTE: Skipped fast-forward of local '${BASE_REF}' (current branch='${CUR_BRANCH}' or working tree not clean)."
 fi

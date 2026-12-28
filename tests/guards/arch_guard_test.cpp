@@ -317,6 +317,44 @@ std::vector<GuardViolation> analyze_src_file(std::string_view rel_from_src,
         });
       }
     }
+
+    // Rule 6 (Static Loopback-Only Bind Guard):
+    // Prohibit wildcard bind tokens (INADDR_ANY, in6addr_any, IN6ADDR_ANY_INIT) in src/net/ and src/cli/.
+    if (mod.name == "net" || mod.name == "cli") {
+      static constexpr std::array<std::string_view, 3> kWildcardBindTokens = {
+          "INADDR_ANY",
+          "in6addr_any",
+          "IN6ADDR_ANY_INIT",
+      };
+      for (std::string_view tok : kWildcardBindTokens) {
+        if (contains_identifier_token(code, tok)) {
+          violations.push_back(GuardViolation{
+              "LOOPBACK_ONLY_BIND",
+              display_path,
+              line_entry.line,
+              "Module '" + mod.name + "' must bind loopback-only (127.0.0.1 / ::1); "
+              "wildcard bind token '" + std::string(tok) + "' is forbidden.",
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  // Rule 6B: Prohibit wildcard IPv4 bind literal "0.0.0.0" in code string literals
+  // (ignoring comments) inside src/net/ and src/cli/.
+  if (mod.name == "net" || mod.name == "cli") {
+    for (const auto& lit : tu.string_literals) {
+      if (contains_ipv4_wildcard(lit.value)) {
+        violations.push_back(GuardViolation{
+            "LOOPBACK_ONLY_BIND",
+            display_path,
+            lit.line,
+            "Module '" + mod.name + "' must bind loopback-only (127.0.0.1 / ::1); "
+            "wildcard bind string literal \"0.0.0.0\" is forbidden.",
+        });
+      }
+    }
   }
 
   return violations;
@@ -522,6 +560,52 @@ TEST(LexWeirArchGuards, AblationCatchesEagerStaticRe2AndIgnoresCommentsAndString
       "/* Also forbid #include <boost/asio.hpp> and net/upstream_tier.hpp */\n"
       "inline constexpr const char* kDoc = R\"doc(#include <regex> std::mutex)doc\";\n");
   EXPECT_TRUE(clean_with_comments.empty());
+}
+
+TEST(LexWeirArchGuards, AblationCatchesWildcardBindInNetAndCliAndAllowsLoopback) {
+  using namespace lexweir::guards;
+
+  // Wildcard bind identifiers in src/net/ and src/cli/ -> MUST FAIL
+  const auto net_inaddr_any = analyze_src_file(
+      "net/listener.hpp",
+      "#pragma once\n"
+      "inline unsigned long bind_addr() { return INADDR_ANY; }\n");
+  ASSERT_EQ(net_inaddr_any.size(), 1u);
+  EXPECT_EQ(net_inaddr_any[0].rule_id, "LOOPBACK_ONLY_BIND");
+
+  const auto cli_in6addr_any = analyze_src_file(
+      "cli/serve.hpp",
+      "#pragma once\n"
+      "inline auto bind_v6() { return in6addr_any; }\n");
+  ASSERT_EQ(cli_in6addr_any.size(), 1u);
+  EXPECT_EQ(cli_in6addr_any[0].rule_id, "LOOPBACK_ONLY_BIND");
+
+  // Wildcard bind string literals ("0.0.0.0" and raw strings) in src/net/ and src/cli/ -> MUST FAIL
+  const auto net_zero_ip = analyze_src_file(
+      "net/listener.hpp",
+      "#pragma once\n"
+      "inline constexpr const char* kHost = \"0.0.0.0\";\n");
+  ASSERT_EQ(net_zero_ip.size(), 1u);
+  EXPECT_EQ(net_zero_ip[0].rule_id, "LOOPBACK_ONLY_BIND");
+
+  const auto cli_zero_ip_raw = analyze_src_file(
+      "cli/console.hpp",
+      "#pragma once\n"
+      "inline constexpr const char* kBind = R\"(0.0.0.0:18080)\";\n");
+  ASSERT_EQ(cli_zero_ip_raw.size(), 1u);
+  EXPECT_EQ(cli_zero_ip_raw[0].rule_id, "LOOPBACK_ONLY_BIND");
+
+  // Loopback bindings, non-wildcard subnets ("10.0.0.0"), and comments mentioning
+  // INADDR_ANY / in6addr_any / "0.0.0.0" -> MUST PASS
+  const auto clean_loopback = analyze_src_file(
+      "net/loopback_listener.hpp",
+      "#pragma once\n"
+      "// Never bind INADDR_ANY, in6addr_any, or \"0.0.0.0\" on local endpoints.\n"
+      "/* Reject \"0.0.0.0\" at review time too. */\n"
+      "inline constexpr const char* kLoopback = \"127.0.0.1\";\n"
+      "inline constexpr const char* kPrivateNet = \"10.0.0.0\";\n"
+      "inline unsigned long loopback_v4() { return INADDR_LOOPBACK; }\n");
+  EXPECT_TRUE(clean_loopback.empty());
 }
 
 int main(int argc, char** argv) {

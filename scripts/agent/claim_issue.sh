@@ -81,9 +81,29 @@ def get_label_names(issue):
     }
 
 
+def strip_fenced_code_blocks(text):
+    out = []
+    fence_char = None
+    fence_len = 0
+    for line in text.splitlines():
+        stripped = line.lstrip(" \t")
+        if fence_char is None:
+            m = re.match(r"^(\x60{3,}|~{3,})", stripped)
+            if m:
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+            out.append(line)
+        else:
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", stripped):
+                fence_char = None
+                fence_len = 0
+    return "\n".join(out)
+
+
 def extract_blocker_nums(issue):
     self_num = int(issue["number"])
-    body = issue.get("body") or ""
+    body = strip_fenced_code_blocks(issue.get("body") or "")
     deps = []
     seen = set()
     for line in body.splitlines():
