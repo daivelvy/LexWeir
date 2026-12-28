@@ -24,8 +24,9 @@ Run the deterministic claim script from the repository root:
 bash scripts/agent/claim_issue.sh
 ```
 
-- Pass `--issue <num>` to claim a specific issue, or `--dry-run` to preview without mutating labels or worktrees.
-- If no open `ready` issue exists, report that the queue is empty and stop.
+- Pass `--issue <num>` to claim a specific issue, `--force` (only together with `--issue <num>`) to re-claim an issue already labeled `in-progress`, or `--dry-run` to preview without mutating labels or worktrees.
+- Auto-pickup is **dependency-aware**: it scans `ready` issue bodies for open blockers (`Depends on #N`, `Blocked by #N`, `前置依赖...#N`), skips blocked issues (`SKIPPED_BLOCKED=#<num>`), and claims the lowest-numbered unblocked `ready` issue. If no unblocked `ready` issue exists (`QUEUE_EMPTY=1`), report and stop.
+- Claiming is **transactional**: pre-flight checks validate `OPEN` state, absence of `in-progress` (unless `--force`), and availability of both `WORKTREE_PATH` and local branch before mutating GitHub labels; if `git worktree add` fails, labels roll back automatically (`in-progress` -> `ready`).
 - All subsequent reads, edits, builds, tests, and commits MUST happen inside the printed `WORKTREE_PATH`. Never edit files in the main checkout.
 
 ### 2. Inspect Scope and Stop-Lines
@@ -62,7 +63,19 @@ ctest --test-dir build-guards --output-on-failure
   3. Full `ablation_verify.sh` and `ctest` output
   4. Explicit Unverified List (never silently omit untested macOS/TTY/upstream paths)
   5. Synchronized `docs/subsystems/*.md` path
-  6. Note that final merge awaits SHA-locked review (`gh pr merge --match-head-commit <sha>`)
+  6. Note that final merge awaits SHA-locked review (`bash scripts/agent/merge_pr.sh --pr <num> --sha <sha>`)
+
+### 6. Rework Mode (`changes-requested` / Conflicting PRs)
+When picking up an open PR labeled `changes-requested` (or flagged with a merge conflict against `origin/main` in nightly review):
+1. Inspect the PR and latest review comments (`gh pr view <pr> --json number,headRefName,comments,body`) and check out its feature branch in an isolated sibling worktree (never in the `main` checkout):
+   ```bash
+   git fetch origin main <headRefName>
+   git worktree add ../lexweir-issue-<issue_num> -B <headRefName> origin/<headRefName>
+   ```
+   (If `../lexweir-issue-<issue_num>` already exists, reuse it cleanly after verifying `git status`.)
+2. Rebase onto latest `origin/main` (`git rebase origin/main`) and resolve any conflicts without expanding scope or touching unauthorized Stop-Line files.
+3. Address every review finding (missing evidences, `docs/subsystems/*.md` drift, test/code defects), re-run Red-Green ablation + the full verification loop (`ablation_verify.sh` + `cmake`/`ctest`), update the PR body if evidences changed, and push with `git push --force-with-lease origin <headRefName>`.
+4. Leave a brief reply comment noting the new head SHA so the next `/lexweir-pr-reviewer` pass audits the updated commit.
 
 ## Hard Prohibitions (No Ad-Hoc / No Free-Form Coding)
 - **No Issue, No Coding**: Never start modifying code, config, or workflow files from an ad-hoc prompt without a tracked GitHub Issue created from `.github/ISSUE_TEMPLATE/agent-task.md`.

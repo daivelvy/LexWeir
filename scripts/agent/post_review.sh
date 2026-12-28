@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Post a SHA-tagged nightly review comment and update risk labels on a PR.
+# Post a SHA-tagged nightly review comment and update 4-state risk labels on a PR.
 # Usage:
-#   bash scripts/agent/post_review.sh --pr <num> --sha <sha> --risk <p0|p1|p2> --body-file <path> [--dry-run]
+#   bash scripts/agent/post_review.sh --pr <num> --sha <sha> --risk <p0|p1-defect|p1-manual-qa|p2|p1> --body-file <path> [--dry-run]
 
 PR_NUM=""
 HEAD_SHA=""
@@ -34,7 +34,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 --pr <num> --sha <sha> --risk <p0|p1|p2> --body-file <path> [--dry-run]"
+      echo "Usage: $0 --pr <num> --sha <sha> --risk <p0|p1-defect|p1-manual-qa|p2|p1> --body-file <path> [--dry-run]"
       exit 0
       ;;
     *)
@@ -54,50 +54,78 @@ if [[ ! -r "$BODY_FILE" ]]; then
   exit 2
 fi
 
+ADD_LABELS=()
+REMOVE_LABELS=()
+REMOVES_HUMAN_REVIEW=0
+
 case "$RISK" in
-  p0|p1)
-    ADD_LABEL="needs-human-review"
-    REMOVE_LABEL="auto-reviewed:low-risk"
+  p0)
+    ADD_LABELS=("needs-human-review" "blocked:p0")
+    REMOVE_LABELS=("changes-requested" "ready-for-manual-qa" "auto-reviewed:low-risk")
+    REMOVES_HUMAN_REVIEW=0
+    ;;
+  p1-defect)
+    ADD_LABELS=("changes-requested")
+    REMOVE_LABELS=("needs-human-review" "blocked:p0" "ready-for-manual-qa" "auto-reviewed:low-risk")
+    REMOVES_HUMAN_REVIEW=1
+    ;;
+  p1-manual-qa)
+    ADD_LABELS=("ready-for-manual-qa")
+    REMOVE_LABELS=("needs-human-review" "blocked:p0" "changes-requested" "auto-reviewed:low-risk")
+    REMOVES_HUMAN_REVIEW=1
     ;;
   p2)
-    ADD_LABEL="auto-reviewed:low-risk"
-    REMOVE_LABEL="needs-human-review"
+    ADD_LABELS=("auto-reviewed:low-risk")
+    REMOVE_LABELS=("needs-human-review" "blocked:p0" "changes-requested" "ready-for-manual-qa")
+    REMOVES_HUMAN_REVIEW=1
+    ;;
+  p1)
+    # Backwards-compatible legacy alias: keep needs-human-review without blocked:p0
+    ADD_LABELS=("needs-human-review")
+    REMOVE_LABELS=("blocked:p0" "changes-requested" "ready-for-manual-qa" "auto-reviewed:low-risk")
+    REMOVES_HUMAN_REVIEW=0
     ;;
   *)
-    echo "ERROR: --risk must be one of p0, p1, p2 (got: $RISK)" >&2
+    echo "ERROR: --risk must be one of p0, p1-defect, p1-manual-qa, p2 (or legacy p1); got: $RISK" >&2
     exit 2
     ;;
 esac
 
-# Defense-in-depth: refuse --risk p2 (which would drop needs-human-review) whenever
-# the PR carries stop-line-hit or when PR labels cannot be verified (fail-closed).
-if [[ "$RISK" == "p2" ]]; then
+# Defense-in-depth: refuse any --risk that removes needs-human-review
+# (p1-defect, p1-manual-qa, p2) whenever the PR carries stop-line-hit or when
+# PR labels cannot be verified (fail-closed, exit 3, zero mutations).
+if [[ "$REMOVES_HUMAN_REVIEW" -eq 1 ]]; then
   for cmd in gh python3; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
-      echo "ERROR: $cmd is required to verify stop-line-hit label before applying --risk p2." >&2
+      echo "ERROR: $cmd is required to verify stop-line-hit label before applying --risk ${RISK}." >&2
       exit 1
     fi
   done
 
   if ! PR_LABELS_JSON="$(gh pr view "$PR_NUM" --json labels 2>&1)"; then
-    echo "ERROR: Failed to query labels for PR #${PR_NUM} (fail-closed for --risk p2): ${PR_LABELS_JSON}" >&2
+    echo "ERROR: Failed to query labels for PR #${PR_NUM} (fail-closed for --risk ${RISK}): ${PR_LABELS_JSON}" >&2
     exit 3
   fi
 
-  if ! PR_LABELS_JSON="$PR_LABELS_JSON" python3 - "$PR_NUM" <<'PY'
+  if ! PR_LABELS_JSON="$PR_LABELS_JSON" python3 - "$PR_NUM" "$RISK" <<'PY'
 import json, os, sys
 
 pr_num = sys.argv[1]
+risk = sys.argv[2]
 try:
     data = json.loads(os.environ["PR_LABELS_JSON"])
 except Exception as exc:
     print(f"ERROR: Invalid JSON from gh pr view for PR #{pr_num} (fail-closed): {exc}", file=sys.stderr)
     sys.exit(3)
 
-labels = {item.get("name", "") for item in (data.get("labels") or []) if isinstance(item, dict)}
+if not isinstance(data, dict) or not isinstance(data.get("labels"), list):
+    print(f"ERROR: Unexpected label payload from gh pr view for PR #{pr_num} (fail-closed).", file=sys.stderr)
+    sys.exit(3)
+
+labels = {item.get("name", "") for item in data["labels"] if isinstance(item, dict)}
 if "stop-line-hit" in labels:
     print(
-        f"ERROR: Refusing --risk p2 on PR #{pr_num}: label 'stop-line-hit' is present. "
+        f"ERROR: Refusing --risk {risk} on PR #{pr_num}: label 'stop-line-hit' is present. "
         "Maintainer Stop-Line PRs must be triaged as p0 and retain 'needs-human-review'.",
         file=sys.stderr,
     )
@@ -122,8 +150,11 @@ else
   } >"$TMP_BODY"
 fi
 
+ADD_CSV="$(IFS=,; echo "${ADD_LABELS[*]}")"
+REMOVE_CSV="$(IFS=,; echo "${REMOVE_LABELS[*]}")"
+
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "DRY_RUN=1 PR=#${PR_NUM} ADD_LABEL=${ADD_LABEL} REMOVE_LABEL=${REMOVE_LABEL}"
+  echo "DRY_RUN=1 PR=#${PR_NUM} RISK=${RISK} ADD_LABELS=${ADD_CSV} REMOVE_LABELS=${REMOVE_CSV}"
   cat "$TMP_BODY"
   exit 0
 fi
@@ -134,7 +165,11 @@ if ! command -v gh >/dev/null 2>&1; then
 fi
 
 gh pr comment "$PR_NUM" --body-file "$TMP_BODY"
-gh pr edit "$PR_NUM" --add-label "$ADD_LABEL"
-gh pr edit "$PR_NUM" --remove-label "$REMOVE_LABEL" >/dev/null 2>&1 || true
+for lbl in "${ADD_LABELS[@]}"; do
+  gh pr edit "$PR_NUM" --add-label "$lbl"
+done
+for lbl in "${REMOVE_LABELS[@]}"; do
+  gh pr edit "$PR_NUM" --remove-label "$lbl" >/dev/null 2>&1 || true
+done
 
-echo "Posted review for PR #${PR_NUM} (${HEAD_SHA}) with label '${ADD_LABEL}'."
+echo "Posted review for PR #${PR_NUM} (${HEAD_SHA}) with risk '${RISK}' (added: ${ADD_CSV})."
