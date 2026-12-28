@@ -8,7 +8,9 @@
 #include "policy/policy_loader.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -45,6 +47,10 @@ struct ControlPlaneEndpointConfig {
 
 // Resolves default ~/.lexweir/ctl.sock path.
 [[nodiscard]] std::string resolve_default_control_socket_path();
+
+// Resolves default 0600 ctl.token path next to the given control socket path.
+[[nodiscard]] std::string resolve_default_control_token_file_path(
+    std::string_view control_sock_path);
 
 // Transport-agnostic ControlPlane IPC Server implementing src/policy/control_plane_protocol.hpp
 // over local Unix Domain Sockets (same-UID OS peer credentials + constant-time session token),
@@ -88,6 +94,7 @@ class ControlPlaneIpcServer {
 
  private:
   void accept_loop() noexcept;
+  void worker_loop() noexcept;
   void handle_client_fd(int client_fd) noexcept;
   [[nodiscard]] bool verify_session_token(std::string_view candidate) const noexcept;
 
@@ -122,11 +129,19 @@ class ControlPlaneIpcServer {
   SighupNotifier sighup_notifier_;
 
   mutable std::mutex state_mu_;
+  mutable std::mutex publish_mu_;
+  mutable std::mutex hosting_mu_;
   ScrubbedSecret session_token_;
   std::atomic<int> listen_fd_{-1};
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> running_{false};
   std::thread accept_thread_;
+
+  std::mutex queue_mu_;
+  std::condition_variable queue_cv_;
+  std::deque<int> pending_fds_;
+  std::vector<int> active_client_fds_;
+  std::vector<std::thread> workers_;
 };
 
 // Lightweight UDS IPC client for CLI commands, Studio integration, and E2E tests.
@@ -135,6 +150,7 @@ class ControlPlaneIpcClient {
   explicit ControlPlaneIpcClient(std::string socket_path,
                                  std::string session_token = {},
                                  int timeout_ms = 5000);
+  ~ControlPlaneIpcClient() = default;
 
   [[nodiscard]] bool send_json(std::string_view request_json,
                                std::string& response_json_out,
@@ -142,7 +158,7 @@ class ControlPlaneIpcClient {
 
  private:
   std::string socket_path_;
-  std::string session_token_;
+  ScrubbedSecret session_token_;
   int timeout_ms_;
 };
 

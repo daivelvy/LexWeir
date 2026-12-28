@@ -280,18 +280,19 @@ void json_append_escaped(std::string& out, std::string_view sv) {
 
 #if defined(__APPLE__)
 // Runs `/usr/bin/security -i` with stdin pipe (`FD_CLOEXEC`) so zero secrets ever
-// appear in process `argv` / `ps aux`.
-[[nodiscard]] bool run_macos_security_stdin_cmd(std::string_view stdin_script,
-                                                ScrubbedSecret& stdout_out) {
+// appear in process `argv` / `ps aux`, preserving the exact child exit code.
+[[nodiscard]] KeychainCommandResult run_macos_security_stdin_cmd(
+    std::string_view stdin_script) {
+  KeychainCommandResult res;
   int in_pipe[2]{-1, -1};
   int out_pipe[2]{-1, -1};
   if (::pipe(in_pipe) != 0) {
-    return false;
+    return res;
   }
   if (::pipe(out_pipe) != 0) {
     (void)::close(in_pipe[0]);
     (void)::close(in_pipe[1]);
-    return false;
+    return res;
   }
   (void)::fcntl(in_pipe[0], F_SETFD, FD_CLOEXEC);
   (void)::fcntl(in_pipe[1], F_SETFD, FD_CLOEXEC);
@@ -304,7 +305,7 @@ void json_append_escaped(std::string& out, std::string_view sv) {
     (void)::close(in_pipe[1]);
     (void)::close(out_pipe[0]);
     (void)::close(out_pipe[1]);
-    return false;
+    return res;
   }
   (void)posix_spawn_file_actions_adddup2(&actions, in_pipe[0], STDIN_FILENO);
   (void)posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
@@ -327,7 +328,7 @@ void json_append_escaped(std::string& out, std::string_view sv) {
   if (rc != 0 || pid <= 0) {
     (void)::close(in_pipe[1]);
     (void)::close(out_pipe[0]);
-    return false;
+    return res;
   }
 
   std::size_t off = 0;
@@ -368,27 +369,50 @@ void json_append_escaped(std::string& out, std::string_view sv) {
   while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
   }
 
-  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+  res.launched = true;
+  if (!WIFEXITED(status)) {
     core::secure_zero(output.data(), output.size());
-    return false;
+    res.exit_code = -1;
+    return res;
+  }
+  res.exit_code = WEXITSTATUS(status);
+  if (res.exit_code != 0) {
+    core::secure_zero(output.data(), output.size());
+    return res;
   }
   while (!output.empty() &&
          (output.back() == '\n' || output.back() == '\r' ||
           output.back() == ' ' || output.back() == '\t')) {
     output.pop_back();
   }
-  stdout_out.value = std::move(output);
-  return true;
+  res.stdout_text.value = std::move(output);
+  return res;
 }
+#endif
+
+// Fail-closed macOS Keychain master key protocol:
+// - exit 0  => parse existing 256-bit hex key (corrupt value fails closed without overwrite)
+// - exit 44 => errSecItemNotFound ONLY => generate fresh 256-bit key and store WITHOUT `-U`
+// - any other exit code (Keychain locked, user denied, ACL mismatch, duplicate item)
+//   => fail closed with diagnostic error; NEVER generate or overwrite existing key.
+static constexpr int kMacOsSecItemNotFoundExitCode = 44;
 
 [[nodiscard]] bool try_load_or_store_macos_keychain_master_key(
-    std::array<std::uint8_t, 32>& key_out) {
-  ScrubbedSecret fetched;
-  if (run_macos_security_stdin_cmd(
-          "find-generic-password -s lexweir.control_plane.master_key -a default -w\n",
-          fetched)) {
+    const KeychainCommandExecutor& exec,
+    std::array<std::uint8_t, 32>& key_out,
+    std::string& error_out) {
+  KeychainCommandResult found = exec(
+      "find-generic-password -s lexweir.control_plane.master_key -a default -w\n");
+  if (!found.launched) {
+    error_out =
+        "failed launching /usr/bin/security for macOS Keychain lookup; "
+        "refusing to generate or overwrite master key";
+    return false;
+  }
+
+  if (found.exit_code == 0) {
     std::vector<std::uint8_t> raw;
-    if (hex_to_bytes(fetched.value, raw) && raw.size() == 32) {
+    if (hex_to_bytes(found.stdout_text.value, raw) && raw.size() == 32) {
       std::copy_n(raw.begin(), 32, key_out.begin());
       core::secure_zero(raw.data(), raw.size());
       return true;
@@ -396,26 +420,51 @@ void json_append_escaped(std::string& out, std::string_view sv) {
     if (!raw.empty()) {
       core::secure_zero(raw.data(), raw.size());
     }
+    error_out =
+        "corrupt master key retrieved from macOS Keychain; "
+        "refusing to overwrite existing Keychain entry";
+    return false;
   }
 
-  // Generate fresh 256-bit key and store into Login Keychain over stdin pipe.
+  if (found.exit_code != kMacOsSecItemNotFoundExitCode) {
+    error_out =
+        "macOS Keychain find-generic-password failed with exit code " +
+        std::to_string(found.exit_code) +
+        " (expected 44/errSecItemNotFound for first-run creation); "
+        "refusing to generate or overwrite master key (unlock Keychain or check ACL)";
+    return false;
+  }
+
+  // Only on explicit exit 44 (errSecItemNotFound): generate fresh 256-bit key and
+  // insert WITHOUT `-U` so an existing item can never be silently overwritten.
   std::array<std::uint8_t, 32> fresh{};
   if (RAND_bytes(fresh.data(), static_cast<int>(fresh.size())) != 1) {
+    error_out = "OpenSSL RAND_bytes failed generating master key";
     return false;
   }
   ScrubbedSecret hex_key(bytes_to_hex(fresh.data(), fresh.size()));
-  ScrubbedSecret script(
-      "add-generic-password -U -s lexweir.control_plane.master_key -a default -w " +
-      hex_key.value + "\n");
-  ScrubbedSecret ignored_out;
-  const bool stored = run_macos_security_stdin_cmd(script.value, ignored_out);
-  if (stored) {
-    key_out = fresh;
+  ScrubbedSecret script;
+  script.value.reserve(80 + hex_key.value.size());
+  script.value.append(
+      "add-generic-password -s lexweir.control_plane.master_key -a default -w ");
+  script.value.append(hex_key.value);
+  script.value.push_back('\n');
+
+  KeychainCommandResult added = exec(script.value);
+  if (!added.launched || added.exit_code != 0) {
+    core::secure_zero(fresh.data(), fresh.size());
+    error_out =
+        "macOS Keychain add-generic-password failed (launched=" +
+        std::string(added.launched ? "true" : "false") +
+        ", exit=" + std::to_string(added.exit_code) +
+        "); refusing to overwrite master key or fall back silently";
+    return false;
   }
+
+  key_out = fresh;
   core::secure_zero(fresh.data(), fresh.size());
-  return stored;
+  return true;
 }
-#endif
 
 // Validates credential IDs so RocksDB key prefixes never collide or allow traversal.
 [[nodiscard]] bool is_valid_credential_id(std::string_view id) noexcept {
@@ -615,15 +664,26 @@ bool ControlPlaneStore::load_or_create_master_key(std::string& error_out) {
     return true;
   }
 
-#if defined(__APPLE__)
   if (opts_.master_key_mode == MasterKeyMode::kSystemKeychainOrLocalFile) {
-    if (try_load_or_store_macos_keychain_master_key(master_key_)) {
+    if (opts_.keychain_executor_for_test) {
+      if (!try_load_or_store_macos_keychain_master_key(
+              opts_.keychain_executor_for_test, master_key_, error_out)) {
+        return false;
+      }
       master_key_loaded_ = true;
       using_system_keychain_ = true;
       return true;
     }
-  }
+#if defined(__APPLE__)
+    if (!try_load_or_store_macos_keychain_master_key(
+            run_macos_security_stdin_cmd, master_key_, error_out)) {
+      return false;
+    }
+    master_key_loaded_ = true;
+    using_system_keychain_ = true;
+    return true;
 #endif
+  }
 
   std::string key_file = opts_.master_key_file;
   if (key_file.empty()) {
@@ -659,7 +719,11 @@ bool ControlPlaneStore::load_or_create_master_key(std::string& error_out) {
     return false;
   }
   ScrubbedSecret hex_key(bytes_to_hex(fresh.data(), fresh.size()));
-  const bool wrote = write_atomic_secret_file_0600(key_file, hex_key.value + "\n", error_out);
+  ScrubbedSecret file_line;
+  file_line.value.reserve(hex_key.value.size() + 1);
+  file_line.value.append(hex_key.value);
+  file_line.value.push_back('\n');
+  const bool wrote = write_atomic_secret_file_0600(key_file, file_line.value, error_out);
   if (wrote) {
     master_key_ = fresh;
     master_key_loaded_ = true;
@@ -963,13 +1027,39 @@ bool ControlPlaneStore::save_active_policy(std::string_view yaml_text,
   return true;
 }
 
-bool ControlPlaneStore::load_active_policy(std::string& yaml_out,
-                                           std::uint64_t& rev_out,
-                                           std::string& error_out) const {
+bool ControlPlaneStore::delete_active_policy(std::string& error_out) {
   std::lock_guard<std::mutex> lock(mu_);
   if (db_ == nullptr) {
     error_out = "ControlPlaneStore is not open";
     return false;
+  }
+  rocksdb::WriteBatch batch;
+  batch.Delete(cf_config_,
+               rocksdb::Slice(kActivePolicyYamlKey.data(), kActivePolicyYamlKey.size()));
+  batch.Delete(cf_config_,
+               rocksdb::Slice(kActivePolicyRevKey.data(), kActivePolicyRevKey.size()));
+  rocksdb::WriteOptions wo;
+  wo.sync = true;
+  const rocksdb::Status st = db_->Write(wo, &batch);
+  if (!st.ok()) {
+    error_out = "failed deleting active policy from cf_config: " + st.ToString();
+    return false;
+  }
+  return true;
+}
+
+ActivePolicyLoadStatus ControlPlaneStore::load_active_policy_status(
+    std::string& yaml_out,
+    std::uint64_t& rev_out,
+    std::string& error_out) const {
+  yaml_out.clear();
+  rev_out = 0;
+  error_out.clear();
+
+  std::lock_guard<std::mutex> lock(mu_);
+  if (db_ == nullptr) {
+    error_out = "ControlPlaneStore is not open";
+    return ActivePolicyLoadStatus::kError;
   }
   std::string yaml_val;
   const rocksdb::Status st_yaml = db_->Get(
@@ -978,13 +1068,11 @@ bool ControlPlaneStore::load_active_policy(std::string& yaml_out,
       rocksdb::Slice(kActivePolicyYamlKey.data(), kActivePolicyYamlKey.size()),
       &yaml_val);
   if (st_yaml.IsNotFound()) {
-    yaml_out.clear();
-    rev_out = 0;
-    return false;
+    return ActivePolicyLoadStatus::kNotFound;
   }
   if (!st_yaml.ok()) {
     error_out = "failed reading active policy from cf_config: " + st_yaml.ToString();
-    return false;
+    return ActivePolicyLoadStatus::kError;
   }
 
   std::string rev_val;
@@ -994,17 +1082,30 @@ bool ControlPlaneStore::load_active_policy(std::string& yaml_out,
       cf_config_,
       rocksdb::Slice(kActivePolicyRevKey.data(), kActivePolicyRevKey.size()),
       &rev_val);
+  if (!st_rev.ok() && !st_rev.IsNotFound()) {
+    error_out = "failed reading active policy rev from cf_config: " + st_rev.ToString();
+    return ActivePolicyLoadStatus::kError;
+  }
   if (st_rev.ok() && !rev_val.empty()) {
     std::uint64_t tmp = 0;
     auto [ptr, ec] = std::from_chars(rev_val.data(), rev_val.data() + rev_val.size(), tmp);
-    if (ec == std::errc{} && ptr == rev_val.data() + rev_val.size()) {
-      parsed_rev = tmp;
+    if (ec != std::errc{} || ptr != rev_val.data() + rev_val.size()) {
+      error_out = "corrupt active policy rev in cf_config";
+      return ActivePolicyLoadStatus::kError;
     }
+    parsed_rev = tmp;
   }
 
   yaml_out = std::move(yaml_val);
   rev_out = parsed_rev;
-  return true;
+  return ActivePolicyLoadStatus::kLoaded;
+}
+
+bool ControlPlaneStore::load_active_policy(std::string& yaml_out,
+                                           std::uint64_t& rev_out,
+                                           std::string& error_out) const {
+  return load_active_policy_status(yaml_out, rev_out, error_out) ==
+         ActivePolicyLoadStatus::kLoaded;
 }
 
 bool ControlPlaneStore::put_credential(std::string_view id,

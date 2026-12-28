@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -59,7 +60,7 @@ struct ScrubbedSecret {
 
 enum class MasterKeyMode : std::uint8_t {
   // Production default: macOS Keychain first (via stdin-piped security -i, zero argv
-  // secrets), falling back to a 0600 O_EXCL|O_NOFOLLOW local master.key file.
+  // secrets; fails closed on non-44/ACL errors), or 0600 local master.key on Linux.
   kSystemKeychainOrLocalFile = 0,
   // Linux / headless deterministic mode: 0600 local master.key file only.
   kLocalFileOnly = 1,
@@ -67,11 +68,29 @@ enum class MasterKeyMode : std::uint8_t {
   kInMemoryForTest = 2,
 };
 
+struct KeychainCommandResult {
+  bool launched{false};
+  int exit_code{-1};
+  ScrubbedSecret stdout_text;
+};
+
+using KeychainCommandExecutor =
+    std::function<KeychainCommandResult(std::string_view stdin_script)>;
+
+enum class ActivePolicyLoadStatus : std::uint8_t {
+  kLoaded = 0,
+  kNotFound = 1,
+  kError = 2,
+};
+
 struct ControlPlaneStoreOptions {
   std::string db_dir;
   std::string master_key_file;
   MasterKeyMode master_key_mode{MasterKeyMode::kSystemKeychainOrLocalFile};
   std::array<std::uint8_t, 32> test_master_key{};
+  // Optional test hook overriding `/usr/bin/security -i` execution when
+  // master_key_mode == kSystemKeychainOrLocalFile.
+  KeychainCommandExecutor keychain_executor_for_test{};
   std::uint64_t traffic_redacted_fifo_max_bytes{64ULL * 1024ULL * 1024ULL};
   std::uint32_t cache_default_ttl_sec{3600};
 };
@@ -135,6 +154,11 @@ class ControlPlaneStore {
   [[nodiscard]] bool save_active_policy(std::string_view yaml_text,
                                         std::uint64_t rev,
                                         std::string& error_out);
+  [[nodiscard]] bool delete_active_policy(std::string& error_out);
+  [[nodiscard]] ActivePolicyLoadStatus load_active_policy_status(
+      std::string& yaml_out,
+      std::uint64_t& rev_out,
+      std::string& error_out) const;
   [[nodiscard]] bool load_active_policy(std::string& yaml_out,
                                         std::uint64_t& rev_out,
                                         std::string& error_out) const;

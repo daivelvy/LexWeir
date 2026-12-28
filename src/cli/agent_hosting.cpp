@@ -349,17 +349,21 @@ void json_append_escaped(std::string& out, std::string_view sv) {
     simdjson::dom::object root_obj = root_el.get_object().value();
     for (auto [k, v] : root_obj) {
       const std::string key(k);
-      if (key == "env" && !env_string_updates.empty() && v.is_object()) {
-        for (auto [ek, ev] : v.get_object().value()) {
-          const std::string env_key(ek);
-          const bool overridden = std::any_of(
-              env_string_updates.begin(),
-              env_string_updates.end(),
-              [&](const auto& kv) { return kv.first == env_key; });
-          if (!overridden) {
-            preserved_env_raw.emplace_back(env_key, simdjson::minify(ev));
+      if (key == "env" && !env_string_updates.empty()) {
+        if (v.is_object()) {
+          for (auto [ek, ev] : v.get_object().value()) {
+            const std::string env_key(ek);
+            const bool overridden = std::any_of(
+                env_string_updates.begin(),
+                env_string_updates.end(),
+                [&](const auto& kv) { return kv.first == env_key; });
+            if (!overridden) {
+              preserved_env_raw.emplace_back(env_key, simdjson::minify(ev));
+            }
           }
         }
+        // Always omit the old "env" key (even when null/non-object) because a
+        // fresh "env" object is serialized below; prevents duplicate "env" keys.
         continue;
       }
       const bool overridden = std::any_of(
@@ -705,8 +709,10 @@ AgentHostingApplyResult apply_agent_hosting(ControlPlaneStore& store,
 
   if (!write_atomic_file_no_symlink(
           preview.target_path, preview.proposed_content, out.error_message)) {
-    if (!existing_backup.has_value()) {
-      std::string rollback_err;
+    std::string rollback_err;
+    if (existing_backup.has_value()) {
+      (void)store.save_agent_backup(*existing_backup, rollback_err);
+    } else {
       (void)store.delete_agent_backup(agent, rollback_err);
     }
     return out;

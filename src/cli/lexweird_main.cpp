@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -49,6 +50,20 @@ void handle_lexweird_hup(int /*sig*/) noexcept { g_lexweird_hup = 1; }
   return true;
 }
 
+[[nodiscard]] bool parse_positive_pid(std::string_view sv, pid_t& out) noexcept {
+  if (sv.empty()) {
+    return false;
+  }
+  std::int64_t v = 0;
+  auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size() || v <= 0 ||
+      v > static_cast<std::int64_t>(std::numeric_limits<pid_t>::max())) {
+    return false;
+  }
+  out = static_cast<pid_t>(v);
+  return true;
+}
+
 }  // namespace
 
 int run_lexweird_main(int argc, char** argv) {
@@ -80,23 +95,47 @@ int run_lexweird_main(int argc, char** argv) {
           "  lexweird --version");
       return 0;
     }
-    if ((arg == "-c" || arg == "--config") && i + 1 < argc) {
+    if (arg == "-c" || arg == "--config") {
+      if (i + 1 >= argc) {
+        std::fputs("[lexweird] Error: --config requires a file path\n", stderr);
+        return 2;
+      }
       config_path = argv[++i];
-    } else if (arg == "--port" && i + 1 < argc) {
-      if (!parse_port_u16(argv[++i], port_override)) {
+    } else if (arg == "--port") {
+      if (i + 1 >= argc || !parse_port_u16(argv[++i], port_override)) {
         std::fputs("[lexweird] Error: invalid --port (must be 1..65535)\n", stderr);
         return 2;
       }
-    } else if (arg == "--control-sock" && i + 1 < argc) {
+    } else if (arg == "--control-sock") {
+      if (i + 1 >= argc) {
+        std::fputs("[lexweird] Error: --control-sock requires a path\n", stderr);
+        return 2;
+      }
       sock_path = argv[++i];
-    } else if (arg == "--control-db" && i + 1 < argc) {
+    } else if (arg == "--control-db") {
+      if (i + 1 >= argc) {
+        std::fputs("[lexweird] Error: --control-db requires a directory path\n", stderr);
+        return 2;
+      }
       db_dir = argv[++i];
-    } else if (arg == "--token-file" && i + 1 < argc) {
+    } else if (arg == "--token-file") {
+      if (i + 1 >= argc) {
+        std::fputs("[lexweird] Error: --token-file requires a path\n", stderr);
+        return 2;
+      }
       token_file = argv[++i];
-    } else if (arg == "--policy-snapshot" && i + 1 < argc) {
+    } else if (arg == "--policy-snapshot") {
+      if (i + 1 >= argc) {
+        std::fputs("[lexweird] Error: --policy-snapshot requires a path\n", stderr);
+        return 2;
+      }
       snapshot_path = argv[++i];
-    } else if (arg == "--gateway-pid" && i + 1 < argc) {
-      external_gateway_pid = static_cast<pid_t>(std::strtol(argv[++i], nullptr, 10));
+    } else if (arg == "--gateway-pid") {
+      if (i + 1 >= argc || !parse_positive_pid(argv[++i], external_gateway_pid)) {
+        std::fputs("[lexweird] Error: invalid --gateway-pid (must be a positive integer)\n",
+                   stderr);
+        return 2;
+      }
     } else if (arg == "--audit-only") {
       audit_only = true;
     } else if (arg == "--no-gateway") {
@@ -112,7 +151,7 @@ int run_lexweird_main(int argc, char** argv) {
     sock_path = (std::filesystem::path(data_dir) / "ctl.sock").string();
   }
   if (token_file.empty()) {
-    token_file = (std::filesystem::path(sock_path).parent_path() / "ctl.token").string();
+    token_file = resolve_default_control_token_file_path(sock_path);
   }
   if (snapshot_path.empty() && !config_path.empty()) {
     snapshot_path = config_path;
@@ -141,8 +180,15 @@ int run_lexweird_main(int argc, char** argv) {
     std::string stored_yaml;
     std::uint64_t stored_rev = 0;
     std::string load_err;
-    if (store.load_active_policy(stored_yaml, stored_rev, load_err) &&
-        !stored_yaml.empty()) {
+    const ActivePolicyLoadStatus load_status =
+        store.load_active_policy_status(stored_yaml, stored_rev, load_err);
+    if (load_status == ActivePolicyLoadStatus::kError) {
+      std::fprintf(stderr,
+                   "[lexweird] Error reading persisted policy from RocksDB: %s\n",
+                   load_err.c_str());
+      return 1;
+    }
+    if (load_status == ActivePolicyLoadStatus::kLoaded && !stored_yaml.empty()) {
       yaml_content = std::move(stored_yaml);
       initial_rev = stored_rev > 0 ? stored_rev : 1;
     } else {

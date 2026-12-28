@@ -9,8 +9,10 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <simdjson.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -25,9 +27,13 @@
 #include <thread>
 #include <vector>
 
+extern char** environ;
+
 namespace fs = std::filesystem;
 
 namespace {
+
+fs::path g_test_exe_path;
 
 struct TempDirGuard {
   fs::path path;
@@ -189,6 +195,8 @@ class LoopbackProbeStub {
 
   std::uint16_t port() const noexcept { return port_; }
   void set_readyz_status(std::uint16_t st) noexcept { readyz_status_.store(st); }
+  void set_response_delay_ms(int delay_ms) noexcept { response_delay_ms_.store(delay_ms); }
+  int requests_received() const noexcept { return requests_received_.load(); }
 
   std::vector<std::string> observed_targets() const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -215,6 +223,7 @@ class LoopbackProbeStub {
       char buf[2048]{};
       const ssize_t n = ::recv(cfd, buf, sizeof(buf) - 1, 0);
       if (n > 0) {
+        requests_received_.fetch_add(1);
         std::string req(buf, static_cast<std::size_t>(n));
         const std::size_t sp1 = req.find(' ');
         const std::size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
@@ -223,6 +232,12 @@ class LoopbackProbeStub {
           target = req.substr(sp1 + 1, sp2 - sp1 - 1);
           std::lock_guard<std::mutex> lk(mu_);
           targets_.push_back(target);
+        }
+        int delay_rem = response_delay_ms_.load();
+        while (delay_rem > 0 && !stop_.load()) {
+          const int step = std::min(delay_rem, 25);
+          std::this_thread::sleep_for(std::chrono::milliseconds(step));
+          delay_rem -= step;
         }
         std::uint16_t code = 404;
         if (target == "/readyz") {
@@ -245,9 +260,55 @@ class LoopbackProbeStub {
   std::atomic<bool> stop_{false};
   std::atomic<std::uint16_t> readyz_status_{200};
   std::atomic<std::uint16_t> models_status_{200};
+  std::atomic<int> response_delay_ms_{0};
+  std::atomic<int> requests_received_{0};
   std::thread th_;
   mutable std::mutex mu_;
   std::vector<std::string> targets_;
+};
+
+int run_subprocess_exit_code(const std::string& exe_path,
+                             const std::vector<std::string>& args) {
+  std::vector<std::string> owned;
+  owned.reserve(args.size() + 1);
+  owned.push_back(exe_path);
+  for (const auto& a : args) {
+    owned.push_back(a);
+  }
+  std::vector<char*> argv_exec;
+  argv_exec.reserve(owned.size() + 1);
+  for (auto& s : owned) {
+    argv_exec.push_back(s.data());
+  }
+  argv_exec.push_back(nullptr);
+
+  posix_spawn_file_actions_t actions{};
+  if (posix_spawn_file_actions_init(&actions) != 0) {
+    return -1;
+  }
+  (void)posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  (void)posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+  pid_t pid = -1;
+  const int rc =
+      posix_spawn(&pid, exe_path.c_str(), &actions, nullptr, argv_exec.data(), environ);
+  (void)posix_spawn_file_actions_destroy(&actions);
+  if (rc != 0 || pid <= 0) {
+    return -1;
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  if (!WIFEXITED(status)) {
+    return -1;
+  }
+  return WEXITSTATUS(status);
+}
+
+struct ChmodRestoreGuard {
+  fs::path path;
+  mode_t restore_mode;
+  ~ChmodRestoreGuard() { (void)::chmod(path.c_str(), restore_mode); }
 };
 
 }  // namespace
@@ -803,6 +864,418 @@ TEST(ControlPlaneRocksDbAndIpc, ReversibleAgentHostingDiffBackupDriftAndLossless
   ipc.stop();
 }
 
-int main() {
+TEST(ControlPlaneRocksDbAndIpc, MacOsKeychainFailClosedOnNon44AndNoForceOverwrite) {
+  // 1. Non-44 Keychain failures (locked=36, user-denied=128, acl/other=51) MUST fail
+  //    closed and NEVER invoke add-generic-password or fall back to local master.key.
+  for (int err_code : {36, 128, 51}) {
+    TempDirGuard tmp("kc_non44");
+    std::vector<std::string> commands;
+    lexweir::cli::ControlPlaneStoreOptions opts;
+    opts.db_dir = (tmp.path / "db").string();
+    opts.master_key_file = (tmp.path / "master.key").string();
+    opts.master_key_mode = lexweir::cli::MasterKeyMode::kSystemKeychainOrLocalFile;
+    opts.keychain_executor_for_test = [&](std::string_view script) {
+      commands.emplace_back(script);
+      lexweir::cli::KeychainCommandResult r;
+      r.launched = true;
+      r.exit_code = err_code;
+      return r;
+    };
+
+    lexweir::cli::ControlPlaneStore store;
+    std::string err;
+    EXPECT_FALSE(store.open(opts, err));
+    ASSERT_EQ(commands.size(), 1u);
+    EXPECT_TRUE(commands[0].rfind("find-generic-password", 0) == 0);
+    EXPECT_FALSE(fs::exists(opts.master_key_file));
+  }
+
+  // 2. Corrupt Keychain value on exit 0 MUST fail closed without overwriting.
+  {
+    TempDirGuard tmp("kc_corrupt");
+    std::vector<std::string> commands;
+    lexweir::cli::ControlPlaneStoreOptions opts;
+    opts.db_dir = (tmp.path / "db").string();
+    opts.master_key_mode = lexweir::cli::MasterKeyMode::kSystemKeychainOrLocalFile;
+    opts.keychain_executor_for_test = [&](std::string_view script) {
+      commands.emplace_back(script);
+      lexweir::cli::KeychainCommandResult r;
+      r.launched = true;
+      r.exit_code = 0;
+      r.stdout_text.value = "not-valid-hex";
+      return r;
+    };
+
+    lexweir::cli::ControlPlaneStore store;
+    std::string err;
+    EXPECT_FALSE(store.open(opts, err));
+    ASSERT_EQ(commands.size(), 1u);
+    EXPECT_TRUE(commands[0].rfind("find-generic-password", 0) == 0);
+  }
+
+  // 3. Explicit exit 44 (errSecItemNotFound) creates key WITHOUT `-U`, and subsequent
+  //    reopen with exit 0 decrypts credentials stored with that key.
+  {
+    TempDirGuard tmp("kc_44");
+    std::string stored_hex_key;
+    std::vector<std::string> commands;
+    lexweir::cli::ControlPlaneStoreOptions opts;
+    opts.db_dir = (tmp.path / "db").string();
+    opts.master_key_mode = lexweir::cli::MasterKeyMode::kSystemKeychainOrLocalFile;
+    opts.keychain_executor_for_test = [&](std::string_view script) {
+      commands.emplace_back(script);
+      lexweir::cli::KeychainCommandResult r;
+      r.launched = true;
+      if (script.rfind("find-generic-password", 0) == 0) {
+        if (stored_hex_key.empty()) {
+          r.exit_code = 44;
+        } else {
+          r.exit_code = 0;
+          r.stdout_text.value = stored_hex_key;
+        }
+        return r;
+      }
+      // Verify `-U` is NEVER passed to add-generic-password!
+      EXPECT_TRUE(script.find(" -U ") == std::string_view::npos);
+      const std::size_t wpos = script.find(" -w ");
+      if (wpos != std::string_view::npos) {
+        std::string_view key_sv = script.substr(wpos + 4);
+        while (!key_sv.empty() && (key_sv.back() == '\n' || key_sv.back() == '\r')) {
+          key_sv.remove_suffix(1);
+        }
+        stored_hex_key.assign(key_sv);
+        r.exit_code = 0;
+      } else {
+        r.exit_code = 1;
+      }
+      return r;
+    };
+
+    {
+      lexweir::cli::ControlPlaneStore s1;
+      std::string err;
+      ASSERT_TRUE(s1.open(opts, err)) << err;
+      EXPECT_TRUE(s1.using_system_keychain());
+      ASSERT_EQ(commands.size(), 2u);
+      EXPECT_TRUE(commands[0].rfind("find-generic-password", 0) == 0);
+      EXPECT_TRUE(commands[1].rfind("add-generic-password ", 0) == 0);
+      EXPECT_TRUE(commands[1].find(" -U ") == std::string::npos);
+      EXPECT_EQ(stored_hex_key.size(), 64u);
+
+      lexweir::cli::CredentialMetadata meta;
+      ASSERT_TRUE(s1.put_credential("kc_cred", "api_key", "sk-keychain-safe-7788", meta, err))
+          << err;
+      s1.close();
+    }
+
+    // Reopen using existing Keychain entry (exit 0): only 1 call, decrypts cleanly.
+    commands.clear();
+    {
+      lexweir::cli::ControlPlaneStore s2;
+      std::string err;
+      ASSERT_TRUE(s2.open(opts, err)) << err;
+      ASSERT_EQ(commands.size(), 1u);
+      lexweir::cli::ScrubbedSecret dec;
+      ASSERT_TRUE(s2.decrypt_credential_internal("kc_cred", dec, err)) << err;
+      EXPECT_EQ(dec.value, "sk-keychain-safe-7788");
+    }
+  }
+
+  // 4. Duplicate item error (exit 45) on add-generic-password MUST fail closed.
+  {
+    TempDirGuard tmp("kc_dup");
+    lexweir::cli::ControlPlaneStoreOptions opts;
+    opts.db_dir = (tmp.path / "db").string();
+    opts.master_key_file = (tmp.path / "master.key").string();
+    opts.master_key_mode = lexweir::cli::MasterKeyMode::kSystemKeychainOrLocalFile;
+    opts.keychain_executor_for_test = [&](std::string_view script) {
+      lexweir::cli::KeychainCommandResult r;
+      r.launched = true;
+      if (script.rfind("find-generic-password", 0) == 0) {
+        r.exit_code = 44;
+      } else {
+        r.exit_code = 45;  // errSecDuplicateItem
+      }
+      return r;
+    };
+
+    lexweir::cli::ControlPlaneStore store;
+    std::string err;
+    EXPECT_FALSE(store.open(opts, err));
+    EXPECT_FALSE(fs::exists(opts.master_key_file));
+  }
+}
+
+TEST(ControlPlaneRocksDbAndIpc, PublishPolicyPersistenceFailurePreservesLiveRcuAndRollsBackStore) {
+  TempDirGuard tmp("pub_fail");
+  const auto opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  const std::string init_yaml = sample_policy_yaml(4982, 4983);
+  ASSERT_TRUE(store.save_active_policy(init_yaml, 1, err)) << err;
+
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(init_yaml, 1);
+  ASSERT_TRUE(parsed.ok);
+  lexweir::policy::RcuGatewayPolicyManager policy_mgr(parsed.policy);
+
+  // Scenario 1: snapshot file is a symlink -> write_atomic_0600_file fails.
+  // Live RCU snapshot & rev MUST stay at rev=1, and RocksDB MUST roll back to rev=1!
+  const fs::path real_target = tmp.path / "real_policy.yaml";
+  const fs::path symlink_snapshot = tmp.path / "symlink_policy.yaml";
+  write_file_bytes(real_target, init_yaml);
+  fs::create_symlink(real_target, symlink_snapshot);
+
+  lexweir::cli::ControlPlaneIpcServer ipc(store, policy_mgr);
+  lexweir::cli::ControlPlaneEndpointConfig ep;
+  ep.endpoint_path = (tmp.path / "ctl.sock").string();
+  ep.policy_snapshot_path = symlink_snapshot.string();
+  ASSERT_TRUE(ipc.start(ep, err)) << err;
+
+  lexweir::cli::ControlPlaneIpcClient client(ipc.endpoint_path(), ipc.session_token());
+  const std::string next_yaml = sample_policy_yaml(4999, 5000);
+
+  std::string resp;
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"publish_policy\",\"expected_rev\":1,\"yaml_text\":" +
+          json_escape_str(next_yaml) + "}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":false") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"error_code\":\"internal_error\"") != std::string::npos);
+  EXPECT_EQ(policy_mgr.rev(), 1u);
+  ASSERT_TRUE(policy_mgr.active() != nullptr);
+  const auto* active_sidecar = policy_mgr.active()->find_upstream_by_id("local_sidecar");
+  ASSERT_TRUE(active_sidecar != nullptr);
+  EXPECT_EQ(active_sidecar->port, 4982u);
+
+  // Verify RocksDB cf_config was rolled back to rev=1 / init_yaml (zero split-brain).
+  std::string persisted_yaml;
+  std::uint64_t persisted_rev = 0;
+  std::string load_err;
+  ASSERT_EQ(store.load_active_policy_status(persisted_yaml, persisted_rev, load_err),
+            lexweir::cli::ActivePolicyLoadStatus::kLoaded);
+  EXPECT_EQ(persisted_rev, 1u);
+  EXPECT_EQ(persisted_yaml, init_yaml);
+
+  // Scenario 2: RocksDB persistence fails (closed store) -> RCU MUST remain unchanged!
+  store.close();
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"publish_policy\",\"expected_rev\":1,\"yaml_text\":" +
+          json_escape_str(next_yaml) + "}",
+      resp,
+      err)) << err;
+  EXPECT_TRUE(resp.find("\"ok\":false") != std::string::npos);
+  EXPECT_TRUE(resp.find("\"error_code\":\"internal_error\"") != std::string::npos);
+  EXPECT_EQ(policy_mgr.rev(), 1u);
+  EXPECT_EQ(policy_mgr.active()->find_upstream_by_id("local_sidecar")->port, 4982u);
+
+  ipc.stop();
+}
+
+TEST(ControlPlaneRocksDbAndIpc, LoadActivePolicyStatusAndCliValidation) {
+  TempDirGuard tmp("status_cli");
+  const auto opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  // 1. Fresh DB distinguishes NotFound (empty error) from real DB error.
+  std::string yaml;
+  std::uint64_t rev = 99;
+  EXPECT_EQ(store.load_active_policy_status(yaml, rev, err),
+            lexweir::cli::ActivePolicyLoadStatus::kNotFound);
+  EXPECT_TRUE(err.empty());
+  EXPECT_EQ(rev, 0u);
+
+  // 2. Saved policy returns kLoaded.
+  ASSERT_TRUE(store.save_active_policy("listen:\n  port: 3425\n", 5, err)) << err;
+  EXPECT_EQ(store.load_active_policy_status(yaml, rev, err),
+            lexweir::cli::ActivePolicyLoadStatus::kLoaded);
+  EXPECT_EQ(rev, 5u);
+  EXPECT_EQ(yaml, "listen:\n  port: 3425\n");
+
+  // 3. Closed DB returns kError with diagnostic error_out (never misclassified as NotFound).
+  store.close();
+  EXPECT_EQ(store.load_active_policy_status(yaml, rev, err),
+            lexweir::cli::ActivePolicyLoadStatus::kError);
+  EXPECT_FALSE(err.empty());
+
+  // 4. Default token file path resolves alongside control socket path.
+  EXPECT_EQ(lexweir::cli::resolve_default_control_token_file_path("/tmp/lexw/ctl.sock"),
+            "/tmp/lexw/ctl.token");
+
+  // 5. `lexweird --gateway-pid` strictly rejects non-numeric / non-positive PIDs with exit 2.
+  const fs::path lexweird_bin =
+      g_test_exe_path.parent_path().parent_path().parent_path() / "lexweird";
+  if (fs::exists(lexweird_bin)) {
+    EXPECT_EQ(run_subprocess_exit_code(lexweird_bin.string(), {"--gateway-pid", "abc"}), 2);
+    EXPECT_EQ(run_subprocess_exit_code(lexweird_bin.string(), {"--gateway-pid", "0"}), 2);
+    EXPECT_EQ(run_subprocess_exit_code(lexweird_bin.string(), {"--gateway-pid", "-42"}), 2);
+    EXPECT_EQ(run_subprocess_exit_code(lexweird_bin.string(), {"--gateway-pid", "123xyz"}), 2);
+    EXPECT_EQ(run_subprocess_exit_code(lexweird_bin.string(), {"--gateway-pid"}), 2);
+  }
+}
+
+TEST(ControlPlaneRocksDbAndIpc, AgentHostingNonObjectEnvAndRehostWriteFailureRollback) {
+  TempDirGuard tmp("host_edge");
+  const fs::path fake_home = tmp.path / "home";
+  const auto opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  lexweir::cli::AgentHostingOptions host_opts;
+  host_opts.home_dir_override = fake_home.string();
+
+  // 1. Existing `"env": null` in ~/.claude/settings.json MUST NOT emit duplicate `"env"` keys.
+  const fs::path claude_cfg = fake_home / ".claude" / "settings.json";
+  const std::string orig_claude_null_env =
+      "{\n  \"env\": null,\n  \"permissions\": {\"allow\": [\"Read\"]}\n}\n";
+  write_file_bytes(claude_cfg, orig_claude_null_env);
+
+  const auto applied_claude = lexweir::cli::apply_agent_hosting(
+      store, lexweir::policy::AgentId::kClaudeCode, "127.0.0.1", 3425, host_opts);
+  ASSERT_TRUE(applied_claude.ok) << applied_claude.error_message;
+
+  const std::string managed_claude = read_file_bytes(claude_cfg);
+  std::size_t env_key_occurrences = 0;
+  std::size_t search_pos = 0;
+  while ((search_pos = managed_claude.find("\"env\"", search_pos)) != std::string::npos) {
+    ++env_key_occurrences;
+    search_pos += 5;
+  }
+  EXPECT_EQ(env_key_occurrences, 1u);
+
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  ASSERT_EQ(parser.parse(managed_claude).get(doc), simdjson::SUCCESS);
+  ASSERT_TRUE(doc.is_object());
+  std::string_view anth_url;
+  ASSERT_EQ(doc["env"]["ANTHROPIC_BASE_URL"].get_string().get(anth_url), simdjson::SUCCESS);
+  EXPECT_EQ(anth_url, "http://127.0.0.1:3425/agent/claude");
+  EXPECT_TRUE(managed_claude.find("\"permissions\"") != std::string::npos);
+
+  // Restore still recovers exact `"env": null` original bytes.
+  const auto restored_claude = lexweir::cli::restore_agent_hosting(
+      store, lexweir::policy::AgentId::kClaudeCode, host_opts);
+  ASSERT_TRUE(restored_claude.ok) << restored_claude.error_message;
+  EXPECT_EQ(read_file_bytes(claude_cfg), orig_claude_null_env);
+
+  // 2. Re-hosting write failure when existing_backup already exists MUST roll back cf_config
+  //    to `*existing_backup` so status stays `managed` (NOT false `drift`).
+  const fs::path zcode_cfg = fake_home / ".zcode" / "v2" / "config.json";
+  write_file_bytes(zcode_cfg, "{\"theme\":\"dark\"}\n");
+
+  const auto first_apply = lexweir::cli::apply_agent_hosting(
+      store, lexweir::policy::AgentId::kZCode, "127.0.0.1", 3425, host_opts);
+  ASSERT_TRUE(first_apply.ok) << first_apply.error_message;
+  const std::string first_managed_sha = first_apply.managed_sha256;
+
+  if (::geteuid() != 0) {
+    const fs::path zcode_dir = zcode_cfg.parent_path();
+    ASSERT_EQ(::chmod(zcode_dir.c_str(), 0500), 0);
+    ChmodRestoreGuard restore_perm{zcode_dir, 0700};
+
+    const auto failed_rehost = lexweir::cli::apply_agent_hosting(
+        store, lexweir::policy::AgentId::kZCode, "127.0.0.1", 4444, host_opts);
+    EXPECT_FALSE(failed_rehost.ok);
+
+    const auto status_after = lexweir::cli::inspect_agent_hosting_status(
+        store, lexweir::policy::AgentId::kZCode, host_opts);
+    ASSERT_TRUE(status_after.ok) << status_after.error_message;
+    EXPECT_EQ(status_after.state, lexweir::cli::AgentHostingState::kManaged);
+    EXPECT_EQ(status_after.managed_sha256, first_managed_sha);
+  }
+}
+
+TEST(ControlPlaneRocksDbAndIpc, SlowProbeDoesNotBlockUrgentKillSwitchOrStatusQuery) {
+  TempDirGuard tmp("conc_probe");
+  LoopbackProbeStub stub(200, 200);
+  stub.set_response_delay_ms(1200);
+  ASSERT_TRUE(stub.start());
+
+  const auto opts = make_test_store_options(tmp.path);
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  const std::string yaml = sample_policy_yaml(stub.port(), stub.port());
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(yaml, 1);
+  ASSERT_TRUE(parsed.ok);
+  lexweir::policy::RcuGatewayPolicyManager policy_mgr(parsed.policy);
+  lexweir::net::GatewayServer gateway(policy_mgr);
+  ASSERT_TRUE(gateway.start_tcp_listener("127.0.0.1", 0, 1));
+
+  lexweir::cli::ControlPlaneIpcServer ipc(store, policy_mgr, &gateway);
+  lexweir::cli::ControlPlaneEndpointConfig ep;
+  ep.endpoint_path = (tmp.path / "ctl.sock").string();
+  ASSERT_TRUE(ipc.start(ep, err)) << err;
+
+  const std::string sock = ipc.endpoint_path();
+  const std::string tok = ipc.session_token();
+
+  // Launch slow 1200ms upstream probe on a background thread.
+  std::string probe_resp;
+  std::string probe_err;
+  bool probe_ok = false;
+  std::thread probe_thread([&]() {
+    lexweir::cli::ControlPlaneIpcClient c(sock, tok, 5000);
+    probe_ok = c.send_json(
+        "{\"op\":\"probe_upstream\",\"upstream_id\":\"local_sidecar\",\"timeout_ms\":3000}",
+        probe_resp,
+        probe_err);
+  });
+
+  // Wait until the slow probe is definitely inside the upstream stub.
+  const auto wait_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+  while (stub.requests_received() < 1 &&
+         std::chrono::steady_clock::now() < wait_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(stub.requests_received() >= 1);
+
+  // Urgent Kill Switch & status_query MUST complete immediately without waiting for probe!
+  const auto t0 = std::chrono::steady_clock::now();
+  lexweir::cli::ControlPlaneIpcClient urgent_client(sock, tok, 2000);
+  std::string ks_resp;
+  ASSERT_TRUE(urgent_client.send_json(
+      "{\"op\":\"set_kill_switch\",\"active\":true,\"reason\":\"emergency\"}",
+      ks_resp,
+      err)) << err;
+  EXPECT_TRUE(ks_resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(gateway.is_kill_switch_active());
+
+  std::string st_resp;
+  ASSERT_TRUE(urgent_client.send_json("{\"op\":\"status_query\"}", st_resp, err)) << err;
+  EXPECT_TRUE(st_resp.find("\"kill_switch_active\":true") != std::string::npos);
+
+  const auto urgent_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+  EXPECT_TRUE(urgent_ms < 600);
+
+  probe_thread.join();
+  EXPECT_TRUE(probe_ok) << probe_err;
+  EXPECT_TRUE(probe_resp.find("\"http_status\":200") != std::string::npos);
+
+  ipc.stop();
+  gateway.stop();
+  stub.stop();
+}
+
+int main(int argc, char** argv) {
+  if (argc > 0 && argv[0] != nullptr) {
+    std::error_code ec;
+    g_test_exe_path = fs::weakly_canonical(fs::path(argv[0]), ec);
+    if (ec) {
+      g_test_exe_path = fs::path(argv[0]);
+    }
+  }
   return lexweir::guards::harness::run_all_tests();
 }
