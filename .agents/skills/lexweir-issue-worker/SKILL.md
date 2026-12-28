@@ -38,7 +38,7 @@ If either blocker applies, do **not** bypass it: comment on the issue explaining
 ### 3. Implement and Keep Runtime Docs Synchronized
 - Follow `L0 -> L4` acyclic physical layering (`src/core/` -> `src/pipeline/` & `src/policy/` -> `src/audit/` -> `src/net/` -> `src/cli/`).
 - Every component `.cpp` (except `src/cli/main.cpp`) must `#include` its own `.hpp` first.
-- No Boost, no `<regex>`, no namespace-scope/static eager `RE2`, no mutexes/condition variables in `src/core/`, `src/pipeline/`, `src/net/`, and no I/O headers in `src/pipeline/`.
+- No banned Boost components (`<boost/asio...>`, `<boost/regex...>` globally; `<boost/thread...>`, `<boost/sync...>`, `<boost/fiber...>` on hot paths; `<boost/filesystem...>`, `<boost/process...>`, `<boost/iostreams...>`, `<boost/beast...>` in `src/pipeline/`; `vcpkg.json`-approved modular Boost headers are allowed), no `<regex>`, no namespace-scope/static eager `RE2`, no mutexes/condition variables in `src/core/`, `src/pipeline/`, `src/net/`, and no I/O headers in `src/pipeline/`.
 - Update the target runtime contract under `docs/subsystems/*.md` in the same PR (never create `docs/rfcs/`).
 - **UI / Local Console Issues (Magpie Style)**: Keep proposals, wireframes, and screenshots in the GitHub Issue; update the owning UI runtime contract (e.g., `docs/subsystems/gui-shell.md`) in the same PR with merged routes/states/API contracts only. Enforce loopback-only (`127.0.0.1`) binding, `Host` DNS-rebinding checks, and zero plaintext cookie/secret exposure. Record browser visual/interactive checks in the PR's `Explicit Unverified List` unless verified via automated browser checks.
 

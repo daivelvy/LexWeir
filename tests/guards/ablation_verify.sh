@@ -71,10 +71,10 @@ reset_scratch_repo
 printf '\n#include <regex>\n' >> "${TMP_WORK}/mutated/src/policy/policy_snapshot.hpp"
 expect_cpp_red "Banned <regex> header in src/policy"
 
-# Mutation 3: Banned <boost/...>
+# Mutation 3: Banned Boost component (<boost/asio.hpp> / <boost/regex.hpp>)
 reset_scratch_repo
 printf '\n#include <boost/asio.hpp>\n' >> "${TMP_WORK}/mutated/src/net/upstream_tier.hpp"
-expect_cpp_red "Banned <boost/asio.hpp> header in src/net"
+expect_cpp_red "Banned Boost component <boost/asio.hpp> header in src/net"
 
 # Mutation 4: I/O header inside pure src/pipeline/
 reset_scratch_repo
