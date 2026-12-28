@@ -226,7 +226,7 @@ for path in pr_files:
         )
         if diff_proc.returncode != 0:
             hits.append(path)
-            reasons.append({"file": path, "reason": f"{reason} (diff unavailable, fail-closed)"})
+            reasons.append({"file": path, "reason": f"{reason} (base ref or diff unavailable, fail-closed)"})
             break
         hit_patch = False
         for line in diff_proc.stdout.splitlines():

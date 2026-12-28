@@ -49,7 +49,7 @@ To keep the repository strictly free of stale design proposals that poison Codin
 Machine-enforced Stop-Line path and patch rules live in [`scripts/agent/stop_lines.json`](../scripts/agent/stop_lines.json) (loaded from trusted `base`/`main` by `.github/workflows/pr-stop-lines.yml` and `scripts/agent/review_prep.sh`). Contributors and automated Review Agents must **stop and wait for explicit Maintainer approval** whenever a PR:
 
 - Adds, upgrades, or removes any third-party dependency in [`vcpkg.json`](../vcpkg.json);
-- Modifies root [`CMakeLists.txt`](../CMakeLists.txt) (or alters compiler/sanitizer flags inside `tests/<layer>/CMakeLists.txt`; normal unit-test target additions in `tests/<layer>/CMakeLists.txt` are allowed), `.github/workflows/`, `AGENTS.md`, `.agents/skills/`, `scripts/agent/`, or weakens any budget/rule in [`tests/guards/`](../tests/guards/);
+- Modifies root [`CMakeLists.txt`](../CMakeLists.txt) (or alters compiler/linker/sanitizer flags, compile definitions, or external dependency resolution such as `find_package`/`find_library`/`pkg_check_modules`/`FetchContent` inside `tests/<layer>/CMakeLists.txt`; normal unit-test target additions in `tests/<layer>/CMakeLists.txt` are allowed), `.github/workflows/`, `AGENTS.md`, `.agents/skills/`, `scripts/agent/`, or weakens any budget/rule in [`tests/guards/`](../tests/guards/);
 - Introduces any new outbound network endpoint, background telemetry, or weakens `web_session_sidecar` / `@confidential` `fail_closed` security fences;
 - Reverses an established product/architecture boundary documented in [`docs/code-standards.md`](code-standards.md) (such as zero-invasion `wrap` defaults or opt-in AST folding).
 
