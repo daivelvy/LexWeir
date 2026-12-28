@@ -25,7 +25,7 @@ Violating the project workflow or improvising outside these rules is strictly fo
   - `src/core/` (L0) → `src/pipeline/` (L1A, **100% pure I/O-free**, decoupled from `L3` via `src/pipeline/pipeline_hook.hpp`) & `src/policy/` (L1B, **isolated from `pipeline`**) → `src/audit/` (L2, depends only on `core`) → `src/net/` (L3) → `src/cli/` (L4).
   - Every component `.cpp` (except `src/cli/main.cpp`) must `#include` its own `.hpp` as its **very first** include directive.
 - **Banned Dependencies & Primitives**:
-  - Zero Boost (`<boost/...>`), zero standard backtracking `<regex>` (use `re2::RE2` / `RE2::Set`), and zero namespace-scope or static eager `RE2` constructors.
+  - Zero conflicting/unsafe Boost components (`<boost/asio...>`, `<boost/regex...>` globally; `<boost/thread...>`, `<boost/sync...>`, `<boost/fiber...>` on hot paths; `<boost/filesystem...>`, `<boost/process...>`, `<boost/iostreams...>`, `<boost/beast...>` in `src/pipeline/` — modular `vcpkg.json`-approved headers like `<boost/url.hpp>` or `<boost/unordered/...>` are permitted), zero standard backtracking `<regex>` (use `re2::RE2` / `RE2::Set`), and zero namespace-scope or static eager `RE2` constructors.
   - Zero mutexes or condition variables (`<mutex>`, `<shared_mutex>`, `std::mutex`, `std::lock_guard`, `std::unique_lock`, `std::scoped_lock`) in Shared-Nothing hot-path modules (`src/core/`, `src/pipeline/`, `src/net/`).
   - Zero network, socket, filesystem, thread, or stream I/O headers inside `src/pipeline/`.
 - **Two-Tier `std::pmr` & Physical Secret Scrubbing**:

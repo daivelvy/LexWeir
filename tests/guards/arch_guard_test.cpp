@@ -91,6 +91,16 @@ bool starts_with(std::string_view s, std::string_view prefix) noexcept {
   return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
 }
 
+bool matches_boost_component(std::string_view header,
+                             std::string_view component_prefix) noexcept {
+  if (!starts_with(header, component_prefix)) {
+    return false;
+  }
+  const std::string_view suffix = header.substr(component_prefix.size());
+  return suffix.empty() || suffix == ".hpp" || suffix == ".h" ||
+         suffix.front() == '/' || suffix.front() == '_';
+}
+
 // Core stateless analyzer: inspects a single C++ translation unit given its
 // path relative to `src/` (e.g. "pipeline/secret_vault.hpp").
 // Pure function so both real repo sweeps and in-memory ablation tests share it!
@@ -139,7 +149,7 @@ std::vector<GuardViolation> analyze_src_file(std::string_view rel_from_src,
 
   // Inspect all #include directives
   for (const auto& inc : tu.includes) {
-    // Rule 1: Global Banned Libraries (<regex>, <boost/*>)
+    // Rule 1: Global Banned Libraries (<regex> and conflicting/unsafe Boost components)
     if (inc.header == "regex") {
       violations.push_back(GuardViolation{
           "BANNED_STD_REGEX",
@@ -148,12 +158,22 @@ std::vector<GuardViolation> analyze_src_file(std::string_view rel_from_src,
           "Standard <regex> uses backtracking and risks catastrophic ReDoS; use Google RE2 (<re2/re2.h>).",
       });
     }
-    if (inc.header == "boost" || starts_with(inc.header, "boost/")) {
+    if (matches_boost_component(inc.header, "boost/asio")) {
       violations.push_back(GuardViolation{
-          "BANNED_BOOST",
+          "BANNED_BOOST_COMPONENT",
           display_path,
           inc.line,
-          "Boost headers are prohibited by RFC §1 & §2.3; use Standalone Asio and C++20 stdlib.",
+          "Boost.Asio (<" + inc.header +
+              ">) conflicts with ASIO_STANDALONE=1; use Standalone Asio (<asio.hpp>).",
+      });
+    }
+    if (matches_boost_component(inc.header, "boost/regex")) {
+      violations.push_back(GuardViolation{
+          "BANNED_BOOST_COMPONENT",
+          display_path,
+          inc.line,
+          "Boost.Regex (<" + inc.header +
+              ">) uses backtracking and risks catastrophic ReDoS; use Google RE2 (<re2/re2.h>).",
       });
     }
 
@@ -200,12 +220,35 @@ std::vector<GuardViolation> analyze_src_file(std::string_view rel_from_src,
           });
         }
       }
+      static constexpr std::array<std::string_view, 4> kBannedPipelineBoostComponents = {
+          "boost/filesystem",
+          "boost/process",
+          "boost/iostreams",
+          "boost/beast",
+      };
+      for (std::string_view boost_comp : kBannedPipelineBoostComponents) {
+        if (matches_boost_component(inc.header, boost_comp)) {
+          violations.push_back(GuardViolation{
+              "PIPELINE_PURE_NO_IO",
+              display_path,
+              inc.line,
+              "src/pipeline/ must remain 100% pure I/O-free for unit & fuzz testing; forbidden Boost I/O header <" +
+                  inc.header + ">.",
+          });
+        }
+      }
     }
 
-    // Rule 4A: Hot-path banned locking headers (src/core, src/pipeline, src/net)
+    // Rule 4A: Hot-path banned locking/threading headers (src/core, src/pipeline, src/net)
     if (mod.is_hot_path) {
-      if (inc.header == "mutex" || inc.header == "shared_mutex" ||
-          inc.header == "condition_variable") {
+      const bool is_banned_std_sync =
+          inc.header == "mutex" || inc.header == "shared_mutex" ||
+          inc.header == "condition_variable";
+      const bool is_banned_boost_sync =
+          matches_boost_component(inc.header, "boost/thread") ||
+          matches_boost_component(inc.header, "boost/sync") ||
+          matches_boost_component(inc.header, "boost/fiber");
+      if (is_banned_std_sync || is_banned_boost_sync) {
         violations.push_back(GuardViolation{
             "HOTPATH_NO_MUTEX",
             display_path,
@@ -363,7 +406,7 @@ TEST(LexWeirArchGuards, AblationCatchesUpwardAndPeerLayerIncludes) {
   EXPECT_EQ(peer[0].rule_id, "PHYSICAL_LAYER_VIOLATION");
 }
 
-TEST(LexWeirArchGuards, AblationCatchesBannedStdRegexAndBoost) {
+TEST(LexWeirArchGuards, AblationCatchesBannedStdRegexAndBoostComponents) {
   using namespace lexweir::guards;
 
   const auto std_re = analyze_src_file(
@@ -372,11 +415,19 @@ TEST(LexWeirArchGuards, AblationCatchesBannedStdRegexAndBoost) {
   ASSERT_EQ(std_re.size(), 1u);
   EXPECT_EQ(std_re[0].rule_id, "BANNED_STD_REGEX");
 
-  const auto boost_inc = analyze_src_file(
+  const auto boost_asio = analyze_src_file(
       "net/listener.hpp",
-      "#pragma once\n#include <boost/asio.hpp>\n");
-  ASSERT_EQ(boost_inc.size(), 1u);
-  EXPECT_EQ(boost_inc[0].rule_id, "BANNED_BOOST");
+      "#pragma once\n#include <boost/asio.hpp>\n#include <boost/asio/io_context.hpp>\n");
+  ASSERT_EQ(boost_asio.size(), 2u);
+  EXPECT_EQ(boost_asio[0].rule_id, "BANNED_BOOST_COMPONENT");
+  EXPECT_EQ(boost_asio[1].rule_id, "BANNED_BOOST_COMPONENT");
+
+  const auto boost_regex = analyze_src_file(
+      "policy/glob_compiler.hpp",
+      "#pragma once\n#include <boost/regex.hpp>\n#include <boost/regex/v5/regex.hpp>\n");
+  ASSERT_EQ(boost_regex.size(), 2u);
+  EXPECT_EQ(boost_regex[0].rule_id, "BANNED_BOOST_COMPONENT");
+  EXPECT_EQ(boost_regex[1].rule_id, "BANNED_BOOST_COMPONENT");
 }
 
 TEST(LexWeirArchGuards, AblationCatchesPipelineIoAndHotPathMutexes) {
@@ -387,11 +438,66 @@ TEST(LexWeirArchGuards, AblationCatchesPipelineIoAndHotPathMutexes) {
       "#pragma once\n#include <asio.hpp>\n#include <fstream>\n");
   EXPECT_EQ(io_in_pipeline.size(), 2u);
 
+  const auto boost_io_in_pipeline = analyze_src_file(
+      "pipeline/file_reader.hpp",
+      "#pragma once\n"
+      "#include <boost/filesystem.hpp>\n"
+      "#include <boost/process/v2/process.hpp>\n"
+      "#include <boost/iostreams/stream.hpp>\n"
+      "#include <boost/beast/http.hpp>\n");
+  ASSERT_EQ(boost_io_in_pipeline.size(), 4u);
+  for (const auto& v : boost_io_in_pipeline) {
+    EXPECT_EQ(v.rule_id, "PIPELINE_PURE_NO_IO");
+  }
+
   const auto mutex_in_net = analyze_src_file(
       "net/connection_pool.hpp",
       "#pragma once\n#include <mutex>\nstruct Pool { std::mutex mu_; };\n");
   EXPECT_TRUE(mutex_in_net.size() >= 2u);
   EXPECT_EQ(mutex_in_net[0].rule_id, "HOTPATH_NO_MUTEX");
+
+  const auto boost_thread_hdr = analyze_src_file(
+      "net/connection_pool.hpp",
+      "#pragma once\n#include <boost/thread.hpp>\n");
+  ASSERT_EQ(boost_thread_hdr.size(), 1u);
+  EXPECT_EQ(boost_thread_hdr[0].rule_id, "HOTPATH_NO_MUTEX");
+
+  const auto boost_thread_mutex = analyze_src_file(
+      "net/connection_pool.hpp",
+      "#pragma once\n#include <boost/thread/mutex.hpp>\n");
+  ASSERT_TRUE(boost_thread_mutex.size() >= 1u);
+  for (const auto& v : boost_thread_mutex) {
+    EXPECT_EQ(v.rule_id, "HOTPATH_NO_MUTEX");
+  }
+
+  const auto boost_sync_and_fiber = analyze_src_file(
+      "core/worker_state.hpp",
+      "#pragma once\n"
+      "#include <boost/sync/semaphore.hpp>\n"
+      "#include <boost/fiber/all.hpp>\n");
+  ASSERT_EQ(boost_sync_and_fiber.size(), 2u);
+  EXPECT_EQ(boost_sync_and_fiber[0].rule_id, "HOTPATH_NO_MUTEX");
+  EXPECT_EQ(boost_sync_and_fiber[1].rule_id, "HOTPATH_NO_MUTEX");
+}
+
+TEST(LexWeirArchGuards, AllowsModularApprovedBoostHeaders) {
+  using namespace lexweir::guards;
+
+  const auto net_modular = analyze_src_file(
+      "net/url_router.hpp",
+      "#pragma once\n"
+      "#include <boost/url.hpp>\n"
+      "#include <boost/unordered/unordered_flat_map.hpp>\n"
+      "#include <boost/pfr.hpp>\n");
+  EXPECT_TRUE(net_modular.empty());
+
+  const auto pipeline_modular = analyze_src_file(
+      "pipeline/header_index.hpp",
+      "#pragma once\n"
+      "#include <boost/url.hpp>\n"
+      "#include <boost/unordered/unordered_flat_map.hpp>\n"
+      "#include <boost/pfr.hpp>\n");
+  EXPECT_TRUE(pipeline_modular.empty());
 }
 
 TEST(LexWeirArchGuards, AblationCatchesEagerStaticRe2AndIgnoresCommentsAndStrings) {
