@@ -1244,6 +1244,7 @@ routes:
   auto run_tx = [&](std::string_view body_payload,
                     std::uint16_t upstream_status_to_emit,
                     std::string_view upstream_json_body,
+                    std::string_view extra_resp_headers,
                     bool expect_dial,
                     std::uint16_t& status_out,
                     std::string& resp_out) {
@@ -1268,7 +1269,7 @@ routes:
             (upstream_status_to_emit == 429) ? "HTTP/1.1 429 Too Many Requests\r\n"
                                              : "HTTP/1.1 200 OK\r\n";
         const std::string resp =
-            status_line +
+            status_line + std::string(extra_resp_headers) +
             "Content-Type: application/json\r\nConnection: close\r\nContent-Length: " +
             std::to_string(upstream_json_body.size()) + "\r\n\r\n" +
             std::string(upstream_json_body);
@@ -1314,16 +1315,20 @@ routes:
   std::uint16_t st = 0;
   std::string body;
 
-  // 1. Primary zdr_a (port 9101) returns HTTP 429 -> enters cooldown
-  run_tx(kConfReq, 429, R"({"error":"rate_limited"})", true, st, body);
+  // 1. Primary zdr_a (port 9101) returns HTTP 429 with Retry-After: 5 -> enters ~5s cooldown (prefers Retry-After over 60s)
+  const std::int64_t before_429_ms = GatewayServer::current_steady_ms();
+  run_tx(kConfReq, 429, R"({"error":"rate_limited"})", "Retry-After: 5\r\n", true, st, body);
   EXPECT_EQ(st, 429);
   ASSERT_EQ(dialed_ports.size(), 1u);
   EXPECT_EQ(dialed_ports[0], 9101);
+  const std::int64_t zdr_a_until = gateway.upstream_cooldown_until_ms("zdr_a");
+  EXPECT_TRUE(zdr_a_until >= before_429_ms + 4000);
+  EXPECT_TRUE(zdr_a_until <= before_429_ms + 15000);
 
   // 2. Next @confidential request automatically switches within Tier 1 to zdr_b (port 9102)
   run_tx(kConfReq, 200,
          R"({"id":"zdr_b_ok","choices":[{"message":{"content":"served_by_zdr_b"}}]})",
-         true, st, body);
+         "", true, st, body);
   EXPECT_EQ(st, 200);
   EXPECT_TRUE(body.find("served_by_zdr_b") != std::string::npos);
   ASSERT_EQ(dialed_ports.size(), 2u);
@@ -1331,22 +1336,170 @@ routes:
   EXPECT_EQ(gateway.metrics_snapshot().failover_requests, 1u);
 
   // 3. zdr_b (port 9102) also triggers 429 -> all Tier 1 accounts now cooling down
-  run_tx(kNormalReq, 429, R"({"error":"rate_limited_b"})", true, st, body);
+  run_tx(kNormalReq, 429, R"({"error":"rate_limited_b"})", "", true, st, body);
   EXPECT_EQ(st, 429);
   ASSERT_EQ(dialed_ports.size(), 3u);
   EXPECT_EQ(dialed_ports[2], 9102);
 
-  // 4. @confidential request MUST fail closed with ZERO dials to Tier 3 web_sidecar (4982)!
-  run_tx(kConfReq, 200, "{}", false, st, body);
+  // 4. All Tier 1 peers cooling down: @confidential request MUST NOT return 400 confidential_*
+  //    and MUST NEVER dial Tier 3 web_sidecar (4982)—routes back to Tier 1 primary zdr_a (9101)
+  //    and passes upstream 429 through verbatim!
+  run_tx(kConfReq, 429, R"({"error":"still_rate_limited"})", "", true, st, body);
+  EXPECT_EQ(st, 429);
+  EXPECT_TRUE(body.find("confidential_blocked") == std::string::npos);
+  ASSERT_EQ(dialed_ports.size(), 4u);
+  EXPECT_EQ(dialed_ports[3], 9101);
+
+  // 5. Non-confidential request ALSO refuses Tier 3 web_sidecar (4982) under no_cross_tier_failover=true,
+  //    routing back to primary zdr_a (9101) for transparent 429 passthrough!
+  run_tx(kNormalReq, 429, R"({"error":"still_rate_limited_norm"})", "", true, st, body);
+  EXPECT_EQ(st, 429);
+  ASSERT_EQ(dialed_ports.size(), 5u);
+  EXPECT_EQ(dialed_ports[4], 9101);
+}
+
+TEST(GatewayE2ETest, SingleUpstream429DoesNotCircuitBreakAndNextRequestDialsUpstream) {
+  using namespace lexweir::net;
+  using namespace lexweir::policy;
+
+  static constexpr std::string_view kSingleUpstreamPolicyYaml = R"(
+no_cross_tier_failover: true
+listen:
+  host: 127.0.0.1
+  port: 3425
+  workers: 1
+upstreams:
+  - id: solo_zdr
+    host: 127.0.0.1
+    port: 9201
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: enterprise_zdr
+    weight: 1
+    cooldown_sec: 60
+
+  - id: solo_paid
+    host: 127.0.0.1
+    port: 9202
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: personal_paid
+    weight: 1
+    cooldown_sec: 60
+
+routes:
+  - agent: zcode
+    default_upstream: solo_zdr
+    confidential_min_tier: enterprise_zdr
+  - agent: codex
+    default_upstream: solo_paid
+    confidential_min_tier: enterprise_zdr
+)";
+
+  const auto loaded = parse_gateway_policy_yaml(kSingleUpstreamPolicyYaml, 1);
+  ASSERT_TRUE(loaded.ok) << loaded.error_message;
+  RcuGatewayPolicyManager policy_mgr(loaded.policy);
+  GatewayServer gateway(policy_mgr);
+
+  std::vector<std::uint16_t> dialed_ports;
+
+  auto run_req = [&](std::string_view path,
+                     std::string_view body_payload,
+                     std::uint16_t upstream_status,
+                     std::string_view upstream_body,
+                     bool expect_dial,
+                     std::uint16_t& status_out,
+                     std::string& resp_out) {
+    int cli_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, cli_pair), 0);
+    int up_pair[2]{-1, -1};
+    std::thread upstream;
+    if (expect_dial) {
+      ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, up_pair), 0);
+      upstream = std::thread([&]() {
+        configure_stream_fd_nonblocking_nosigpipe(up_pair[1]);
+        HttpRequestParser rp;
+        std::array<std::byte, 4096> buf{};
+        while (!rp.message_complete()) {
+          const auto r = read_some_raw_fd(up_pair[1], buf, 5000);
+          if (r.status != StreamIoStatus::kOk) {
+            break;
+          }
+          (void)rp.feed(std::span<const std::byte>(buf.data(), r.bytes_transferred));
+        }
+        const std::string status_line =
+            (upstream_status == 429) ? "HTTP/1.1 429 Too Many Requests\r\n"
+                                     : "HTTP/1.1 200 OK\r\n";
+        const std::string resp =
+            status_line +
+            "Content-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+            std::to_string(upstream_body.size()) + "\r\n\r\n" +
+            std::string(upstream_body);
+        (void)send_all(up_pair[1], resp);
+        ::close(up_pair[1]);
+      });
+    }
+
+    std::thread client([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(cli_pair[0]);
+      const std::string req =
+          "POST " + std::string(path) +
+          " HTTP/1.1\r\nHost: 127.0.0.1:3425\r\nConnection: close\r\nContent-Length: " +
+          std::to_string(body_payload.size()) + "\r\n\r\n" +
+          std::string(body_payload);
+      (void)send_all(cli_pair[0], req);
+      resp_out = read_full_http_response_body(cli_pair[0], &status_out);
+      ::close(cli_pair[0]);
+    });
+
+    UpstreamPool pool([&](const UpstreamTargetSpec& spec, int) {
+      dialed_ports.push_back(spec.port);
+      return up_pair[0];
+    });
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(cli_pair[1], pool, sa, ca);
+    ::close(cli_pair[1]);
+
+    client.join();
+    if (upstream.joinable()) {
+      upstream.join();
+    }
+  };
+
+  static constexpr std::string_view kConfReq =
+      R"({"model":"corp-pro","stream":false,"messages":[{"role":"user","content":"// @confidential\nvoid SoloSecret();"}]})";
+
+  std::uint16_t st = 0;
+  std::string body;
+
+  // 1. Single Tier-1 upstream returns 429: MUST pass 429 verbatim AND MUST NOT enter 60s cooldown!
+  run_req("/agent/zcode/v1/chat/completions", kConfReq, 429,
+          R"({"error":"solo_rate_limited"})", true, st, body);
+  EXPECT_EQ(st, 429);
+  ASSERT_EQ(dialed_ports.size(), 1u);
+  EXPECT_EQ(dialed_ports[0], 9201);
+  EXPECT_EQ(gateway.upstream_cooldown_until_ms("solo_zdr"), 0);
+
+  // 2. Immediate next @confidential request MUST dial solo_zdr (9201) and succeed (never 503 or 400)!
+  run_req("/agent/zcode/v1/chat/completions", kConfReq, 200,
+          R"({"id":"solo_ok","choices":[{"message":{"content":"solo_recovered"}}]})",
+          true, st, body);
+  EXPECT_EQ(st, 200);
+  EXPECT_TRUE(body.find("solo_recovered") != std::string::npos);
+  ASSERT_EQ(dialed_ports.size(), 2u);
+  EXPECT_EQ(dialed_ports[1], 9201);
+
+  // 3. Genuine Tier insufficiency: @confidential targeting Tier 2 personal_paid (solo_paid)
+  //    MUST still fail closed with 400 confidential_blocked_cross_tier and zero dials!
+  run_req("/agent/codex/v1/chat/completions", kConfReq, 200, "{}", false, st, body);
   EXPECT_EQ(st, 400);
   EXPECT_TRUE(body.find("confidential_blocked_cross_tier") != std::string::npos);
-  EXPECT_EQ(dialed_ports.size(), 3u);
-
-  // 5. Non-confidential request ALSO fails closed under no_cross_tier_failover=true with ZERO dials to 4982!
-  run_tx(kNormalReq, 200, "{}", false, st, body);
-  EXPECT_EQ(st, 503);
-  EXPECT_TRUE(body.find("cross_tier_failover_blocked") != std::string::npos);
-  EXPECT_EQ(dialed_ports.size(), 3u);
+  EXPECT_EQ(dialed_ports.size(), 2u);
 }
 
 int main() {

@@ -80,6 +80,51 @@ int on_upstream_body_slice(void* raw_ctx,
   return 0;
 }
 
+[[nodiscard]] bool parse_retry_after_seconds(
+    std::span<const HttpHeader> headers,
+    std::uint32_t& seconds_out) noexcept {
+  auto ascii_iequals = [](std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      const char ca = (a[i] >= 'A' && a[i] <= 'Z')
+                          ? static_cast<char>(a[i] - 'A' + 'a')
+                          : a[i];
+      const char cb = (b[i] >= 'A' && b[i] <= 'Z')
+                          ? static_cast<char>(b[i] - 'A' + 'a')
+                          : b[i];
+      if (ca != cb) {
+        return false;
+      }
+    }
+    return true;
+  };
+  for (const auto& h : headers) {
+    if (!ascii_iequals(h.name, "retry-after")) {
+      continue;
+    }
+    std::string_view v = h.value;
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) {
+      v.remove_prefix(1);
+    }
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) {
+      v.remove_suffix(1);
+    }
+    if (v.empty()) {
+      return false;
+    }
+    std::uint32_t parsed = 0;
+    auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), parsed);
+    if (ec == std::errc{} && ptr == v.data() + v.size()) {
+      seconds_out = (parsed > 86400u) ? 86400u : parsed;
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 }  // namespace
 
 std::string format_fail_closed_502_response(
@@ -295,6 +340,13 @@ ProxyTransactionStats forward_parsed_http_transaction(
 
   stats.ok = true;
   stats.status_code = resp_parser.status_code();
+  if (stats.status_code == 429) {
+    std::uint32_t retry_sec = 0;
+    if (parse_retry_after_seconds(resp_parser.headers(), retry_sec)) {
+      stats.has_retry_after = true;
+      stats.retry_after_sec = retry_sec;
+    }
+  }
   stats.downstream_body_bytes = relay_ctx.body_bytes_written;
   stats.downstream_chunks_flushed = relay_ctx.chunks_flushed;
 

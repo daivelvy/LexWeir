@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <new>
@@ -49,6 +50,30 @@ namespace {
   }
   return pipeline::EgressProto::kOpenAiChat;
 }
+
+[[nodiscard]] bool has_failover_peer_for(
+    const policy::RuntimeGatewayPolicy& pol,
+    const policy::UpstreamEndpointPolicy& target,
+    const policy::AgentRouteBinding* route) noexcept {
+  const std::uint8_t allowed_mask =
+      (route != nullptr) ? route->allowed_tiers_mask : policy::kAllTrustTiersMask;
+  for (const auto& u : pol.upstreams) {
+    if (u.id == target.id || u.protocol != target.protocol) {
+      continue;
+    }
+    if (u.trust_tier == target.trust_tier) {
+      return true;
+    }
+    if (!pol.no_cross_tier_failover &&
+        policy::trust_tier_in_mask(u.trust_tier, allowed_mask)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+constexpr std::int64_t kCooldownSlotReclaiming =
+    std::numeric_limits<std::int64_t>::min();
 
 void init_process_nonce_key(std::uint64_t& k0, std::uint64_t& k1) noexcept {
   unsigned char key_bytes[16]{};
@@ -340,8 +365,14 @@ void GatewayServer::mark_upstream_cooldown(std::string_view upstream_id,
     auto& slot = cooldown_slots_[(start + i) % kMaxCooldownSlots];
     const std::uint64_t cur_h = slot.id_hash.load(std::memory_order_acquire);
     if (cur_h == h) {
-      slot.until_steady_ms.store(until_ms, std::memory_order_release);
-      return;
+      std::int64_t cur_until = slot.until_steady_ms.load(std::memory_order_acquire);
+      while (cur_until != kCooldownSlotReclaiming) {
+        if (slot.until_steady_ms.compare_exchange_weak(
+                cur_until, until_ms, std::memory_order_acq_rel)) {
+          return;
+        }
+      }
+      continue;
     }
     if (cur_h == 0) {
       std::uint64_t expected = 0;
@@ -351,15 +382,25 @@ void GatewayServer::mark_upstream_cooldown(std::string_view upstream_id,
         return;
       }
       if (expected == h) {
-        slot.until_steady_ms.store(until_ms, std::memory_order_release);
-        return;
+        std::int64_t cur_until = slot.until_steady_ms.load(std::memory_order_acquire);
+        while (cur_until != kCooldownSlotReclaiming) {
+          if (slot.until_steady_ms.compare_exchange_weak(
+                  cur_until, until_ms, std::memory_order_acq_rel)) {
+            return;
+          }
+        }
       }
     }
   }
-  // Fallback: reclaim any expired slot if all 64 slots have been occupied.
+  // Fallback: atomically reclaim an expired slot via CAS sentinel if all 64 slots are occupied.
   for (std::size_t i = 0; i < kMaxCooldownSlots; ++i) {
     auto& slot = cooldown_slots_[(start + i) % kMaxCooldownSlots];
-    if (slot.until_steady_ms.load(std::memory_order_acquire) <= now_steady_ms) {
+    std::int64_t cur_until = slot.until_steady_ms.load(std::memory_order_acquire);
+    if (cur_until == kCooldownSlotReclaiming || cur_until > now_steady_ms) {
+      continue;
+    }
+    if (slot.until_steady_ms.compare_exchange_strong(
+            cur_until, kCooldownSlotReclaiming, std::memory_order_acq_rel)) {
       slot.id_hash.store(h, std::memory_order_release);
       slot.until_steady_ms.store(until_ms, std::memory_order_release);
       return;
@@ -378,7 +419,8 @@ std::int64_t GatewayServer::upstream_cooldown_until_ms(
     const auto& slot = cooldown_slots_[(start + i) % kMaxCooldownSlots];
     const std::uint64_t cur_h = slot.id_hash.load(std::memory_order_acquire);
     if (cur_h == h) {
-      return slot.until_steady_ms.load(std::memory_order_acquire);
+      const std::int64_t v = slot.until_steady_ms.load(std::memory_order_acquire);
+      return (v > 0) ? v : 0;
     }
     if (cur_h == 0) {
       return 0;
@@ -750,7 +792,12 @@ void GatewayServer::serve_client_connection(
         io_timeout_ms_);
 
     if (tx.status_code == 429) {
-      mark_upstream_cooldown(target_up->id, target_up->cooldown_sec, steady_now_ms());
+      if (has_failover_peer_for(*policy_snap, *target_up, prelim_route_binding)) {
+        const std::uint32_t effective_cooldown_sec =
+            tx.has_retry_after ? tx.retry_after_sec : target_up->cooldown_sec;
+        mark_upstream_cooldown(
+            target_up->id, effective_cooldown_sec, steady_now_ms());
+      }
     }
     if (tx.fail_closed_502_emitted) {
       upstream_502_errors_.fetch_add(1, std::memory_order_relaxed);

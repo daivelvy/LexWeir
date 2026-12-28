@@ -31,7 +31,7 @@ UpstreamEndpointPolicy make_anthropic_official() {
   u.base_path_prefix = "";
   u.protocol = WireProto::kAnthropicMessages;
   u.tool_mode = UpstreamToolMode::kNative;
-  u.trust_tier = UpstreamTrustTier::kPublicCloud;
+  u.trust_tier = UpstreamTrustTier::kPersonalPaid;
   u.auth_mode = UpstreamAuthMode::kPassthrough;
   return u;
 }

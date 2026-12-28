@@ -20,7 +20,7 @@ upstreams:
     tls: true
     protocol: openai_chat
     tool_mode: native
-    trust_tier: public_cloud
+    trust_tier: personal_paid
     auth_mode: passthrough
 
   - id: local_gemini_web
@@ -123,7 +123,7 @@ upstreams:
     tls: false
     protocol: openai_chat
     tool_mode: native
-    trust_tier: internal_trusted
+    trust_tier: local_private
     auth_mode: none
 routes:
   - agent: zcode
@@ -275,6 +275,14 @@ routes:
       - local_private
       - enterprise_zdr
     confidential_min_tier: local_private
+  - agent: codex
+    default_upstream: paid_openai
+    allowed_tiers: [local_private, enterprise_zdr, personal_paid]
+    confidential_min_tier: enterprise_zdr
+  - agent: gemini
+    default_upstream: web_sidecar
+    allowed_tiers: [local_private, enterprise_zdr, personal_paid, web_session_sidecar]
+    confidential_min_tier: enterprise_zdr
 )";
 
   const auto res = parse_gateway_policy_yaml(kFourTierYaml, 1);
@@ -335,30 +343,35 @@ routes:
   EXPECT_EQ(fo3.selected->id, "zdr_backup_light");
 
   // All Tier 1 upstreams cooling down: with no_cross_tier_failover=true, MUST NOT
-  // downgrade to Tier 2 (paid_openai) or Tier 3 (web_sidecar)!
+  // downgrade to Tier 2 (paid_openai) or Tier 3 (web_sidecar), AND MUST NOT circuit-break
+  // or emit a bogus 400 confidential_* error—falls back to primary (zdr_primary) so
+  // upstream 429 passes through verbatim for client-side backoff!
   const UpstreamCooldownView cd_all_zdr[] = {
       {"zdr_primary", now_ms + 60000},
       {"zdr_backup_heavy", now_ms + 60000},
       {"zdr_backup_light", now_ms + 60000},
   };
-  const auto blocked_normal = res.policy->select_upstream_with_failover(
+  const auto exhausted_normal = res.policy->select_upstream_with_failover(
       AgentId::kZCode, R"({"messages":[{"role":"user","content":"normal"}]})",
       cd_all_zdr, now_ms, 0);
-  EXPECT_TRUE(blocked_normal.selected == nullptr);
-  EXPECT_TRUE(blocked_normal.blocked_cross_tier);
-  EXPECT_EQ(blocked_normal.reject_http_status, 503);
-  EXPECT_EQ(blocked_normal.reject_code, "cross_tier_failover_blocked");
+  ASSERT_TRUE(exhausted_normal.selected != nullptr);
+  EXPECT_EQ(exhausted_normal.selected->id, "zdr_primary");
+  EXPECT_FALSE(exhausted_normal.failed_over);
+  EXPECT_TRUE(exhausted_normal.blocked_cross_tier);
+  EXPECT_EQ(exhausted_normal.reject_http_status, 0);
 
-  const auto blocked_conf = res.policy->select_upstream_with_failover(
+  const auto exhausted_conf = res.policy->select_upstream_with_failover(
       AgentId::kZCode, R"({"messages":[{"role":"user","content":"// @confidential\nsecret"}]})",
       cd_all_zdr, now_ms, 0);
-  EXPECT_TRUE(blocked_conf.selected == nullptr);
-  EXPECT_TRUE(blocked_conf.blocked_cross_tier);
-  EXPECT_EQ(blocked_conf.reject_http_status, 400);
-  EXPECT_EQ(blocked_conf.reject_code, "confidential_blocked_cross_tier");
+  ASSERT_TRUE(exhausted_conf.selected != nullptr);
+  EXPECT_EQ(exhausted_conf.selected->id, "zdr_primary");
+  EXPECT_FALSE(exhausted_conf.failed_over);
+  EXPECT_TRUE(exhausted_conf.blocked_cross_tier);
+  EXPECT_EQ(exhausted_conf.reject_http_status, 0);
 
   // Even when no_cross_tier_failover=false, @confidential MUST STILL NEVER downgrade
-  // to Tier 2 (personal_paid) or Tier 3 (web_session_sidecar)!
+  // to Tier 2 (personal_paid) or Tier 3 (web_session_sidecar), and MUST NOT emit 400
+  // because zdr_primary already satisfies confidential_min_tier!
   auto relaxed_pol = std::make_shared<RuntimeGatewayPolicy>(*res.policy);
   relaxed_pol->no_cross_tier_failover = false;
   const UpstreamCooldownView cd_tier0_and_1[] = {
@@ -367,13 +380,15 @@ routes:
       {"zdr_backup_heavy", now_ms + 60000},
       {"zdr_backup_light", now_ms + 60000},
   };
-  const auto relaxed_conf_blocked = relaxed_pol->select_upstream_with_failover(
+  const auto relaxed_conf_fallback = relaxed_pol->select_upstream_with_failover(
       AgentId::kZCode,
       R"({"messages":[{"role":"user","content":"-----BEGIN PRIVATE KEY-----"}]})",
       cd_tier0_and_1, now_ms, 0);
-  EXPECT_TRUE(relaxed_conf_blocked.selected == nullptr);
-  EXPECT_EQ(relaxed_conf_blocked.reject_http_status, 400);
-  EXPECT_EQ(relaxed_conf_blocked.reject_code, "confidential_blocked_cross_tier");
+  ASSERT_TRUE(relaxed_conf_fallback.selected != nullptr);
+  EXPECT_EQ(relaxed_conf_fallback.selected->id, "zdr_primary");
+  EXPECT_FALSE(relaxed_conf_fallback.failed_over);
+  EXPECT_TRUE(relaxed_conf_fallback.blocked_cross_tier);
+  EXPECT_EQ(relaxed_conf_fallback.reject_http_status, 0);
 
   // Non-confidential request with no_cross_tier_failover=false may fall back to Tier 2 (paid_openai)
   const auto relaxed_normal_ok = relaxed_pol->select_upstream_with_failover(
@@ -382,6 +397,64 @@ routes:
   ASSERT_TRUE(relaxed_normal_ok.selected != nullptr);
   EXPECT_TRUE(relaxed_normal_ok.failed_over);
   EXPECT_EQ(relaxed_normal_ok.selected->id, "paid_openai");
+
+  // Genuine Tier insufficiency (primary itself is Tier 2 or Tier 3 under default
+  // confidential_min_tier: enterprise_zdr) MUST fail closed with HTTP 400 confidential_*!
+  const auto tier2_conf_blocked = res.policy->select_upstream_with_failover(
+      AgentId::kCodexCli,
+      R"({"messages":[{"role":"user","content":"// @confidential\nsecret"}]})",
+      {}, now_ms, 0);
+  EXPECT_TRUE(tier2_conf_blocked.selected == nullptr);
+  EXPECT_TRUE(tier2_conf_blocked.blocked_cross_tier);
+  EXPECT_EQ(tier2_conf_blocked.reject_http_status, 400);
+  EXPECT_EQ(tier2_conf_blocked.reject_code, "confidential_blocked_cross_tier");
+
+  const auto tier3_conf_blocked = res.policy->select_upstream_with_failover(
+      AgentId::kGeminiCli,
+      R"({"messages":[{"role":"user","content":"// @confidential\nsecret"}]})",
+      {}, now_ms, 0);
+  EXPECT_TRUE(tier3_conf_blocked.selected == nullptr);
+  EXPECT_TRUE(tier3_conf_blocked.blocked_cross_tier);
+  EXPECT_EQ(tier3_conf_blocked.reject_http_status, 400);
+  EXPECT_EQ(tier3_conf_blocked.reject_code, "confidential_blocked_on_web_sidecar");
+
+  // Even with no_cross_tier_failover=false, when all Tier 0/1 peers are cooling down,
+  // a Tier 2 primary still fails closed with 400 confidential_blocked_cross_tier (never leaks to Tier 2).
+  const auto relaxed_tier2_conf_blocked = relaxed_pol->select_upstream_with_failover(
+      AgentId::kCodexCli,
+      R"({"messages":[{"role":"user","content":"// @confidential\nsecret"}]})",
+      cd_tier0_and_1, now_ms, 0);
+  EXPECT_TRUE(relaxed_tier2_conf_blocked.selected == nullptr);
+  EXPECT_EQ(relaxed_tier2_conf_blocked.reject_http_status, 400);
+  EXPECT_EQ(relaxed_tier2_conf_blocked.reject_code, "confidential_blocked_cross_tier");
+
+  // Single-upstream pool: even if primary appears in cooldowns, select_upstream_with_failover
+  // still routes to primary without 503 circuit-breaking or 400 confidential_*!
+  static constexpr std::string_view kSoloYaml = R"(
+no_cross_tier_failover: true
+upstreams:
+  - id: solo_zdr
+    host: zdr.corp.internal
+    port: 443
+    tls: true
+    protocol: openai_chat
+    trust_tier: enterprise_zdr
+routes:
+  - agent: zcode
+    default_upstream: solo_zdr
+    confidential_min_tier: enterprise_zdr
+)";
+  const auto solo_res = parse_gateway_policy_yaml(kSoloYaml, 1);
+  ASSERT_TRUE(solo_res.ok) << solo_res.error_message;
+  const UpstreamCooldownView cd_solo[] = {{"solo_zdr", now_ms + 60000}};
+  const auto solo_sel = solo_res.policy->select_upstream_with_failover(
+      AgentId::kZCode,
+      R"({"messages":[{"role":"user","content":"// @confidential\nsecret"}]})",
+      cd_solo, now_ms, 0);
+  ASSERT_TRUE(solo_sel.selected != nullptr);
+  EXPECT_EQ(solo_sel.selected->id, "solo_zdr");
+  EXPECT_FALSE(solo_sel.failed_over);
+  EXPECT_EQ(solo_sel.reject_http_status, 0);
 }
 
 TEST(PolicyHotReload, RejectsInvalidTrustTierOutOfRangePortAndDanglingRefWithExactLineAndKeepsRev) {

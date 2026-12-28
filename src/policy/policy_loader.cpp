@@ -306,7 +306,14 @@ FailoverSelectionResult RuntimeGatewayPolicy::select_upstream_with_failover(
     return true;
   };
 
-  if (candidate_trust_ok(*primary) && !is_cooling_down(primary->id)) {
+  const bool primary_allowed =
+      trust_tier_in_mask(primary->trust_tier, allowed_mask);
+  const bool primary_meets_conf =
+      !enforce_confidential ||
+      trust_tier_meets_min(primary->trust_tier, conf_min_tier);
+  const bool primary_trust_ok = primary_allowed && primary_meets_conf;
+
+  if (primary_trust_ok && !is_cooling_down(primary->id)) {
     res.selected = primary;
     if (is_confidential && audit_only &&
         !trust_tier_meets_min(primary->trust_tier, conf_min_tier)) {
@@ -315,15 +322,12 @@ FailoverSelectionResult RuntimeGatewayPolicy::select_upstream_with_failover(
     return res;
   }
 
-  if (!trust_tier_in_mask(primary->trust_tier, allowed_mask) &&
-      no_cross_tier_failover) {
+  if (!primary_allowed && no_cross_tier_failover) {
     res.reject_http_status = 403;
     res.reject_code = "tier_not_allowed";
     return res;
   }
-  if (enforce_confidential &&
-      !trust_tier_meets_min(primary->trust_tier, conf_min_tier) &&
-      no_cross_tier_failover) {
+  if (!primary_meets_conf && no_cross_tier_failover) {
     res.blocked_cross_tier = true;
     res.reject_http_status = 400;
     res.reject_code =
@@ -388,16 +392,15 @@ FailoverSelectionResult RuntimeGatewayPolicy::select_upstream_with_failover(
         break;
       }
     }
-    if (enforce_confidential) {
-      res.reject_http_status = 400;
-      res.reject_code =
-          (primary->trust_tier == UpstreamTrustTier::kWebSessionSidecar)
-              ? "confidential_blocked_on_web_sidecar"
-              : "confidential_blocked_cross_tier";
-    } else {
-      res.reject_http_status = 503;
-      res.reject_code = res.blocked_cross_tier ? "cross_tier_failover_blocked"
-                                               : "upstream_pool_exhausted";
+    // Primary satisfies allowed_tiers and confidential_min_tier; when no healthy
+    // same-tier peer exists (single upstream or all same-tier peers cooling),
+    // do not circuit-break or emit a bogus 400 confidential_* error—route to
+    // primary so upstream 429 passes through verbatim for client-side backoff
+    // while strictly refusing any cross-tier downgrade.
+    res.selected = primary;
+    if (is_confidential && audit_only &&
+        !trust_tier_meets_min(primary->trust_tier, conf_min_tier)) {
+      res.audit_logged_confidential = true;
     }
     return res;
   }
@@ -426,19 +429,35 @@ FailoverSelectionResult RuntimeGatewayPolicy::select_upstream_with_failover(
     }
   }
 
-  if (enforce_confidential) {
+  // No healthy cross-tier peer satisfied trust constraints. If primary itself
+  // satisfies allowed_tiers and confidential_min_tier (merely cooling), route to
+  // primary for transparent 429 passthrough rather than returning 400 confidential_*.
+  if (primary_trust_ok) {
+    for (const auto& u : upstreams) {
+      if (u.id != primary->id && u.trust_tier != primary->trust_tier &&
+          !is_cooling_down(u.id)) {
+        res.blocked_cross_tier = true;
+        break;
+      }
+    }
+    res.selected = primary;
+    if (is_confidential && audit_only &&
+        !trust_tier_meets_min(primary->trust_tier, conf_min_tier)) {
+      res.audit_logged_confidential = true;
+    }
+    return res;
+  }
+
+  if (!primary_meets_conf) {
     res.blocked_cross_tier = true;
     res.reject_http_status = 400;
     res.reject_code =
         (primary->trust_tier == UpstreamTrustTier::kWebSessionSidecar)
             ? "confidential_blocked_on_web_sidecar"
             : "confidential_blocked_cross_tier";
-  } else if (!trust_tier_in_mask(primary->trust_tier, allowed_mask)) {
+  } else {
     res.reject_http_status = 403;
     res.reject_code = "tier_not_allowed";
-  } else {
-    res.reject_http_status = 503;
-    res.reject_code = "upstream_pool_exhausted";
   }
   return res;
 }

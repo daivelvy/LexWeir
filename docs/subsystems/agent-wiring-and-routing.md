@@ -66,18 +66,111 @@ routes:
 
 ## 3. Four-Tier Trust Model, Same-Tier Failover & Security Fences (`fail_closed`)
 
-1. **Ordered 4-Tier `UpstreamTrustTier` Hierarchy**:
-   - `local_private` (Tier 0, highest trust; backward-compatible alias `internal_trusted`) < `enterprise_zdr` (Tier 1) < `personal_paid` (Tier 2; backward-compatible alias `public_cloud`) < `web_session_sidecar` (Tier 3, lowest trust).
+1. **Ordered 4-Tier `UpstreamTrustTier` Hierarchy (Canonical Standard)**:
+   - `local_private` (Tier 0, highest trust) < `enterprise_zdr` (Tier 1) < `personal_paid` (Tier 2, default when `trust_tier` is omitted) < `web_session_sidecar` (Tier 3, lowest trust).
+   - Legacy YAML enum aliases (`internal_trusted` -> `local_private`, `public_cloud` -> `personal_paid`) remain parsed for backward compatibility during migration, while all built-in configs (`config/policy.gemini-web.yaml`), generated templates (`make_default_gemini_web_policy_yaml`), and test fixtures use the canonical 4-tier names.
    - Each upstream supports optional pooling fields `weight` (`1..10000`, default `1`) and `cooldown_sec` (`0..86400`, default `60`).
 2. **Global `no_cross_tier_failover` & Route `allowed_tiers` / `confidential_min_tier`**:
-   - Top-level `no_cross_tier_failover` defaults to `true`: when a primary upstream enters 429 cooldown, `RuntimeGatewayPolicy::select_upstream_with_failover` selects healthy same-tier peers by `weight` with zero heap allocations and zero locks, and refuses to downgrade across trust tiers (`503 cross_tier_failover_blocked` for normal traffic; `400 confidential_blocked_cross_tier` / `400 confidential_blocked_on_web_sidecar` for confidential traffic).
+   - Top-level `no_cross_tier_failover` defaults to `true`: when a primary upstream enters 429 cooldown **and** at least one healthy same-tier peer exists, `RuntimeGatewayPolicy::select_upstream_with_failover` switches to a healthy same-tier peer by `weight` with zero heap allocations and zero locks, strictly refusing cross-tier downgrades.
+   - **No Single-Upstream / Exhausted-Pool Circuit-Break**: Cooldown exists strictly to steer traffic between eligible peers. When a route has only a single upstream in its tier—or when all peers in the primary's tier are cooling down—the gateway does **not** circuit-break for `60s` or emit a misleading `400 confidential_*` error; as long as the primary itself satisfies `allowed_tiers` and `confidential_min_tier`, requests continue to route to the primary upstream so upstream `429` responses pass through verbatim for client-side backoff (while still refusing any cross-tier downgrade).
    - Route-level `allowed_tiers` (inline `[tier1, tier2]` or YAML block list) restricts eligible trust tiers (`403 tier_not_allowed` on violation).
    - Route-level `confidential_min_tier` (default `enterprise_zdr`, Tier 1) hard-locks requests containing zero-tolerance secret markers (`.env.prod`, `src/combat/formulas/`, PEM/OpenSSH private key headers) or source-comment-scoped `@confidential` tags (preceded by `//`, `/*`, `#`, `--`, `<!--`, or line-start/`*` block-comment prefix, avoiding false positives on Markdown prose or backtick citations) to tiers at or above `confidential_min_tier`—even when `no_cross_tier_failover: false`, confidential payloads can never downgrade to Tier 2 (`personal_paid`) or Tier 3 (`web_session_sidecar`).
-   - Violations fail closed with HTTP `400` (`confidential_blocked_on_web_sidecar` on Tier 3, `confidential_blocked_cross_tier` on non-sidecar tiers below `confidential_min_tier`, avoiding downstream UI conflation of `403` with API-key auth failures). When `audit_only: true` (or CLI `--audit-only`) is active, matching requests are allowed with `RouteDecision::audit_logged_confidential = true` and increment `policy_audited_requests`.
+   - `400 confidential_*` diagnostics are emitted **only** for genuine trust-tier insufficiency (`confidential_blocked_on_web_sidecar` on Tier 3, `confidential_blocked_cross_tier` on non-sidecar tiers below `confidential_min_tier`, avoiding downstream UI conflation of `403` with API-key auth failures). When `audit_only: true` (or CLI `--audit-only`) is active, matching requests are allowed with `RouteDecision::audit_logged_confidential = true` and increment `policy_audited_requests`.
 3. **Cross-Channel & Tier 3 Credential Isolation**:
    - Tier 3 (`web_session_sidecar`) forbids `auth_mode: passthrough`: `parse_gateway_policy_yaml` and `evaluate_agent_route` automatically coerce `passthrough` (or omitted `auth_mode`) to `auth_mode: replace` (while keeping explicit `auth_mode: none` backward-compatible for unauthenticated external sidecars).
    - Whenever `effective_auth_mode != kPassthrough`, `ingress_proto != egress_proto`, or `trust_tier == kWebSessionSidecar`, `should_strip_downstream_auth_header` strips `Authorization`, `x-api-key`, `x-goog-api-key`, `anthropic-beta`, and `anthropic-version` case-insensitively.
 4. **Loopback DNS-Rebinding Guard**: When listening on loopback (`127.0.0.1`, `::1`, `localhost`), requests lacking a loopback `Host` header or carrying a non-loopback / `null` browser `Origin` header are rejected with `403 dns_rebinding_blocked`.
+
+### Complete Canonical 4-Tier `policy.yaml` Example & Legacy Migration
+
+```yaml
+no_cross_tier_failover: true
+audit_only: false
+
+listen:
+  host: 127.0.0.1
+  port: 3425
+  workers: 4
+
+upstreams:
+  - id: intranet_vllm
+    host: 10.0.10.50
+    port: 8000
+    tls: false
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: local_private          # Tier 0 (highest trust)
+    auth_mode: none
+    weight: 3
+    cooldown_sec: 30
+
+  - id: corp_zdr_a
+    host: zdr-a.corp.internal
+    port: 443
+    tls: true
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: enterprise_zdr         # Tier 1 (default confidential_min_tier)
+    auth_mode: passthrough
+    weight: 4
+    cooldown_sec: 60
+
+  - id: corp_zdr_b
+    host: zdr-b.corp.internal
+    port: 443
+    tls: true
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: enterprise_zdr         # Tier 1 same-tier 429 failover peer
+    auth_mode: passthrough
+    weight: 2
+    cooldown_sec: 60
+
+  - id: anthropic_personal
+    host: api.anthropic.com
+    port: 443
+    tls: true
+    protocol: anthropic_messages
+    tool_mode: native
+    trust_tier: personal_paid          # Tier 2 (public commercial API)
+    auth_mode: passthrough
+    weight: 1
+    cooldown_sec: 60
+
+  - id: local_gemini_web
+    plugin: gemini-web
+    host: 127.0.0.1
+    port: 4982
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: xml_shim
+    trust_tier: web_session_sidecar    # Tier 3 (passthrough coerced to replace)
+    auth_mode: replace
+    weight: 1
+    cooldown_sec: 60
+
+routes:
+  - agent: zcode
+    default_upstream: corp_zdr_a
+    allowed_tiers: [local_private, enterprise_zdr]
+    confidential_min_tier: enterprise_zdr
+    reasoning_effort_max: high
+  - agent: claude
+    default_upstream: anthropic_personal
+    allowed_tiers: [local_private, enterprise_zdr, personal_paid]
+    # Default confidential_min_tier is enterprise_zdr (blocks @confidential/.env.prod/PEM on Tier 2).
+    # Set `confidential_min_tier: personal_paid` explicitly only if your workflow permits Tier 2.
+    confidential_min_tier: enterprise_zdr
+  - agent: default
+    default_upstream: local_gemini_web
+    allowed_tiers: [web_session_sidecar]
+    confidential_min_tier: enterprise_zdr
+```
+
+**Migrating from Legacy `policy.yaml`**:
+- Replace `trust_tier: internal_trusted` with `trust_tier: local_private` (Tier 0) and `trust_tier: public_cloud` with `trust_tier: personal_paid` (Tier 2).
+- **Important default change**: Previously, `@confidential`, `.env.prod`, and PEM private key fences only blocked `web_session_sidecar`. Under the canonical 4-tier model, `confidential_min_tier` defaults to `enterprise_zdr` (Tier 1), so high-sensitivity payloads targeting `personal_paid` (or legacy `public_cloud` / omitted `trust_tier`) now fail closed with `400 confidential_blocked_cross_tier`. If you intentionally want to send high-sensitivity payloads to a Tier 2 `personal_paid` upstream, add `confidential_min_tier: personal_paid` to that route (or enable `audit_only: true` during migration).
 
 ## 4. ControlPlane IPC Contract (`control_plane_protocol.hpp`)
 
