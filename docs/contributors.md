@@ -26,6 +26,12 @@ When multiple developers—or multiple Coding Agents (`ZCode`, `Claude Code`, `C
      # gh issue edit <num> --remove-label ready --add-label in-progress
      # git worktree add ../lexweir-issue-<num> -b feat/issue-<num>-short-name origin/main
      ```
+   - For continuous multi-issue draining with **zero cross-task context pollution**, use [`scripts/agent/run_worker_queue.sh`](../scripts/agent/run_worker_queue.sh) (or the thin interactive [`lexweir-queue-runner`](../.agents/skills/lexweir-queue-runner/SKILL.md) skill, which peeks one task at a time via `--peek` and spawns a brand-new fresh subagent per task). It drains open non-draft `changes-requested` PRs before unblocked `ready` Issues (reusing `claim_issue.sh`'s blocker rules), enforces atomic `--lock-dir` re-entry protection (`exit 5`), guards against stuck untouched `ready` Issues, and halts automatically after 3 consecutive failures (`exit 4`, `HALT_REASON=circuit_breaker`):
+
+     ```bash
+     bash scripts/agent/run_worker_queue.sh --peek [--exclude-rework <csv>] [--exclude-issue <csv>] [--no-rework]
+     bash scripts/agent/run_worker_queue.sh --worker-cmd '<fresh-worker-cmd>' [--max-issues 0] [--max-consecutive-failures 3]
+     ```
 
 2. **Header-First Interface Locking (`L0`–`L4` Decoupling)**:
    - Cross-layer parallel work locks the shared C++20 header contract on `main` **first** (for example, [`src/pipeline/pipeline_hook.hpp`](../src/pipeline/pipeline_hook.hpp) decouples `L3 src/net/` from `L1A src/pipeline/`).

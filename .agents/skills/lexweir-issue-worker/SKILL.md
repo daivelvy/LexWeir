@@ -5,7 +5,7 @@ description: Claim one open 'ready' GitHub Issue in LexWeir, implement it in an 
 
 # LexWeir Issue Worker
 
-Execute one asynchronous daytime development task for LexWeir in an isolated `git worktree`.
+Execute one asynchronous daytime development task for LexWeir in an isolated `git worktree`. For continuous multi-issue queue draining with one fresh zero-context subagent per task, use `lexweir-queue-runner` (`.agents/skills/lexweir-queue-runner/SKILL.md`) or `scripts/agent/run_worker_queue.sh`.
 
 ## Canonical Rules (Single Source of Truth)
 
