@@ -16,6 +16,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(LEXWEIR_BUILD_TESTS       "Build unit and architecture guard tests" ON)
 option(LEXWEIR_GUARDS_ONLY       "Fast pre-commit/CI mode: build zero-dependency C++20 & doc guard tests" OFF)
+option(LEXWEIR_ENABLE_CONTROL_PLANE "Build personal control plane (lexweird, RocksDB 4-CF, UDS IPC, Agent hosting)" OFF)
 option(LEXWEIR_BUILD_FUZZ        "Build libFuzzer targets under tests/fuzz (requires Clang)" OFF)
 option(LEXWEIR_ENABLE_ASAN_UBSAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(LEXWEIR_ENABLE_TSAN       "Enable ThreadSanitizer (mutually exclusive with ASan)" OFF)
@@ -257,6 +258,53 @@ target_link_libraries(lexweir PRIVATE
   lexweir_net
   lexweir_build_flags
 )
+
+if(LEXWEIR_ENABLE_CONTROL_PLANE)
+  find_package(RocksDB CONFIG QUIET PATHS /opt/homebrew/opt/rocksdb /opt/homebrew /usr/local)
+  if(TARGET RocksDB::rocksdb-shared)
+    set(_LEXW_ROCKSDB_TARGET RocksDB::rocksdb-shared)
+  elseif(TARGET RocksDB::rocksdb)
+    set(_LEXW_ROCKSDB_TARGET RocksDB::rocksdb)
+  else()
+    find_path(_LEXW_ROCKSDB_INCLUDE_DIR NAMES rocksdb/db.h PATHS /opt/homebrew/opt/rocksdb/include /opt/homebrew/include /usr/local/include /usr/include)
+    find_library(_LEXW_ROCKSDB_LIBRARY NAMES rocksdb PATHS /opt/homebrew/opt/rocksdb/lib /opt/homebrew/lib /usr/local/lib /usr/lib /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu)
+    if(NOT _LEXW_ROCKSDB_INCLUDE_DIR OR NOT _LEXW_ROCKSDB_LIBRARY)
+      message(FATAL_ERROR "LEXWEIR_ENABLE_CONTROL_PLANE=ON requires RocksDB headers and library.")
+    endif()
+    add_library(lexweir_dep_rocksdb UNKNOWN IMPORTED)
+    set_target_properties(lexweir_dep_rocksdb PROPERTIES
+      IMPORTED_LOCATION "${_LEXW_ROCKSDB_LIBRARY}"
+      INTERFACE_INCLUDE_DIRECTORIES "${_LEXW_ROCKSDB_INCLUDE_DIR}"
+    )
+    set(_LEXW_ROCKSDB_TARGET lexweir_dep_rocksdb)
+  endif()
+
+  add_library(lexweir_control_plane STATIC
+    src/cli/control_plane_store.cpp
+    src/cli/agent_hosting.cpp
+    src/cli/control_plane_ipc.cpp
+  )
+  target_link_libraries(lexweir_control_plane
+    PUBLIC
+      lexweir_net
+      ${_LEXW_ROCKSDB_TARGET}
+      OpenSSL::Crypto
+      simdjson::simdjson
+      Threads::Threads
+      lexweir_build_flags
+  )
+  target_compile_definitions(lexweir PRIVATE LEXWEIR_ENABLE_CONTROL_PLANE=1)
+  target_link_libraries(lexweir PRIVATE lexweir_control_plane)
+
+  add_executable(lexweird
+    src/cli/lexweird_main.cpp
+  )
+  target_compile_definitions(lexweird PRIVATE LEXWEIR_BUILD_LEXWEIRD_MAIN=1)
+  target_link_libraries(lexweird PRIVATE
+    lexweir_control_plane
+    lexweir_build_flags
+  )
+endif()
 
 # ------------------------------------------------------------------------------
 # Verification & Architecture Guard Suites

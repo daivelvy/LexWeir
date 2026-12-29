@@ -87,4 +87,94 @@ if(OpenSSL_FOUND AND llhttp_FOUND AND simdjson_FOUND AND TARGET lexweir_gateway_
     NAME lexweir.cli.binary_version_smoke
     COMMAND "${CMAKE_BINARY_DIR}/lexweir" --version
   )
+
+  if(LEXWEIR_ENABLE_CONTROL_PLANE)
+    find_package(RocksDB CONFIG QUIET PATHS /opt/homebrew/opt/rocksdb /opt/homebrew /usr/local)
+    set(_LEXW_ROCKSDB_TARGET "")
+    if(TARGET RocksDB::rocksdb-shared)
+      set(_LEXW_ROCKSDB_TARGET RocksDB::rocksdb-shared)
+    elseif(TARGET RocksDB::rocksdb)
+      set(_LEXW_ROCKSDB_TARGET RocksDB::rocksdb)
+    else()
+      find_package(PkgConfig QUIET)
+      if(PkgConfig_FOUND)
+        pkg_check_modules(_LEXW_ROCKSDB QUIET IMPORTED_TARGET GLOBAL rocksdb)
+        if(_LEXW_ROCKSDB_FOUND)
+          set(_LEXW_ROCKSDB_TARGET PkgConfig::_LEXW_ROCKSDB)
+        endif()
+      endif()
+    endif()
+    if(NOT _LEXW_ROCKSDB_TARGET)
+      find_path(_LEXW_ROCKSDB_INCLUDE_DIR NAMES rocksdb/db.h PATHS /opt/homebrew/opt/rocksdb/include /opt/homebrew/include /usr/local/include /usr/include)
+      find_library(_LEXW_ROCKSDB_LIBRARY NAMES rocksdb PATHS /opt/homebrew/opt/rocksdb/lib /opt/homebrew/lib /usr/local/lib /usr/lib /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu)
+      if(_LEXW_ROCKSDB_INCLUDE_DIR AND _LEXW_ROCKSDB_LIBRARY)
+        add_library(lexweir_guard_rocksdb UNKNOWN IMPORTED)
+        set_target_properties(lexweir_guard_rocksdb PROPERTIES
+          IMPORTED_LOCATION "${_LEXW_ROCKSDB_LIBRARY}"
+          INTERFACE_INCLUDE_DIRECTORIES "${_LEXW_ROCKSDB_INCLUDE_DIR}"
+        )
+        set(_LEXW_ROCKSDB_TARGET lexweir_guard_rocksdb)
+      endif()
+    endif()
+
+    if(NOT _LEXW_ROCKSDB_TARGET)
+      message(FATAL_ERROR "LEXWEIR_ENABLE_CONTROL_PLANE=ON was requested, but RocksDB headers/library were not found.")
+    endif()
+
+    add_library(lexweir_control_plane STATIC
+      "${CMAKE_SOURCE_DIR}/src/cli/control_plane_store.cpp"
+      "${CMAKE_SOURCE_DIR}/src/cli/agent_hosting.cpp"
+      "${CMAKE_SOURCE_DIR}/src/cli/control_plane_ipc.cpp"
+    )
+    target_include_directories(lexweir_control_plane PUBLIC
+      "${CMAKE_SOURCE_DIR}/src"
+    )
+    target_link_libraries(lexweir_control_plane PUBLIC
+      lexweir_plugin_manager
+      lexweir_gateway_server
+      lexweir_policy_router
+      ${_LEXW_ROCKSDB_TARGET}
+      OpenSSL::Crypto
+      simdjson::simdjson
+      Threads::Threads
+      lexweir_build_flags
+    )
+
+    target_compile_definitions(lexweir PRIVATE LEXWEIR_ENABLE_CONTROL_PLANE=1)
+    target_link_libraries(lexweir PRIVATE lexweir_control_plane)
+
+    add_executable(lexweird
+      "${CMAKE_SOURCE_DIR}/src/cli/lexweird_main.cpp"
+    )
+    set_target_properties(lexweird PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+    target_compile_definitions(lexweird PRIVATE LEXWEIR_BUILD_LEXWEIRD_MAIN=1)
+    target_link_libraries(lexweird PRIVATE
+      lexweir_control_plane
+      lexweir_build_flags
+    )
+
+    add_test(
+      NAME lexweir.cli.lexweird_version_smoke
+      COMMAND "${CMAKE_BINARY_DIR}/lexweird" --version
+    )
+
+    add_executable(lexweir_control_plane_test
+      control_plane_test.cpp
+    )
+    target_include_directories(lexweir_control_plane_test PRIVATE
+      "${CMAKE_SOURCE_DIR}/src"
+      "${CMAKE_SOURCE_DIR}/tests/guards"
+    )
+    target_link_libraries(lexweir_control_plane_test PRIVATE
+      lexweir_control_plane
+      lexweir_build_flags
+    )
+
+    add_test(
+      NAME lexweir.cli.control_plane_rocksdb_uds_hosting
+      COMMAND lexweir_control_plane_test
+    )
+  endif()
 endif()

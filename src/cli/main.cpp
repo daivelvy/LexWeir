@@ -1,5 +1,9 @@
 #include "cli/plugin_manager.hpp"
 #include "cli/wrap_command.hpp"
+#if defined(LEXWEIR_ENABLE_CONTROL_PLANE)
+#include "cli/control_plane_ipc.hpp"
+#include "cli/control_plane_store.hpp"
+#endif
 #include "net/gateway_server.hpp"
 #include "net/upstream_tier.hpp"
 #include "policy/policy_loader.hpp"
@@ -9,6 +13,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -106,6 +111,10 @@ int main(int argc, char** argv) {
     std::uint16_t sidecar_port = 4982;
     bool explicit_external_sidecar = false;
     bool cli_audit_only = false;
+    bool enable_control_plane = false;
+    std::string control_sock_path;
+    std::string control_db_dir;
+    std::string control_token_file;
 
     for (int i = 2; i < argc; ++i) {
       const std::string_view arg(argv[i]);
@@ -124,10 +133,56 @@ int main(int argc, char** argv) {
         explicit_external_sidecar = true;
       } else if (arg == "--audit-only") {
         cli_audit_only = true;
+      } else if (arg == "--control-plane") {
+        enable_control_plane = true;
+      } else if (arg == "--control-sock" && i + 1 < argc) {
+        control_sock_path = argv[++i];
+      } else if (arg == "--control-db" && i + 1 < argc) {
+        control_db_dir = argv[++i];
+      } else if (arg == "--token-file" && i + 1 < argc) {
+        control_token_file = argv[++i];
       }
     }
 
+#if !defined(LEXWEIR_ENABLE_CONTROL_PLANE)
+    if (enable_control_plane) {
+      std::fputs(
+          "[lexweir serve] Error: --control-plane requires building with "
+          "-DLEXWEIR_ENABLE_CONTROL_PLANE=ON (RocksDB).\n",
+          stderr);
+      return 2;
+    }
+#endif
+
+#if defined(LEXWEIR_ENABLE_CONTROL_PLANE)
+    std::unique_ptr<lexweir::cli::ControlPlaneStore> cp_store;
+    if (enable_control_plane) {
+      const std::string data_dir = lexweir::cli::resolve_lexweir_data_dir();
+      if (control_db_dir.empty()) {
+        control_db_dir = (std::filesystem::path(data_dir) / "control-plane.db").string();
+      }
+      if (control_sock_path.empty()) {
+        control_sock_path = lexweir::cli::resolve_default_control_socket_path();
+      }
+      if (control_token_file.empty()) {
+        control_token_file =
+            lexweir::cli::resolve_default_control_token_file_path(control_sock_path);
+      }
+      cp_store = std::make_unique<lexweir::cli::ControlPlaneStore>();
+      lexweir::cli::ControlPlaneStoreOptions cp_opts;
+      cp_opts.db_dir = control_db_dir;
+      cp_opts.master_key_mode = lexweir::cli::MasterKeyMode::kSystemKeychainOrLocalFile;
+      std::string cp_err;
+      if (!cp_store->open(cp_opts, cp_err)) {
+        std::fprintf(stderr, "[lexweir serve] Control-plane RocksDB error: %s\n",
+                     cp_err.c_str());
+        return 1;
+      }
+    }
+#endif
+
     std::string yaml_content;
+    std::uint64_t initial_rev = 1;
     if (!config_path.empty()) {
       if (!read_file_to_string(config_path, yaml_content)) {
         std::fprintf(stderr, "[lexweir serve] Error: cannot open policy file '%s'\n",
@@ -135,14 +190,38 @@ int main(int argc, char** argv) {
         return 1;
       }
     } else {
-      yaml_content = lexweir::cli::make_default_gemini_web_policy_yaml(
-          sidecar_host,
-          sidecar_port,
-          port_override == 0 ? 3425 : port_override,
-          !explicit_external_sidecar);
+      bool loaded_from_store = false;
+#if defined(LEXWEIR_ENABLE_CONTROL_PLANE)
+      if (enable_control_plane && cp_store) {
+        std::string stored_yaml;
+        std::uint64_t stored_rev = 0;
+        std::string load_err;
+        const auto load_status =
+            cp_store->load_active_policy_status(stored_yaml, stored_rev, load_err);
+        if (load_status == lexweir::cli::ActivePolicyLoadStatus::kError) {
+          std::fprintf(stderr,
+                       "[lexweir serve] Error reading persisted policy from RocksDB: %s\n",
+                       load_err.c_str());
+          return 1;
+        }
+        if (load_status == lexweir::cli::ActivePolicyLoadStatus::kLoaded &&
+            !stored_yaml.empty()) {
+          yaml_content = std::move(stored_yaml);
+          initial_rev = stored_rev > 0 ? stored_rev : 1;
+          loaded_from_store = true;
+        }
+      }
+#endif
+      if (!loaded_from_store) {
+        yaml_content = lexweir::cli::make_default_gemini_web_policy_yaml(
+            sidecar_host,
+            sidecar_port,
+            port_override == 0 ? 3425 : port_override,
+            !explicit_external_sidecar);
+      }
     }
 
-    const auto loaded = lexweir::policy::parse_gateway_policy_yaml(yaml_content, 1);
+    const auto loaded = lexweir::policy::parse_gateway_policy_yaml(yaml_content, initial_rev);
     if (!loaded.ok) {
       std::fprintf(stderr,
                    "[lexweir serve] Policy parse error at line %zu: %s\n",
@@ -221,6 +300,31 @@ int main(int argc, char** argv) {
           plugin_dir, sidecar_port, next_pol, err_out);
     };
 
+#if defined(LEXWEIR_ENABLE_CONTROL_PLANE)
+    std::unique_ptr<lexweir::cli::ControlPlaneIpcServer> cp_ipc;
+    if (enable_control_plane && cp_store) {
+      std::string cp_err;
+      cp_ipc = std::make_unique<lexweir::cli::ControlPlaneIpcServer>(
+          *cp_store, policy_mgr, &server, binder);
+      lexweir::cli::ControlPlaneEndpointConfig cp_ep;
+      cp_ep.endpoint_path = control_sock_path;
+      cp_ep.token_file_path = control_token_file;
+      cp_ep.policy_snapshot_path = config_path;
+      if (!cp_ipc->start(cp_ep, cp_err)) {
+        std::fprintf(stderr, "[lexweir serve] Control-plane UDS error: %s\n",
+                     cp_err.c_str());
+        cp_store->close();
+        server.stop();
+        sidecar_sup.stop();
+        return 1;
+      }
+      std::fprintf(stderr,
+                   "[lexweir serve] control-plane UDS active: %s (token=%s)\n",
+                   cp_ipc->endpoint_path().c_str(),
+                   control_token_file.c_str());
+    }
+#endif
+
     while (!g_stop_daemon) {
       sidecar_sup.check_and_heal();
       if (g_reload_policy) {
@@ -230,6 +334,18 @@ int main(int argc, char** argv) {
           if (read_file_to_string(config_path, next_yaml)) {
             const auto rel = policy_mgr.reload_from_yaml(next_yaml, binder);
             if (rel.ok) {
+#if defined(LEXWEIR_ENABLE_CONTROL_PLANE)
+              if (cp_store) {
+                std::string save_err;
+                if (!cp_store->save_active_policy(
+                        next_yaml, rel.policy->rev(), save_err)) {
+                  std::fprintf(
+                      stderr,
+                      "[lexweir serve] SIGHUP control-plane persist warning: %s\n",
+                      save_err.c_str());
+                }
+              }
+#endif
               std::string sup_err;
               if (!sidecar_sup.reconcile_after_policy_reload(
                       *rel.policy, plugin_dir, sup_err)) {
@@ -255,6 +371,14 @@ int main(int argc, char** argv) {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
+#if defined(LEXWEIR_ENABLE_CONTROL_PLANE)
+    if (cp_ipc) {
+      cp_ipc->stop();
+    }
+    if (cp_store) {
+      cp_store->close();
+    }
+#endif
     server.stop();
     sidecar_sup.stop();
     const auto m = server.metrics_snapshot();
@@ -405,7 +529,7 @@ int main(int argc, char** argv) {
       "  lexweir plugin install gemini-web [--proxy <proxy_url> | --clear-proxy] [--from-file <tar.gz|bin>]\n"
       "  lexweir plugin login   gemini-web [--clipboard | --cookie-file <file>] [--authuser 0..9] [--proxy <proxy_url> | --clear-proxy]\n"
       "  lexweir plugin status  [gemini-web]\n"
-      "  lexweir serve [-c <policy.yaml>] [--port 3425] [--sidecar 127.0.0.1:4982] [--audit-only]\n"
+      "  lexweir serve [-c <policy.yaml>] [--port 3425] [--sidecar 127.0.0.1:4982] [--audit-only] [--control-plane]\n"
       "  lexweir wrap  [-c <policy.yaml>] [--sidecar 127.0.0.1:4982] [--audit-only] -- <agent-cmd> [args...]\n"
       "  lexweir --version");
   return 0;
