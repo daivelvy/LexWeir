@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -179,13 +180,21 @@ class LoopbackProbeStub {
       return false;
     }
     port_ = ntohs(addr.sin_port);
-    stop_.store(false);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_.store(false);
+    }
     th_ = std::thread([this]() { run(); });
     return true;
   }
 
   void stop() {
-    stop_.store(true);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_.store(true);
+      hold_responses_ = false;
+    }
+    cv_.notify_all();
     if (listen_fd_ >= 0) {
       (void)::shutdown(listen_fd_, SHUT_RDWR);
     }
@@ -201,7 +210,24 @@ class LoopbackProbeStub {
   std::uint16_t port() const noexcept { return port_; }
   void set_readyz_status(std::uint16_t st) noexcept { readyz_status_.store(st); }
   void set_response_delay_ms(int delay_ms) noexcept { response_delay_ms_.store(delay_ms); }
+  void hold_responses(bool hold) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      hold_responses_ = hold;
+    }
+    if (!hold) {
+      cv_.notify_all();
+    }
+  }
+  void release_responses() { hold_responses(false); }
   int requests_received() const noexcept { return requests_received_.load(); }
+  bool wait_for_requests(int min_count, std::chrono::milliseconds timeout) const {
+    std::unique_lock<std::mutex> lk(mu_);
+    return cv_.wait_for(lk, timeout, [this, min_count]() {
+             return requests_received_.load() >= min_count || stop_.load();
+           }) &&
+           requests_received_.load() >= min_count;
+  }
 
   std::vector<std::string> observed_targets() const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -228,22 +254,45 @@ class LoopbackProbeStub {
       char buf[2048]{};
       const ssize_t n = ::recv(cfd, buf, sizeof(buf) - 1, 0);
       if (n > 0) {
-        requests_received_.fetch_add(1);
         std::string req(buf, static_cast<std::size_t>(n));
         const std::size_t sp1 = req.find(' ');
         const std::size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
         std::string target;
         if (sp1 != std::string::npos && sp2 != std::string::npos) {
           target = req.substr(sp1 + 1, sp2 - sp1 - 1);
+        }
+        {
           std::lock_guard<std::mutex> lk(mu_);
-          targets_.push_back(target);
+          if (!target.empty()) {
+            targets_.push_back(target);
+          }
+          requests_received_.fetch_add(1);
         }
-        int delay_rem = response_delay_ms_.load();
-        while (delay_rem > 0 && !stop_.load()) {
-          const int step = std::min(delay_rem, 25);
-          std::this_thread::sleep_for(std::chrono::milliseconds(step));
-          delay_rem -= step;
+        cv_.notify_all();
+
+        {
+          std::unique_lock<std::mutex> lk(mu_);
+          cv_.wait(lk, [this]() { return !hold_responses_ || stop_.load(); });
         }
+        if (stop_.load()) {
+          (void)::close(cfd);
+          break;
+        }
+
+        const int delay_ms = response_delay_ms_.load();
+        if (delay_ms > 0) {
+          const auto delay_deadline =
+              std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
+          std::unique_lock<std::mutex> lk(mu_);
+          while (!stop_.load() && std::chrono::steady_clock::now() < delay_deadline) {
+            cv_.wait_until(lk, delay_deadline);
+          }
+        }
+        if (stop_.load()) {
+          (void)::close(cfd);
+          break;
+        }
+
         std::uint16_t code = 404;
         if (target == "/readyz") {
           code = readyz_status_.load();
@@ -269,6 +318,8 @@ class LoopbackProbeStub {
   std::atomic<int> requests_received_{0};
   std::thread th_;
   mutable std::mutex mu_;
+  mutable std::condition_variable cv_;
+  bool hold_responses_{false};
   std::vector<std::string> targets_;
 };
 
@@ -1201,7 +1252,7 @@ TEST(ControlPlaneRocksDbAndIpc, AgentHostingNonObjectEnvAndRehostWriteFailureRol
 TEST(ControlPlaneRocksDbAndIpc, SlowProbeDoesNotBlockUrgentKillSwitchOrStatusQuery) {
   TempDirGuard tmp("conc_probe");
   LoopbackProbeStub stub(200, 200);
-  stub.set_response_delay_ms(1200);
+  stub.hold_responses(true);
   ASSERT_TRUE(stub.start());
 
   const auto opts = make_test_store_options(tmp.path);
@@ -1224,50 +1275,57 @@ TEST(ControlPlaneRocksDbAndIpc, SlowProbeDoesNotBlockUrgentKillSwitchOrStatusQue
   const std::string sock = ipc.endpoint_path();
   const std::string tok = ipc.session_token();
 
-  // Launch slow 1200ms upstream probe on a background thread.
+  // Launch an upstream probe held deterministically at the stub latch.
   std::string probe_resp;
   std::string probe_err;
   bool probe_ok = false;
+  std::atomic<bool> probe_done{false};
   std::thread probe_thread([&]() {
-    lexweir::cli::ControlPlaneIpcClient c(sock, tok, 5000);
+    lexweir::cli::ControlPlaneIpcClient c(sock, tok, 6000);
     probe_ok = c.send_json(
-        "{\"op\":\"probe_upstream\",\"upstream_id\":\"local_sidecar\",\"timeout_ms\":3000}",
+        "{\"op\":\"probe_upstream\",\"upstream_id\":\"local_sidecar\",\"timeout_ms\":5000}",
         probe_resp,
         probe_err);
+    probe_done.store(true, std::memory_order_release);
   });
+  struct ProbeThreadCleanup {
+    LoopbackProbeStub& stub;
+    std::thread& th;
+    ~ProbeThreadCleanup() {
+      stub.release_responses();
+      if (th.joinable()) {
+        th.join();
+      }
+    }
+  } probe_cleanup{stub, probe_thread};
 
-  // Wait until the slow probe is definitely inside the upstream stub.
-  const auto wait_deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-  while (stub.requests_received() < 1 &&
-         std::chrono::steady_clock::now() < wait_deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  // Wait deterministically until the probe request is held inside the upstream stub.
+  ASSERT_TRUE(stub.wait_for_requests(1, std::chrono::milliseconds(3000)));
   ASSERT_TRUE(stub.requests_received() >= 1);
 
-  // Urgent Kill Switch & status_query MUST complete immediately without waiting for probe!
-  const auto t0 = std::chrono::steady_clock::now();
+  // Urgent Kill Switch & status_query MUST complete while the probe is still blocked!
   lexweir::cli::ControlPlaneIpcClient urgent_client(sock, tok, 2000);
   std::string ks_resp;
   ASSERT_TRUE(urgent_client.send_json(
       "{\"op\":\"set_kill_switch\",\"active\":true,\"reason\":\"emergency\"}",
       ks_resp,
       err)) << err;
-  EXPECT_TRUE(ks_resp.find("\"ok\":true") != std::string::npos);
+  EXPECT_TRUE(ks_resp.find("\"ok\":true") != std::string::npos) << ks_resp;
   EXPECT_TRUE(gateway.is_kill_switch_active());
 
   std::string st_resp;
   ASSERT_TRUE(urgent_client.send_json("{\"op\":\"status_query\"}", st_resp, err)) << err;
-  EXPECT_TRUE(st_resp.find("\"kill_switch_active\":true") != std::string::npos);
+  EXPECT_TRUE(st_resp.find("\"kill_switch_active\":true") != std::string::npos) << st_resp;
 
-  const auto urgent_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - t0)
-                             .count();
-  EXPECT_TRUE(urgent_ms < 600);
+  // Probe must still be blocked on the stub latch prior to release.
+  EXPECT_FALSE(probe_done.load(std::memory_order_acquire));
 
+  // Release the stub latch so the probe completes immediately with HTTP 200.
+  stub.release_responses();
   probe_thread.join();
+  EXPECT_TRUE(probe_done.load(std::memory_order_acquire));
   EXPECT_TRUE(probe_ok) << probe_err;
-  EXPECT_TRUE(probe_resp.find("\"http_status\":200") != std::string::npos);
+  EXPECT_TRUE(probe_resp.find("\"http_status\":200") != std::string::npos) << probe_resp;
 
   ipc.stop();
   gateway.stop();
