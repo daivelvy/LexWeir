@@ -202,6 +202,7 @@ if [[ "$RC_FAIL" -eq 0 ]] || ! grep -Fq "HTTP 422: Validation Failed" <<<"$FAIL_
 fi
 
 # Case 4: Execute `.github/workflows/issue-language-guard.yml`'s actual JS script in Node `vm` for workflow parity
+WORKFLOW_PARITY_VERIFIED=0
 if command -v node >/dev/null 2>&1; then
   WORKFLOW_JS="${TMP_ROOT}/workflow-script.js"
   python3 - "$WORKFLOW_YML" "$WORKFLOW_JS" <<'PY'
@@ -339,11 +340,37 @@ async function runGuard(issue, existingComments = []) {
   assert.strictEqual(fixedRes.updatedComments.length, 1);
   assert(fixedRes.updatedComments[0].body.includes('<!-- lexweir-issue-language-guard -->'));
   assert(fixedRes.updatedComments[0].body.includes('✅ Issue 中文语言检查已通过'));
+
+  // 4e. Re-editing an already-passed Chinese issue with unchanged passed comment -> idempotent (zero updateComment calls)
+  const reeditedPassedRes = await runGuard(
+    {
+      number: 12,
+      title: '[L3 net] 修复 Linux TLS SIGPIPE 崩溃（补充验收细节）',
+      body: validBody,
+      labels: [{ name: 'ready' }],
+    },
+    [fixedRes.updatedComments[0].body]
+  );
+  assert.strictEqual(reeditedPassedRes.removedLabels.length, 0);
+  assert.strictEqual(reeditedPassedRes.addedLabels.length, 0);
+  assert.strictEqual(reeditedPassedRes.createdComments.length, 0);
+  assert.strictEqual(
+    reeditedPassedRes.updatedComments.length,
+    0,
+    're-editing an already-passed Chinese issue must skip redundant updateComment when body is unchanged'
+  );
 })().catch(err => {
   console.error('[FAIL] Workflow vm parity check failed:', err);
   process.exit(1);
 });
 NODE
+  WORKFLOW_PARITY_VERIFIED=1
+else
+  echo "[SKIP] Case 4: node not found in PATH; skipped issue-language-guard.yml Node vm workflow parity check."
 fi
 
-echo "[PASS] create_issue_test.sh verified mandatory Chinese title/body gates (--validate-only, --dry-run, live gh stderr isolation) and issue-language-guard.yml workflow parity."
+if [[ "$WORKFLOW_PARITY_VERIFIED" -eq 1 ]]; then
+  echo "[PASS] create_issue_test.sh verified mandatory Chinese title/body gates (--validate-only, --dry-run, live gh stderr isolation) and issue-language-guard.yml workflow parity (including idempotent comment updates)."
+else
+  echo "[PASS] create_issue_test.sh verified mandatory Chinese title/body gates (--validate-only, --dry-run, live gh stderr isolation) (issue-language-guard.yml Node vm workflow parity check skipped: node unavailable)."
+fi

@@ -13,7 +13,8 @@ set -euo pipefail
 # 9. `gh pr view` multi-line stderr `hint:` notices on exit 0 never corrupt JSON label parsing (PR #201/#202),
 #    while non-zero `gh pr view` exit still surfaces captured stderr diagnostics (PR #203); also fails closed
 #    (exit 3, zero gh calls, including under --dry-run) when --body-file omits the mandatory LESSONS.md
-#    assessment/conclusion, and accepts all 4 canonical LESSONS.md conclusion forms.
+#    assessment/conclusion (or hides the conclusion only inside fenced code blocks), and accepts all 4 canonical
+#    LESSONS.md conclusion forms outside fenced code blocks (including inline backticks).
 # 10. Fails closed (exit 3, zero gh calls, including under --dry-run) across p0 and p2 when --body-file is
 #     written in English (< 8 Chinese characters in prose outside HTML comments, fenced code blocks, and inline
 #     code spans), even when it contains a valid `LESSONS.md: No Lesson Needed` conclusion line.
@@ -31,6 +32,7 @@ BODY_WITH_MARKER="${TMP_ROOT}/body-marker.md"
 BODY_STALE_MARKER="${TMP_ROOT}/body-stale-marker.md"
 BODY_NO_LESSONS="${TMP_ROOT}/body-no-lessons.md"
 BODY_BARE_LESSONS="${TMP_ROOT}/body-bare-lessons.md"
+BODY_FENCED_CONCLUSION="${TMP_ROOT}/body-fenced-conclusion.md"
 BODY_ENGLISH_ONLY="${TMP_ROOT}/body-english-only.md"
 BODY_CJK_ONLY_IN_CODE="${TMP_ROOT}/body-cjk-only-in-code.md"
 mkdir -p "$STUB_BIN"
@@ -65,6 +67,17 @@ EOF
 cat >"$BODY_BARE_LESSONS" <<'EOF'
 ## 审核结论汇总
 - **发现问题**：仅在 `LESSONS.md:14` 存在一处排版引用说明，未给出四选一评估结论。
+EOF
+
+cat >"$BODY_FENCED_CONCLUSION" <<'EOF'
+## 审核结论汇总
+全部架构守卫与合并树测试均已通过，以下仅在围栏代码块中引用了 `LESSONS.md` 模板示例，正文未给出本次审核结论：
+```markdown
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 该行位于反引号围栏代码块内，不得视作有效结论。
+```
+~~~text
+No Lesson Needed
+~~~
 EOF
 
 cat >"$BODY_ENGLISH_ONLY" <<'EOF'
@@ -299,8 +312,9 @@ for risk_case in p0 p2; do
 done
 
 # Case 9: Body file omitting LESSONS.md assessment/conclusion MUST fail closed (exit 3, zero gh calls)
-# across p0, p2, and --dry-run (both missing LESSONS.md entirely and bare LESSONS.md mention without conclusion).
-for invalid_body in "$BODY_NO_LESSONS" "$BODY_BARE_LESSONS"; do
+# across p0, p2, and --dry-run (missing LESSONS.md, bare LESSONS.md mention without conclusion,
+# or conclusion appearing ONLY inside fenced code blocks).
+for invalid_body in "$BODY_NO_LESSONS" "$BODY_BARE_LESSONS" "$BODY_FENCED_CONCLUSION"; do
   for risk_case in p0 p2; do
     for dry_flag in "" "--dry-run"; do
       : >"$LOG_FILE"

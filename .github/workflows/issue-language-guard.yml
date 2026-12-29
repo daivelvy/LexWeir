@@ -121,12 +121,14 @@ jobs:
               ].join('\n');
 
               if (existing) {
-                await github.rest.issues.updateComment({
-                  owner,
-                  repo,
-                  comment_id: existing.id,
-                  body,
-                });
+                if (existing.body !== body) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existing.id,
+                    body,
+                  });
+                }
               } else {
                 await github.rest.issues.createComment({
                   owner,
@@ -140,10 +142,12 @@ jobs:
                 marker,
                 '✅ Issue 中文语言检查已通过',
               ].join('\n');
-              await github.rest.issues.updateComment({
-                owner,
-                repo,
-                comment_id: existing.id,
-                body,
-              });
+              if (existing.body !== body) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existing.id,
+                  body,
+                });
+              }
             }

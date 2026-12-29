@@ -63,7 +63,8 @@ fi
 # 1. the draft body carries a nightly-review SHA marker for a different commit than --sha;
 # 2. the draft body prose (outside HTML comments, fenced code blocks, and inline code spans)
 #    contains fewer than 8 Chinese characters ([\u4e00-\u9fff]); or
-# 3. the draft body omits the mandatory LESSONS.md assessment & explicit conclusion.
+# 3. the draft body omits the mandatory LESSONS.md assessment & explicit conclusion outside
+#    HTML comments and fenced code blocks (inline backticks remain allowed).
 if ! python3 - "$BODY_FILE" "$HEAD_SHA" <<'PY'
 import re, sys
 
@@ -123,11 +124,11 @@ if cjk_count < 8:
     )
     sys.exit(3)
 
-if re.search(r"lessons\.md", visible_content, re.IGNORECASE) is None:
+if re.search(r"lessons\.md", prose_without_fences, re.IGNORECASE) is None:
     print(
         f"ERROR: Refusing to post review draft '{body_path}': omits mandatory LESSONS.md assessment & conclusion "
         "(must reference 'LESSONS.md' and state one of: 'Add New Lesson', 'Already Added in This PR', "
-        "'Increment Existing Lesson', or 'No Lesson Needed').",
+        "'Increment Existing Lesson', or 'No Lesson Needed' outside fenced code blocks).",
         file=sys.stderr,
     )
     sys.exit(3)
@@ -137,10 +138,10 @@ conclusion_re = re.compile(
     r"|新增经验教训|本\s*PR\s*已(?:补充|新增)|递增已有经验教训|无需新增经验教训)",
     re.IGNORECASE,
 )
-if conclusion_re.search(visible_content) is None:
+if conclusion_re.search(prose_without_fences) is None:
     print(
         f"ERROR: Refusing to post review draft '{body_path}': references LESSONS.md without an explicit conclusion "
-        "(must state one of: 'Add New Lesson', 'Already Added in This PR', "
+        "outside fenced code blocks (must state one of: 'Add New Lesson', 'Already Added in This PR', "
         "'Increment Existing Lesson', or 'No Lesson Needed').",
         file=sys.stderr,
     )
