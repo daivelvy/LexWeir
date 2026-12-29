@@ -181,15 +181,37 @@ cd "$REPO_ROOT"
 
 GH_ERR_FILE="$(mktemp /tmp/lexweir-worker-queue-gh.err.XXXXXX)"
 LOCK_ACQUIRED=0
+CLEANED_UP=0
+ACTIVE_WORKER_PID=""
 
 cleanup() {
+  if [[ "$CLEANED_UP" -eq 1 ]]; then
+    return 0
+  fi
+  CLEANED_UP=1
   rm -f "$GH_ERR_FILE" 2>/dev/null || true
   if [[ "$LOCK_ACQUIRED" -eq 1 ]]; then
     rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
     rmdir "$LOCK_DIR" 2>/dev/null || true
+    LOCK_ACQUIRED=0
   fi
 }
+
+handle_signal() {
+  local sig_rc="$1"
+  trap '' INT TERM
+  if [[ -n "$ACTIVE_WORKER_PID" ]]; then
+    kill -TERM "$ACTIVE_WORKER_PID" 2>/dev/null || true
+    wait "$ACTIVE_WORKER_PID" 2>/dev/null || true
+    ACTIVE_WORKER_PID=""
+  fi
+  cleanup
+  exit "$sig_rc"
+}
+
 trap cleanup EXIT
+trap 'handle_signal 130' INT
+trap 'handle_signal 143' TERM
 
 # Strictly isolate gh stderr into $GH_ERR_FILE (never merge 2>&1 into JSON stdout).
 GH_LAST_OUT=""
@@ -608,8 +630,11 @@ while true; do
   LEXWEIR_TASK_TITLE="$NEXT_TITLE" \
   LEXWEIR_TASK_BRANCH="$NEXT_BRANCH" \
   LEXWEIR_REPO_ROOT="$REPO_ROOT" \
-    bash -c "$WORKER_CMD" </dev/null
+    bash -c "$WORKER_CMD" </dev/null &
+  ACTIVE_WORKER_PID=$!
+  wait "$ACTIVE_WORKER_PID"
   WORKER_RC=$?
+  ACTIVE_WORKER_PID=""
   set -e
 
   TASK_OK=1

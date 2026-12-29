@@ -17,15 +17,16 @@ set -euo pipefail
 # 4. Anti-infinite-loop / stuck-issue guard:
 #    - Worker exiting 0 without mutating a `ready` issue is counted as failed, NEVER retried in
 #      the same run, and counts toward the consecutive failure circuit breaker.
-# 5. CLI modes & lock contention:
+# 5. CLI modes, lock contention & signal cleanup:
 #    - --peek, --exclude-rework, --exclude-issue, --no-rework, --dry-run, --max-issues N,
-#      and --lock-dir re-entry lock contention (exit 5 without deleting existing lock).
+#      --lock-dir re-entry lock contention (exit 5 without deleting existing lock),
+#      and SIGTERM signal cleanup (removes --lock-dir and exits 143).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 QUEUE_SRC="${SCRIPT_DIR}/run_worker_queue.sh"
 
 TMP_ROOT="$(mktemp -d /tmp/lexweir-worker-queue-test.XXXXXX)"
-trap 'rm -rf "$TMP_ROOT"' EXIT
+trap 'if [[ -f "${TMP_ROOT}/sigterm-worker.pid" ]]; then kill -TERM "$(cat "${TMP_ROOT}/sigterm-worker.pid")" 2>/dev/null || true; fi; rm -rf "$TMP_ROOT"' EXIT
 
 WORK_REPO="${TMP_ROOT}/lexweir"
 STUB_BIN="${TMP_ROOT}/bin"
@@ -635,4 +636,70 @@ if [[ ! -d "$ACTIVE_LOCK" ]]; then
   exit 1
 fi
 
-echo "[PASS] run_worker_queue_test.sh verified priority ordering, fenced-blocker filtering, gh stderr isolation, unlimited drain, 3-failure circuit breaker reset/trip, stuck-issue anti-loop guard, --peek/--exclude/--no-rework/--dry-run/--max-issues, and --lock-dir contention."
+# ---------------------------------------------------------------------------
+# Case 5d: SIGTERM during active drain removes --lock-dir cleanly & exits 143
+# ---------------------------------------------------------------------------
+STATE_TERM="${STATE_DIR}/state_term.json"
+write_priority_state "$STATE_TERM"
+TERM_LOCK="${TMP_ROOT}/sigterm-run.lock"
+TERM_READY="${TMP_ROOT}/sigterm-worker.ready"
+TERM_WORKER_PID_FILE="${TMP_ROOT}/sigterm-worker.pid"
+TERM_WORKER="${TMP_ROOT}/worker_term.sh"
+cat >"$TERM_WORKER" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$\$" >"${TERM_WORKER_PID_FILE}"
+touch "${TERM_READY}"
+exec sleep 30
+EOF
+chmod +x "$TERM_WORKER"
+
+(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_STATE_FILE="$STATE_TERM" \
+    exec bash scripts/agent/run_worker_queue.sh --lock-dir "$TERM_LOCK" --worker-cmd "$TERM_WORKER"
+) >"${TMP_ROOT}/sigterm.out" 2>&1 &
+QUEUE_TERM_PID=$!
+
+TERM_WAITED=0
+while [[ ! -f "$TERM_READY" || ! -d "$TERM_LOCK" ]]; do
+  if ! kill -0 "$QUEUE_TERM_PID" 2>/dev/null; then
+    echo "[FAIL] Case 5d queue process exited prematurely before worker became ready. Output:" >&2
+    cat "${TMP_ROOT}/sigterm.out" >&2
+    exit 1
+  fi
+  if [[ "$TERM_WAITED" -ge 100 ]]; then
+    kill -KILL "$QUEUE_TERM_PID" 2>/dev/null || true
+    echo "[FAIL] Case 5d timed out waiting for worker startup & lock creation." >&2
+    exit 1
+  fi
+  sleep 0.05
+  TERM_WAITED=$((TERM_WAITED + 1))
+done
+
+kill -TERM "$QUEUE_TERM_PID"
+set +e
+wait "$QUEUE_TERM_PID"
+RC_TERM=$?
+set -e
+
+if [[ "$RC_TERM" -ne 143 ]]; then
+  echo "[FAIL] Case 5d expected exit 143 on SIGTERM, got rc=${RC_TERM}. Output:" >&2
+  cat "${TMP_ROOT}/sigterm.out" >&2
+  exit 1
+fi
+if [[ -e "$TERM_LOCK" ]]; then
+  echo "[FAIL] Case 5d left lock directory behind after SIGTERM: ${TERM_LOCK}" >&2
+  exit 1
+fi
+TERM_WORKER_PID="$(cat "$TERM_WORKER_PID_FILE" 2>/dev/null || true)"
+if [[ -z "$TERM_WORKER_PID" ]]; then
+  echo "[FAIL] Case 5d missing recorded worker PID." >&2
+  exit 1
+fi
+if kill -0 "$TERM_WORKER_PID" 2>/dev/null; then
+  echo "[FAIL] Case 5d left active worker process ${TERM_WORKER_PID} running after SIGTERM lock release!" >&2
+  exit 1
+fi
+
+echo "[PASS] run_worker_queue_test.sh verified priority ordering, fenced-blocker filtering, gh stderr isolation, unlimited drain, 3-failure circuit breaker reset/trip, stuck-issue anti-loop guard, --peek/--exclude/--no-rework/--dry-run/--max-issues, --lock-dir contention, and SIGTERM lock cleanup."

@@ -17,7 +17,7 @@ As the queue runner, you are strictly a **scheduler**, never an implementer or r
 
 ## Dispatch Loop
 
-Maintain three small in-memory trackers across the loop:
+Maintain four small in-memory trackers across the loop:
 - `exclude_rework`: comma-separated PR numbers already attempted in this run (initially empty)
 - `exclude_issue`: comma-separated Issue numbers already attempted in this run (initially empty)
 - `consecutive_failures`: integer counter starting at `0`
@@ -43,9 +43,9 @@ bash scripts/agent/run_worker_queue.sh --peek \
 - Call `invoke_subagent` with a **brand-new subagent** for every single task — **NEVER reuse an existing subagent** (`send_message`) across different tasks.
 - Pass **only** a minimal, zero-history prompt (never paste previous task logs, diffs, or summaries):
   - For `NEXT_KIND=issue`:
-    > Repo: `/Users/dragon/code/lexweir`. Follow `.agents/skills/lexweir-issue-worker/SKILL.md` strictly to claim and implement **Issue `#<NEXT_NUMBER>`** (`bash scripts/agent/claim_issue.sh --issue <NEXT_NUMBER>`). Do NOT merge and do NOT self-review. Return only: `status` (`succeeded` / `blocked` / `failed`), PR # & URL (if opened), head commit SHA, and a 1-line summary.
+    > Repo: `<repo-root>` (current repository root). Follow `.agents/skills/lexweir-issue-worker/SKILL.md` strictly to claim and implement **Issue `#<NEXT_NUMBER>`** (`bash scripts/agent/claim_issue.sh --issue <NEXT_NUMBER>`). Do NOT merge and do NOT self-review. Return only: `status` (`succeeded` / `blocked` / `failed`), PR # & URL (if opened), head commit SHA, and a 1-line summary.
   - For `NEXT_KIND=rework`:
-    > Repo: `/Users/dragon/code/lexweir`. Follow `.agents/skills/lexweir-issue-worker/SKILL.md` §6 (Rework Mode) strictly to address **`changes-requested` PR `#<NEXT_NUMBER>`** (branch `<NEXT_BRANCH>`). Do NOT merge and do NOT self-review. Return only: `status` (`succeeded` / `blocked` / `failed`), PR # & URL, updated head commit SHA, and a 1-line summary.
+    > Repo: `<repo-root>` (current repository root). Follow `.agents/skills/lexweir-issue-worker/SKILL.md` §6 (Rework Mode) strictly to address **`changes-requested` PR `#<NEXT_NUMBER>`** (branch `<NEXT_BRANCH>`). Do NOT merge and do NOT self-review. Return only: `status` (`succeeded` / `blocked` / `failed`), PR # & URL, updated head commit SHA, and a 1-line summary.
 
 ### 3. Record Result & Enforce Circuit Breaker
 When the subagent finishes:
