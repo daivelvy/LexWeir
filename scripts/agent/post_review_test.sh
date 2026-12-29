@@ -12,6 +12,8 @@ set -euo pipefail
 # 8. Fails closed (exit 3, zero mutations) when --body-file contains a stale SHA marker (!= --sha).
 # 9. `gh pr view` multi-line stderr `hint:` notices on exit 0 never corrupt JSON label parsing (PR #201/#202),
 #    while non-zero `gh pr view` exit still surfaces captured stderr diagnostics (PR #203).
+# 10. Fails closed (exit 3, zero gh calls, including under --dry-run) across p0 and p2 when --body-file omits
+#     the mandatory LESSONS.md assessment/conclusion, and accepts all 4 canonical LESSONS.md conclusion forms.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POST_REVIEW_SRC="${SCRIPT_DIR}/post_review.sh"
@@ -24,11 +26,14 @@ LOG_FILE="${TMP_ROOT}/gh-calls.log"
 BODY_FILE="${TMP_ROOT}/body.md"
 BODY_WITH_MARKER="${TMP_ROOT}/body-marker.md"
 BODY_STALE_MARKER="${TMP_ROOT}/body-stale-marker.md"
+BODY_NO_LESSONS="${TMP_ROOT}/body-no-lessons.md"
+BODY_BARE_LESSONS="${TMP_ROOT}/body-bare-lessons.md"
 mkdir -p "$STUB_BIN"
 
 cat >"$BODY_FILE" <<'EOF'
 ## Review Summary
 Looks good.
+- **LESSONS.md Assessment & Conclusion**: `No Lesson Needed` — routine test fixture with no reusable trap.
 EOF
 
 cat >"$BODY_WITH_MARKER" <<'EOF'
@@ -36,6 +41,7 @@ cat >"$BODY_WITH_MARKER" <<'EOF'
 
 ## Review Summary
 Already tagged.
+- **LESSONS.md Assessment & Conclusion**: `Already Added in This PR` — PR diff documents the new runtime lesson cleanly.
 EOF
 
 cat >"$BODY_STALE_MARKER" <<'EOF'
@@ -43,6 +49,17 @@ cat >"$BODY_STALE_MARKER" <<'EOF'
 
 ## Review Summary
 Stale draft from an earlier commit.
+- **LESSONS.md Assessment & Conclusion**: `No Lesson Needed` — stale draft fixture.
+EOF
+
+cat >"$BODY_NO_LESSONS" <<'EOF'
+## Review Summary
+Looks good, all checks green.
+EOF
+
+cat >"$BODY_BARE_LESSONS" <<'EOF'
+## Review Summary
+- **Findings**: minor typo in `LESSONS.md:14`.
 EOF
 
 cat >"${STUB_BIN}/gh" <<'EOF'
@@ -257,4 +274,62 @@ for risk_case in p0 p2; do
   fi
 done
 
-echo "[PASS] post_review_test.sh verified 4-state triage labels (p0/p1-defect/p1-manual-qa/p2 + legacy p1), stderr-isolated gh JSON parsing & API-error diagnostics, fail-closed stop-line-hit, API/JSON & stale-SHA-marker guards across states, and SHA marker idempotency."
+# Case 9: Body file omitting LESSONS.md assessment/conclusion MUST fail closed (exit 3, zero gh calls)
+# across p0, p2, and --dry-run (both missing LESSONS.md entirely and bare LESSONS.md mention without conclusion).
+for invalid_body in "$BODY_NO_LESSONS" "$BODY_BARE_LESSONS"; do
+  for risk_case in p0 p2; do
+    for dry_flag in "" "--dry-run"; do
+      : >"$LOG_FILE"
+      set +e
+      if [[ -n "$dry_flag" ]]; then
+        ERR_LESSONS="$(
+          PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+            bash "$POST_REVIEW_SRC" --pr 202 --sha lessons0001 --risk "$risk_case" --body-file "$invalid_body" "$dry_flag" 2>&1
+        )"
+      else
+        ERR_LESSONS="$(
+          PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+            bash "$POST_REVIEW_SRC" --pr 202 --sha lessons0001 --risk "$risk_case" --body-file "$invalid_body" 2>&1
+        )"
+      fi
+      RC_LESSONS=$?
+      set -e
+      if [[ "$RC_LESSONS" -ne 3 ]]; then
+        echo "[FAIL] Case 9 (${invalid_body##*/}, ${risk_case} ${dry_flag}) expected exit 3 on missing LESSONS.md conclusion, got rc=${RC_LESSONS} out=${ERR_LESSONS}" >&2
+        exit 1
+      fi
+      if ! grep -Fq "ERROR:" <<<"$ERR_LESSONS" || ! grep -Fiq "lessons.md" <<<"$ERR_LESSONS"; then
+        echo "[FAIL] Case 9 (${invalid_body##*/}, ${risk_case} ${dry_flag}) expected ERROR: LESSONS.md diagnostic, got: ${ERR_LESSONS}" >&2
+        exit 1
+      fi
+      if [[ -s "$LOG_FILE" ]]; then
+        echo "[FAIL] Case 9 (${invalid_body##*/}, ${risk_case} ${dry_flag}) invoked gh despite missing LESSONS.md conclusion! Calls:" >&2
+        cat "$LOG_FILE" >&2
+        exit 1
+      fi
+    done
+  done
+done
+
+# Case 10: Case-insensitive lessons.md + remaining canonical conclusion indicators ('Add New Lesson' and 'Increment Existing Lesson') pass
+for conclusion_line in \
+  "- **lessons.md assessment**: \`Add New Lesson\` — uncovered cross-platform BIO SIGPIPE trap." \
+  "- **LESSONS.md Assessment & Conclusion**: \`Increment Existing Lesson (Seen 1× -> 2×)\` — matches 'Never merge 2>&1 into gh --json stdout captures'."
+do
+  VALID_CONCLUSION_BODY="${TMP_ROOT}/body-valid-conclusion.md"
+  cat >"$VALID_CONCLUSION_BODY" <<EOF
+## Review Summary
+${conclusion_line}
+EOF
+  : >"$LOG_FILE"
+  DRY_OUT="$(
+    PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+      bash "$POST_REVIEW_SRC" --pr 201 --sha lessons0002 --risk p0 --body-file "$VALID_CONCLUSION_BODY" --dry-run
+  )"
+  if ! grep -Fq "DRY_RUN=1 PR=#201 RISK=p0" <<<"$DRY_OUT"; then
+    echo "[FAIL] Case 10 expected --dry-run success for valid conclusion '${conclusion_line}', got: ${DRY_OUT}" >&2
+    exit 1
+  fi
+done
+
+echo "[PASS] post_review_test.sh verified 4-state triage labels (p0/p1-defect/p1-manual-qa/p2 + legacy p1), mandatory LESSONS.md assessment/conclusion guard (p0/p2/--dry-run), stderr-isolated gh JSON parsing & API-error diagnostics, fail-closed stop-line-hit, API/JSON & stale-SHA-marker guards across states, and SHA marker idempotency."

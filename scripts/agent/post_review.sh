@@ -55,12 +55,13 @@ if [[ ! -r "$BODY_FILE" ]]; then
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "ERROR: python3 is required to validate review body SHA markers." >&2
+  echo "ERROR: python3 is required to validate review body SHA markers and LESSONS.md assessment." >&2
   exit 1
 fi
 
-# Fail closed (exit 3, zero mutations) if the draft body already carries a
-# nightly-review SHA marker for a different commit than --sha.
+# Fail closed (exit 3, zero gh calls/mutations, including before --dry-run) if:
+# 1. the draft body carries a nightly-review SHA marker for a different commit than --sha; or
+# 2. the draft body omits the mandatory LESSONS.md assessment & explicit conclusion.
 if ! python3 - "$BODY_FILE" "$HEAD_SHA" <<'PY'
 import re, sys
 
@@ -80,6 +81,29 @@ if mismatched:
     print(
         f"ERROR: Refusing to post stale review draft '{body_path}': "
         f"contains lexweir-nightly-review marker SHA(s) [{found_list}] != expected --sha '{expected_sha}'.",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+
+visible_content = re.sub(r"<!--.*?-->", "", content, flags=re.DOTALL)
+if re.search(r"lessons\.md", visible_content, re.IGNORECASE) is None:
+    print(
+        f"ERROR: Refusing to post review draft '{body_path}': omits mandatory LESSONS.md assessment & conclusion "
+        "(must reference 'LESSONS.md' and state one of: 'Add New Lesson', 'Already Added in This PR', "
+        "'Increment Existing Lesson', or 'No Lesson Needed').",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+
+conclusion_re = re.compile(
+    r"\b(?:add new lesson|already added in this pr|increment existing lesson|no lesson needed)\b",
+    re.IGNORECASE,
+)
+if conclusion_re.search(visible_content) is None:
+    print(
+        f"ERROR: Refusing to post review draft '{body_path}': references LESSONS.md without an explicit conclusion "
+        "(must state one of: 'Add New Lesson', 'Already Added in This PR', "
+        "'Increment Existing Lesson', or 'No Lesson Needed').",
         file=sys.stderr,
     )
     sys.exit(3)
