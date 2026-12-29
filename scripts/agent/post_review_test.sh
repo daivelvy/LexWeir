@@ -11,9 +11,12 @@ set -euo pipefail
 # 7. Supports legacy --risk p1 alias (keeps needs-human-review, removes blocked:p0 + changes-requested + ready-for-manual-qa + auto-reviewed:low-risk).
 # 8. Fails closed (exit 3, zero mutations) when --body-file contains a stale SHA marker (!= --sha).
 # 9. `gh pr view` multi-line stderr `hint:` notices on exit 0 never corrupt JSON label parsing (PR #201/#202),
-#    while non-zero `gh pr view` exit still surfaces captured stderr diagnostics (PR #203).
-# 10. Fails closed (exit 3, zero gh calls, including under --dry-run) across p0 and p2 when --body-file omits
-#     the mandatory LESSONS.md assessment/conclusion, and accepts all 4 canonical LESSONS.md conclusion forms.
+#    while non-zero `gh pr view` exit still surfaces captured stderr diagnostics (PR #203); also fails closed
+#    (exit 3, zero gh calls, including under --dry-run) when --body-file omits the mandatory LESSONS.md
+#    assessment/conclusion, and accepts all 4 canonical LESSONS.md conclusion forms.
+# 10. Fails closed (exit 3, zero gh calls, including under --dry-run) across p0 and p2 when --body-file is
+#     written in English (< 8 Chinese characters in prose outside HTML comments, fenced code blocks, and inline
+#     code spans), even when it contains a valid `LESSONS.md: No Lesson Needed` conclusion line.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POST_REVIEW_SRC="${SCRIPT_DIR}/post_review.sh"
@@ -28,38 +31,59 @@ BODY_WITH_MARKER="${TMP_ROOT}/body-marker.md"
 BODY_STALE_MARKER="${TMP_ROOT}/body-stale-marker.md"
 BODY_NO_LESSONS="${TMP_ROOT}/body-no-lessons.md"
 BODY_BARE_LESSONS="${TMP_ROOT}/body-bare-lessons.md"
+BODY_ENGLISH_ONLY="${TMP_ROOT}/body-english-only.md"
+BODY_CJK_ONLY_IN_CODE="${TMP_ROOT}/body-cjk-only-in-code.md"
 mkdir -p "$STUB_BIN"
 
 cat >"$BODY_FILE" <<'EOF'
-## Review Summary
-Looks good.
-- **LESSONS.md Assessment & Conclusion**: `No Lesson Needed` — routine test fixture with no reusable trap.
+## 审核结论汇总
+全部架构守卫与合并树测试均已通过，未发现阻塞缺陷。
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 常规测试固件校验，无跨平台或生命周期隐性陷阱。
 EOF
 
 cat >"$BODY_WITH_MARKER" <<'EOF'
 <!-- lexweir-nightly-review: deadbeef1234 -->
 
-## Review Summary
-Already tagged.
-- **LESSONS.md Assessment & Conclusion**: `Already Added in This PR` — PR diff documents the new runtime lesson cleanly.
+## 审核结论汇总
+当前提交已完成标记与全量回归核对。
+- **LESSONS.md 评估与结论**：`Already Added in This PR` — 本 PR 差异中已完整沉淀对应的经验教训条目。
 EOF
 
 cat >"$BODY_STALE_MARKER" <<'EOF'
 <!-- lexweir-nightly-review: stale00001111 -->
 
-## Review Summary
-Stale draft from an earlier commit.
-- **LESSONS.md Assessment & Conclusion**: `No Lesson Needed` — stale draft fixture.
+## 审核结论汇总
+来自旧提交的历史草稿文件。
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 旧草稿测试固件。
 EOF
 
 cat >"$BODY_NO_LESSONS" <<'EOF'
-## Review Summary
-Looks good, all checks green.
+## 审核结论汇总
+各项架构门禁与单元测试全部通过，代码符合分层规范。
 EOF
 
 cat >"$BODY_BARE_LESSONS" <<'EOF'
+## 审核结论汇总
+- **发现问题**：仅在 `LESSONS.md:14` 存在一处排版引用说明，未给出四选一评估结论。
+EOF
+
+cat >"$BODY_ENGLISH_ONLY" <<'EOF'
 ## Review Summary
-- **Findings**: minor typo in `LESSONS.md:14`.
+All merged-tree architecture guards and CTest targets passed cleanly with zero findings.
+- **LESSONS.md Assessment & Conclusion**: `No Lesson Needed` — routine refactor with no reusable trap.
+EOF
+
+cat >"$BODY_CJK_ONLY_IN_CODE" <<'EOF'
+<!-- 这里的中文位于 HTML 注释中，不应计入正文汉字数量 -->
+## Review Summary
+All checks green; findings: `行内反引号中的中文标识符也不应计入正文汉字数量`.
+```text
+围栏代码块内部的中文日志输出同样不应计入正文汉字数量
+```
+~~~markdown
+波浪线代码块内部的中文同样不应计入正文汉字数量
+~~~
+- **LESSONS.md**: `No Lesson Needed` — pure English prose body.
 EOF
 
 cat >"${STUB_BIN}/gh" <<'EOF'
@@ -311,14 +335,15 @@ for invalid_body in "$BODY_NO_LESSONS" "$BODY_BARE_LESSONS"; do
   done
 done
 
-# Case 10: Case-insensitive lessons.md + remaining canonical conclusion indicators ('Add New Lesson' and 'Increment Existing Lesson') pass
+# Case 9b: Case-insensitive lessons.md + remaining canonical conclusion indicators ('Add New Lesson' and 'Increment Existing Lesson') pass on Chinese review bodies
 for conclusion_line in \
-  "- **lessons.md assessment**: \`Add New Lesson\` — uncovered cross-platform BIO SIGPIPE trap." \
-  "- **LESSONS.md Assessment & Conclusion**: \`Increment Existing Lesson (Seen 1× -> 2×)\` — matches 'Never merge 2>&1 into gh --json stdout captures'."
+  "- **lessons.md 评估结论**：\`Add New Lesson\` — 发现跨平台 BIO SIGPIPE 生命周期隐性陷阱。" \
+  "- **LESSONS.md 评估与结论**：\`Increment Existing Lesson (Seen 1× -> 2×)\` — 命中已有条目 'Never merge 2>&1 into gh --json stdout captures'。"
 do
   VALID_CONCLUSION_BODY="${TMP_ROOT}/body-valid-conclusion.md"
   cat >"$VALID_CONCLUSION_BODY" <<EOF
-## Review Summary
+## 审核结论汇总
+合并树全量门禁与回归测试已完成核验。
 ${conclusion_line}
 EOF
   : >"$LOG_FILE"
@@ -327,9 +352,46 @@ EOF
       bash "$POST_REVIEW_SRC" --pr 201 --sha lessons0002 --risk p0 --body-file "$VALID_CONCLUSION_BODY" --dry-run
   )"
   if ! grep -Fq "DRY_RUN=1 PR=#201 RISK=p0" <<<"$DRY_OUT"; then
-    echo "[FAIL] Case 10 expected --dry-run success for valid conclusion '${conclusion_line}', got: ${DRY_OUT}" >&2
+    echo "[FAIL] Case 9b expected --dry-run success for valid conclusion '${conclusion_line}', got: ${DRY_OUT}" >&2
     exit 1
   fi
 done
 
-echo "[PASS] post_review_test.sh verified 4-state triage labels (p0/p1-defect/p1-manual-qa/p2 + legacy p1), mandatory LESSONS.md assessment/conclusion guard (p0/p2/--dry-run), stderr-isolated gh JSON parsing & API-error diagnostics, fail-closed stop-line-hit, API/JSON & stale-SHA-marker guards across states, and SHA marker idempotency."
+# Case 10: Non-Chinese review bodies (all-English prose OR Chinese only inside HTML comments / fenced code / inline code,
+# even with a valid 'LESSONS.md: No Lesson Needed' conclusion!) MUST fail closed (exit 3, zero gh calls) across p0, p2, and --dry-run.
+for non_cjk_body in "$BODY_ENGLISH_ONLY" "$BODY_CJK_ONLY_IN_CODE"; do
+  for risk_case in p0 p2; do
+    for dry_flag in "" "--dry-run"; do
+      : >"$LOG_FILE"
+      set +e
+      if [[ -n "$dry_flag" ]]; then
+        ERR_CJK="$(
+          PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+            bash "$POST_REVIEW_SRC" --pr 202 --sha cjkcheck0001 --risk "$risk_case" --body-file "$non_cjk_body" "$dry_flag" 2>&1
+        )"
+      else
+        ERR_CJK="$(
+          PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+            bash "$POST_REVIEW_SRC" --pr 202 --sha cjkcheck0001 --risk "$risk_case" --body-file "$non_cjk_body" 2>&1
+        )"
+      fi
+      RC_CJK=$?
+      set -e
+      if [[ "$RC_CJK" -ne 3 ]]; then
+        echo "[FAIL] Case 10 (${non_cjk_body##*/}, ${risk_case} ${dry_flag}) expected exit 3 on non-Chinese prose body, got rc=${RC_CJK} out=${ERR_CJK}" >&2
+        exit 1
+      fi
+      if ! grep -Fq "ERROR:" <<<"$ERR_CJK" || ! grep -Fq "Chinese" <<<"$ERR_CJK"; then
+        echo "[FAIL] Case 10 (${non_cjk_body##*/}, ${risk_case} ${dry_flag}) expected ERROR: Chinese diagnostic, got: ${ERR_CJK}" >&2
+        exit 1
+      fi
+      if [[ -s "$LOG_FILE" ]]; then
+        echo "[FAIL] Case 10 (${non_cjk_body##*/}, ${risk_case} ${dry_flag}) invoked gh despite non-Chinese review body! Calls:" >&2
+        cat "$LOG_FILE" >&2
+        exit 1
+      fi
+    done
+  done
+done
+
+echo "[PASS] post_review_test.sh verified 4-state triage labels (p0/p1-defect/p1-manual-qa/p2 + legacy p1), mandatory Chinese prose guard, mandatory LESSONS.md assessment/conclusion guard (p0/p2/--dry-run), stderr-isolated gh JSON parsing & API-error diagnostics, fail-closed stop-line-hit, API/JSON & stale-SHA-marker guards across states, and SHA marker idempotency."
