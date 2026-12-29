@@ -7,6 +7,8 @@ description: Run nightly read-only automated review on unreviewed open LexWeir P
 
 Perform read-only nightly review of open, non-draft Pull Requests in LexWeir. Never merge PRs, never push commits to PR branches, and never modify `main`.
 
+> **Mandatory Language Requirement (强制中文)**: Both the **posted GitHub PR review comment** (`--body-file`) AND the **terminal final summary** MUST be written **entirely in Chinese (中文)**—keeping technical identifiers, file paths, shell commands, risk tokens (`p0`, `p1-defect`, `p1-manual-qa`, `p2`), and the 4 canonical `LESSONS.md` conclusion keywords (`Add New Lesson`, `Already Added in This PR`, `Increment Existing Lesson`, `No Lesson Needed`) intact. `scripts/agent/post_review.sh` mechanically rejects (`exit 3`, zero `gh` calls) any review body with fewer than 8 Chinese characters in prose outside HTML comments and code blocks/spans.
+
 ## Canonical Rules (Single Source of Truth)
 
 Anchor every triage decision against the canonical rule files (do not invent or duplicate ad-hoc criteria):
@@ -52,12 +54,16 @@ For each prepared PR, inspect `gh pr diff <num>`, PR body, linked Issue, CI roll
 - All 6 PR evidences are complete and consistent with the diff, and `docs/subsystems/*.md` is synchronized.
 - Include the exact SHA-locked closure command: `bash scripts/agent/merge_pr.sh --pr <num> --sha <headRefOid>`.
 
-### 3. Post SHA-Tagged Review Comment and Update Labels
-Write a concise Markdown review body to a temporary file containing:
-1. **Risk Triage & Gate Status**: risk state, `ci_status`/`ci_summary`, `merge_conflict`/`worktree_add_failed`/`sha_mismatch`, and `ablation_verify.sh` + `ctest` results.
-2. **Findings**: exact `file:line` references (or `None`).
-3. **`LESSONS.md` Match Check (Required)**: state whether any `P0` or `P1` (`p1-defect`) finding matches an existing `LESSONS.md` entry—if matched, quote the exact `LESSONS.md` section heading so Maintainers increment its `Seen N×` counter on merge toward `Seen 3×` promotion into `docs/code-standards.md` / `tests/guards/`; otherwise write `None`.
-4. **Closure Command** (for `p1-manual-qa` / `p2`): exact `bash scripts/agent/merge_pr.sh --pr <num> --sha <headRefOid>`.
+### 3. Post SHA-Tagged Review Comment and Update Labels (Mandatory Chinese / 必须全程中文)
+Write a concise Markdown review body **in Chinese (中文)** to a temporary file containing:
+1. **风险分级与门禁状态 (Risk Triage & Gate Status)**: risk state (`p0`/`p1-defect`/`p1-manual-qa`/`p2`), `ci_status`/`ci_summary`, `merge_conflict`/`worktree_add_failed`/`sha_mismatch`, and `ablation_verify.sh` + `ctest` results explained in Chinese.
+2. **发现问题 (Findings)**: exact `file:line` references with Chinese explanations (or `无`).
+3. **`LESSONS.md` 评估与结论 (`LESSONS.md` Assessment & Conclusion — Mandatory)**: every PR review MUST analyze whether the PR or review findings warrant landing or updating a lesson in `LESSONS.md`, and state **one** canonical conclusion keyword accompanied by a 1-line **Chinese** rationale (`post_review.sh` fails closed with `exit 3` if omitted):
+   - `Add New Lesson`: The PR fixes or the review uncovered a non-trivial cross-platform, real-device, lifecycle, or thin-verification trap not yet recorded in `LESSONS.md` (propose the concise rule title and Chinese rationale; if a bugfix PR omitted a clearly warranted lesson, flag as `p1-defect` or note for Maintainer).
+   - `Already Added in This PR`: The PR diff itself already adds/updates the appropriate `LESSONS.md` entry cleanly.
+   - `Increment Existing Lesson (Seen N× -> (N+1)×)`: Matches an existing `LESSONS.md` entry (quote the exact `LESSONS.md` section heading; remind Maintainers in Chinese to promote into `docs/code-standards.md` + `tests/guards/` upon reaching `Seen 3×`).
+   - `No Lesson Needed`: Routine feature/doc/refactor with no reusable trap (state brief 1-line Chinese reason).
+4. **收口命令 (Closure Command, for `p1-manual-qa` / `p2`)**: exact `bash scripts/agent/merge_pr.sh --pr <num> --sha <headRefOid>`.
 
 Publish via:
 
@@ -69,12 +75,12 @@ bash scripts/agent/post_review.sh \
   --body-file /tmp/lexweir-review-reports/pr-<num>-<short-sha>-comment.md
 ```
 
-`post_review.sh` rejects stale SHA markers (`exit 3`), injects `<!-- lexweir-nightly-review: <sha> -->`, posts the comment, and applies 4-state labels (failing closed with `exit 3` if `stop-line-hit` is present or PR labels cannot be verified when removing `needs-human-review`).
+`post_review.sh` mechanically rejects (`exit 3`, zero `gh` calls) stale SHA markers, non-Chinese review bodies (< 8 Chinese characters in prose outside HTML comments and code blocks/spans), and review bodies missing the mandatory `LESSONS.md` assessment/conclusion; injects `<!-- lexweir-nightly-review: <sha> -->`; posts the comment; and applies 4-state labels (failing closed with `exit 3` if `stop-line-hit` is present or PR labels cannot be verified when removing `needs-human-review`).
 
-### 4. Final Summary
-Output a concise table/list of reviewed PRs grouped by:
+### 4. Final Summary (Mandatory Chinese / 终端最终汇总必须使用中文)
+Output a concise **Chinese (中文)** table/list of reviewed PRs grouped by:
 1. `P0 (needs-human-review + blocked:p0)`
-2. `P1-Defect (changes-requested — ready for coding agent rework)`
-3. `P1-Manual-QA (ready-for-manual-qa — ready for human interactive check + merge_pr.sh)`
-4. `P2 (auto-reviewed:low-risk — ready for SHA-locked merge_pr.sh)`
-(Also list any `LESSONS.md` headings matched across P0/P1 findings.)
+2. `P1-Defect (changes-requested — 待开发 Agent 返工修复)`
+3. `P1-Manual-QA (ready-for-manual-qa — 待人工交互验收后执行 merge_pr.sh)`
+4. `P2 (auto-reviewed:low-risk — 可执行 SHA 锁定的 merge_pr.sh)`
+(For every reviewed PR, write all descriptions and findings in Chinese, and state its `LESSONS.md` 评估与结论 — `Add New Lesson`, `Already Added in This PR`, `Increment Existing Lesson (Seen N× -> (N+1)×)`, or `No Lesson Needed` with its 1-line Chinese rationale, quoting any proposed or matched `LESSONS.md` headings.)

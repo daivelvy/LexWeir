@@ -55,12 +55,16 @@ if [[ ! -r "$BODY_FILE" ]]; then
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "ERROR: python3 is required to validate review body SHA markers." >&2
+  echo "ERROR: python3 is required to validate review body SHA markers, Chinese prose, and LESSONS.md assessment." >&2
   exit 1
 fi
 
-# Fail closed (exit 3, zero mutations) if the draft body already carries a
-# nightly-review SHA marker for a different commit than --sha.
+# Fail closed (exit 3, zero gh calls/mutations, including before --dry-run) if:
+# 1. the draft body carries a nightly-review SHA marker for a different commit than --sha;
+# 2. the draft body prose (outside HTML comments, fenced code blocks, and inline code spans)
+#    contains fewer than 8 Chinese characters ([\u4e00-\u9fff]); or
+# 3. the draft body omits the mandatory LESSONS.md assessment & explicit conclusion outside
+#    HTML comments and fenced code blocks (inline backticks remain allowed).
 if ! python3 - "$BODY_FILE" "$HEAD_SHA" <<'PY'
 import re, sys
 
@@ -80,6 +84,65 @@ if mismatched:
     print(
         f"ERROR: Refusing to post stale review draft '{body_path}': "
         f"contains lexweir-nightly-review marker SHA(s) [{found_list}] != expected --sha '{expected_sha}'.",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+
+
+def strip_fenced_code_blocks(text: str) -> str:
+    out = []
+    fence_char = None
+    fence_len = 0
+    for line in text.splitlines():
+        stripped = line.lstrip(" \t")
+        if fence_char is None:
+            m = re.match(r"^(\x60{3,}|~{3,})", stripped)
+            if m:
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+            out.append(line)
+        else:
+            trimmed_right = stripped.rstrip(" \t")
+            if len(trimmed_right) >= fence_len and trimmed_right == fence_char * len(trimmed_right):
+                fence_char = None
+                fence_len = 0
+    return "\n".join(out)
+
+
+visible_content = re.sub(r"<!--[\s\S]*?-->", "", content)
+prose_without_fences = strip_fenced_code_blocks(visible_content)
+prose_only = re.sub(r"(\x60+)(?:(?!\1)[\s\S])*?\1", "", prose_without_fences)
+
+cjk_count = len(re.findall(r"[\u4e00-\u9fff]", prose_only))
+if cjk_count < 8:
+    print(
+        f"ERROR: Refusing to post non-Chinese review draft '{body_path}': "
+        f"found {cjk_count} Chinese character(s) (< 8 required) in prose outside HTML comments and code blocks/spans. "
+        "PR review reports MUST be written in Chinese (中文).",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+
+if re.search(r"lessons\.md", prose_without_fences, re.IGNORECASE) is None:
+    print(
+        f"ERROR: Refusing to post review draft '{body_path}': omits mandatory LESSONS.md assessment & conclusion "
+        "(must reference 'LESSONS.md' and state one of: 'Add New Lesson', 'Already Added in This PR', "
+        "'Increment Existing Lesson', or 'No Lesson Needed' outside fenced code blocks).",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+
+conclusion_re = re.compile(
+    r"(?:(?<![a-z])(?:add new lesson|already added in this pr|increment existing lesson|no lesson needed)(?![a-z])"
+    r"|新增经验教训|本\s*PR\s*已(?:补充|新增)|递增已有经验教训|无需新增经验教训)",
+    re.IGNORECASE,
+)
+if conclusion_re.search(prose_without_fences) is None:
+    print(
+        f"ERROR: Refusing to post review draft '{body_path}': references LESSONS.md without an explicit conclusion "
+        "outside fenced code blocks (must state one of: 'Add New Lesson', 'Already Added in This PR', "
+        "'Increment Existing Lesson', or 'No Lesson Needed').",
         file=sys.stderr,
     )
     sys.exit(3)

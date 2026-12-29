@@ -34,7 +34,7 @@ Read the claimed issue card (`gh issue view <num>`) and check against `scripts/a
 - Does the task touch any Maintainer Stop-Line path/patch rule or security/product boundary without explicit Maintainer authorization?
 - Does cross-layer work depend on an unlocked shared `.hpp` header not yet merged on `main`?
 
-If either blocker applies, stop immediately: comment the blocker on the Issue, add `needs-human-review`, and wait.
+If either blocker applies, stop immediately: comment the blocker on the Issue **in Chinese (中文)**, add `needs-human-review`, and wait (likewise, whenever creating a tracked Issue, write the title and body in **Chinese (中文)** and submit via `bash scripts/agent/create_issue.sh`).
 
 ### 3. Implement and Keep Runtime Docs Synchronized
 - Follow the C++20 layering, self-contained header, banned-primitive, loopback-bind (`LOOPBACK_ONLY_BIND`), and two-tier arena rules in `AGENTS.md` §2 and `docs/code-standards.md`.

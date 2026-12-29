@@ -57,6 +57,7 @@ jobs:
         run: |
           bash scripts/agent/review_prep_test.sh
           bash scripts/agent/post_review_test.sh
+          bash scripts/agent/create_issue_test.sh
           bash scripts/agent/claim_issue_test.sh
           bash scripts/agent/merge_pr_test.sh
           bash scripts/agent/run_worker_queue_test.sh

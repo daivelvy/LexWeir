@@ -5,6 +5,8 @@ title: "[L?] 简短动词 + 目标"
 labels: ["ready"]
 ---
 
+> **强制中文规范**：Issue 标题描述与正文说明必须全程使用**中文**撰写（技术标识符、文件路径与代码块除外；请通过 `bash scripts/agent/create_issue.sh` 创建，非中文 Issue 将被自动拦截并移除 `ready` 标签）。
+
 ## 1. 目标与背景
 - **要解决什么问题**：
 - **期望的可观测行为（Before → After）**：
