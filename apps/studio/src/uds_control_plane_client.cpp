@@ -1,0 +1,549 @@
+#include "uds_control_plane_client.hpp"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocalSocket>
+
+namespace lexweir::studio {
+namespace {
+
+[[nodiscard]] lexweir::policy::FieldPermissionLevel parsePermissionLevel(
+    const QString& label) noexcept {
+  if (label == QLatin1String("locked")) {
+    return lexweir::policy::FieldPermissionLevel::kLocked;
+  }
+  if (label == QLatin1String("constrained")) {
+    return lexweir::policy::FieldPermissionLevel::kConstrained;
+  }
+  return lexweir::policy::FieldPermissionLevel::kEditable;
+}
+
+void scrubByteArray(QByteArray& buf) noexcept {
+  if (!buf.isEmpty()) {
+    volatile char* p = buf.data();
+    for (qsizetype i = 0; i < buf.size(); ++i) {
+      p[i] = 0;
+    }
+    buf.clear();
+  }
+}
+
+}  // namespace
+
+LocalUdsControlPlaneClient::LocalUdsControlPlaneClient(QString socketPath,
+                                                       QString tokenFilePath,
+                                                       int timeoutMs)
+    : socketPath_(socketPath.isEmpty() ? resolveDefaultSocketPath()
+                                       : std::move(socketPath)),
+      tokenFilePath_(tokenFilePath.isEmpty()
+                         ? resolveDefaultTokenPath(socketPath_)
+                         : std::move(tokenFilePath)),
+      timeoutMs_(timeoutMs > 0 ? timeoutMs : 2500) {}
+
+QString LocalUdsControlPlaneClient::resolveDefaultSocketPath() {
+  const QString envOverride =
+      QString::fromLocal8Bit(qgetenv("LEXWEIR_CONTROL_SOCK")).trimmed();
+  if (!envOverride.isEmpty()) {
+    return envOverride;
+  }
+  return QDir::homePath() + QStringLiteral("/.lexweir/ctl.sock");
+}
+
+QString LocalUdsControlPlaneClient::resolveDefaultTokenPath(
+    const QString& socketPath) {
+  const QString envOverride =
+      QString::fromLocal8Bit(qgetenv("LEXWEIR_CONTROL_TOKEN_FILE")).trimmed();
+  if (!envOverride.isEmpty()) {
+    return envOverride;
+  }
+  const QFileInfo fi(socketPath);
+  return fi.dir().filePath(QStringLiteral("ctl.token"));
+}
+
+QString LocalUdsControlPlaneClient::transportDescription() const {
+  return QStringLiteral("Local UDS (%1)").arg(socketPath_);
+}
+
+QString LocalUdsControlPlaneClient::loadSessionToken() const {
+  const QString envTok =
+      QString::fromLocal8Bit(qgetenv("LEXWEIR_CONTROL_TOKEN")).trimmed();
+  if (!envTok.isEmpty()) {
+    return envTok;
+  }
+  QFile f(tokenFilePath_);
+  if (!f.open(QIODevice::ReadOnly)) {
+    return {};
+  }
+  QByteArray raw = f.read(4096);
+  f.close();
+  const QString token = QString::fromUtf8(raw).trimmed();
+  scrubByteArray(raw);
+  return token;
+}
+
+bool LocalUdsControlPlaneClient::sendRequest(const QVariantMap& payload,
+                                             QVariantMap& responseOut,
+                                             bool& transportErrorOut,
+                                             QString& errorOut) const {
+  transportErrorOut = false;
+  responseOut.clear();
+  errorOut.clear();
+
+  QVariantMap wire = payload;
+  const QString token = loadSessionToken();
+  if (!token.isEmpty() && !wire.contains(QStringLiteral("token"))) {
+    wire.insert(QStringLiteral("token"), token);
+  }
+
+  QLocalSocket sock;
+  sock.connectToServer(socketPath_, QIODevice::ReadWrite);
+  if (!sock.waitForConnected(timeoutMs_)) {
+    transportErrorOut = true;
+    errorOut = QStringLiteral("无法连接 lexweird (%1): %2")
+                   .arg(socketPath_, sock.errorString());
+    return false;
+  }
+
+  QByteArray reqBytes =
+      QJsonDocument(QJsonObject::fromVariantMap(wire)).toJson(QJsonDocument::Compact);
+  reqBytes.append('\n');
+
+  const qint64 written = sock.write(reqBytes);
+  const bool flushed = (written == reqBytes.size()) && sock.waitForBytesWritten(timeoutMs_);
+  scrubByteArray(reqBytes);
+
+  if (!flushed) {
+    transportErrorOut = true;
+    errorOut = QStringLiteral("写入控制面 IPC 请求失败: %1").arg(sock.errorString());
+    sock.abort();
+    return false;
+  }
+
+  QByteArray respBuf;
+  while (!respBuf.contains('\n')) {
+    if (!sock.waitForReadyRead(timeoutMs_)) {
+      if (respBuf.isEmpty()) {
+        transportErrorOut = true;
+        errorOut =
+            QStringLiteral("读取控制面 IPC 响应超时: %1").arg(sock.errorString());
+        sock.abort();
+        return false;
+      }
+      break;
+    }
+    respBuf.append(sock.readAll());
+    if (respBuf.size() > 2 * 1024 * 1024) {
+      transportErrorOut = true;
+      errorOut = QStringLiteral("控制面 IPC 响应超出 2MB 安全上限");
+      sock.abort();
+      return false;
+    }
+  }
+  sock.disconnectFromServer();
+
+  const qsizetype nl = respBuf.indexOf('\n');
+  const QByteArray line = (nl >= 0) ? respBuf.left(nl) : respBuf;
+  QJsonParseError parseErr{};
+  const QJsonDocument doc = QJsonDocument::fromJson(line, &parseErr);
+  scrubByteArray(respBuf);
+
+  if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+    transportErrorOut = true;
+    errorOut = QStringLiteral("控制面返回了无效 JSON: %1").arg(parseErr.errorString());
+    return false;
+  }
+
+  responseOut = doc.object().toVariantMap();
+  return true;
+}
+
+ControlPlaneSnapshot LocalUdsControlPlaneClient::fetchSnapshot() {
+  ControlPlaneSnapshot snap;
+  snap.modeLabel = QStringLiteral("Personal · Local");
+  snap.storageHeadline = QStringLiteral("Local · RocksDB (4 CFs)");
+  snap.storageEndpoint = QStringLiteral("IPC: %1").arg(socketPath_);
+  snap.storageDetail = QStringLiteral("Data Plane: RCU 只读快照");
+
+  QVariantMap req;
+  req.insert(QStringLiteral("op"), QStringLiteral("status_query"));
+  req.insert(QStringLiteral("include_upstreams"), true);
+  req.insert(QStringLiteral("include_field_permissions"), true);
+
+  QVariantMap resp;
+  bool transportErr = false;
+  QString err;
+  if (!sendRequest(req, resp, transportErr, err)) {
+    snap.connected = false;
+    snap.gatewayRunning = false;
+    snap.errorMessage = err;
+    return snap;
+  }
+
+  if (!resp.value(QStringLiteral("ok")).toBool()) {
+    snap.connected = false;
+    snap.gatewayRunning = false;
+    snap.errorMessage = resp.value(QStringLiteral("error_message")).toString();
+    return snap;
+  }
+
+  snap.connected = true;
+  snap.gatewayRunning = resp.value(QStringLiteral("gateway_running")).toBool();
+  snap.killSwitchActive = resp.value(QStringLiteral("kill_switch_active")).toBool();
+  snap.auditOnly = resp.value(QStringLiteral("audit_only")).toBool();
+  snap.noCrossTierFailover =
+      resp.value(QStringLiteral("no_cross_tier_failover"), true).toBool();
+  snap.activeRev = resp.value(QStringLiteral("active_rev")).toULongLong();
+  snap.listenHost =
+      resp.value(QStringLiteral("listen_host"), QStringLiteral("127.0.0.1")).toString();
+  snap.listenPort = resp.value(QStringLiteral("listen_port"), 3425).toInt();
+
+  // Map field permissions from live status_query.
+  const QVariantList perms = resp.value(QStringLiteral("field_permissions")).toList();
+  for (const QVariant& item : perms) {
+    const QVariantMap pm = item.toMap();
+    snap.fieldPermissions.push_back(FieldPermissionInfo{
+        .fieldPath = pm.value(QStringLiteral("field_path")).toString(),
+        .level = parsePermissionLevel(pm.value(QStringLiteral("level")).toString()),
+        .constraintSummary = pm.value(QStringLiteral("constraint_summary")).toString(),
+        .lockedBy = pm.value(QStringLiteral("locked_by")).toString(),
+        .reason = pm.value(QStringLiteral("reason")).toString(),
+    });
+  }
+
+  // Query write-only credential masks (best effort).
+  QMap<QString, QString> masks;
+  {
+    QVariantMap credReq;
+    credReq.insert(QStringLiteral("op"), QStringLiteral("list_credentials"));
+    QVariantMap credResp;
+    bool tErr = false;
+    QString cErr;
+    if (sendRequest(credReq, credResp, tErr, cErr) &&
+        credResp.value(QStringLiteral("ok")).toBool()) {
+      for (const QVariant& item :
+           credResp.value(QStringLiteral("credentials")).toList()) {
+        const QVariantMap cm = item.toMap();
+        masks.insert(cm.value(QStringLiteral("id")).toString(),
+                     cm.value(QStringLiteral("masked_preview")).toString());
+      }
+    }
+  }
+
+  // Merge live upstreams from status_query.
+  const QVariantList liveUps = resp.value(QStringLiteral("upstreams")).toList();
+  for (const QVariant& item : liveUps) {
+    const QVariantMap um = item.toMap();
+    UpstreamItem u;
+    u.id = um.value(QStringLiteral("id")).toString();
+    u.tier = um.value(QStringLiteral("trust_tier"), QStringLiteral("personal_paid"))
+                 .toString();
+    u.weight = um.value(QStringLiteral("weight"), 1).toInt();
+    u.cooldownSec = um.value(QStringLiteral("cooldown_sec"), 60).toInt();
+    u.inCooldown = um.value(QStringLiteral("in_cooldown")).toBool();
+    u.cooldownRemainingMs =
+        um.value(QStringLiteral("cooldown_remaining_ms")).toLongLong();
+    u.enabled = true;
+    u.health = u.inCooldown ? QStringLiteral("warn") : QStringLiteral("ok");
+    if (u.inCooldown) {
+      u.errorMsg =
+          QStringLiteral("429 Rate Limited · 冷却中 (剩余 %1s)")
+              .arg((u.cooldownRemainingMs + 999) / 1000);
+    }
+    if (masks.contains(u.id)) {
+      u.credMask = masks.value(u.id);
+    }
+    if (u.tier == QLatin1String("web_session_sidecar")) {
+      u.host = QStringLiteral("127.0.0.1");
+      u.port = 4982;
+      u.tls = false;
+      u.authMode = QStringLiteral("replace");
+    }
+    snap.upstreams.push_back(std::move(u));
+  }
+
+  // Populate canonical 5 Agent routes and query live reversible hosting status.
+  snap.agents = defaultDemoAgents();
+  if (!snap.upstreams.empty()) {
+    const QString fallbackUp = snap.upstreams.front().id;
+    for (auto& a : snap.agents) {
+      bool found = false;
+      for (const auto& u : snap.upstreams) {
+        if (u.id == a.defaultUpstream) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        a.defaultUpstream = fallbackUp;
+      }
+      if (a.id != QLatin1String("default")) {
+        QVariantMap hReq;
+        hReq.insert(QStringLiteral("op"), QStringLiteral("agent_hosting_status"));
+        hReq.insert(QStringLiteral("agent"), a.id);
+        QVariantMap hResp;
+        bool tErr = false;
+        QString hErr;
+        if (sendRequest(hReq, hResp, tErr, hErr) &&
+            hResp.value(QStringLiteral("ok")).toBool()) {
+          const QString st = hResp.value(QStringLiteral("state")).toString();
+          if (st == QLatin1String("managed") || st == QLatin1String("drift")) {
+            a.attachMode = st;
+          } else {
+            a.attachMode = QStringLiteral("wrap");
+          }
+          const QString tp = hResp.value(QStringLiteral("target_path")).toString();
+          if (!tp.isEmpty()) {
+            a.configPath = tp;
+          }
+          const QString origSha =
+              hResp.value(QStringLiteral("original_sha256")).toString();
+          a.backupSha = origSha.size() > 14
+                            ? (origSha.left(8) + QStringLiteral("...") + origSha.right(4))
+                            : origSha;
+        }
+      }
+    }
+  }
+
+  return snap;
+}
+
+DraftValidationError LocalUdsControlPlaneClient::validateDraft(
+    const QString& yamlText) {
+  QVariantMap req;
+  req.insert(QStringLiteral("op"), QStringLiteral("validate_draft"));
+  req.insert(QStringLiteral("yaml_text"), yamlText);
+
+  QVariantMap resp;
+  bool transportErr = false;
+  QString err;
+  if (!sendRequest(req, resp, transportErr, err)) {
+    return DraftValidationError{
+        false, QStringLiteral("disconnected"), 0, err, {}, {}};
+  }
+  return DraftValidationError{
+      resp.value(QStringLiteral("ok")).toBool(),
+      resp.value(QStringLiteral("error_code")).toString(),
+      resp.value(QStringLiteral("error_line")).toInt(),
+      resp.value(QStringLiteral("error_message")).toString(),
+      {},
+      {}};
+}
+
+PublishOutcome LocalUdsControlPlaneClient::publishPolicy(
+    const QString& yamlText,
+    quint64 expectedRev) {
+  QVariantMap req;
+  req.insert(QStringLiteral("op"), QStringLiteral("publish_policy"));
+  req.insert(QStringLiteral("yaml_text"), yamlText);
+  req.insert(QStringLiteral("expected_rev"), static_cast<qulonglong>(expectedRev));
+
+  PublishOutcome out;
+  QVariantMap resp;
+  bool transportErr = false;
+  QString err;
+  if (!sendRequest(req, resp, transportErr, err)) {
+    out.ok = false;
+    out.transportError = transportErr;
+    out.errorCode = QStringLiteral("disconnected");
+    out.errorMessage = err;
+    return out;
+  }
+
+  out.ok = resp.value(QStringLiteral("ok")).toBool();
+  out.errorCode = resp.value(QStringLiteral("error_code")).toString();
+  out.errorLine = resp.value(QStringLiteral("error_line")).toInt();
+  out.errorMessage = resp.value(QStringLiteral("error_message")).toString();
+  out.previousRev = resp.value(QStringLiteral("previous_rev")).toULongLong();
+  out.publishedRev = resp.value(QStringLiteral("published_rev")).toULongLong();
+  return out;
+}
+
+bool LocalUdsControlPlaneClient::setKillSwitch(bool active,
+                                               const QString& reason,
+                                               bool& activeOut,
+                                               quint64& activeRevOut,
+                                               QString& errorOut) {
+  QVariantMap req;
+  req.insert(QStringLiteral("op"), QStringLiteral("set_kill_switch"));
+  req.insert(QStringLiteral("active"), active);
+  req.insert(QStringLiteral("reason"), reason);
+
+  QVariantMap resp;
+  bool transportErr = false;
+  if (!sendRequest(req, resp, transportErr, errorOut)) {
+    return false;
+  }
+  if (!resp.value(QStringLiteral("ok")).toBool()) {
+    errorOut = resp.value(QStringLiteral("error_message")).toString();
+    return false;
+  }
+  activeOut = resp.value(QStringLiteral("active")).toBool();
+  activeRevOut = resp.value(QStringLiteral("active_rev")).toULongLong();
+  return true;
+}
+
+ProbeOutcome LocalUdsControlPlaneClient::probeUpstream(
+    const QString& upstreamId,
+    int timeoutMs) {
+  QVariantMap req;
+  req.insert(QStringLiteral("op"), QStringLiteral("probe_upstream"));
+  req.insert(QStringLiteral("upstream_id"), upstreamId);
+  req.insert(QStringLiteral("timeout_ms"), timeoutMs);
+
+  ProbeOutcome out;
+  QVariantMap resp;
+  bool transportErr = false;
+  QString err;
+  if (!sendRequest(req, resp, transportErr, err)) {
+    out.ok = false;
+    out.transportError = transportErr;
+    out.detail = err;
+    return out;
+  }
+
+  out.ok = resp.value(QStringLiteral("ok")).toBool();
+  out.reachable = resp.value(QStringLiteral("reachable")).toBool();
+  out.latencyMs = resp.value(QStringLiteral("latency_ms")).toInt();
+  out.httpStatus = resp.value(QStringLiteral("http_status")).toInt();
+  out.detail = resp.value(QStringLiteral("detail")).toString();
+  if (out.detail.isEmpty()) {
+    out.detail = resp.value(QStringLiteral("error_message")).toString();
+  }
+  return out;
+}
+
+CredentialWriteOutcome LocalUdsControlPlaneClient::putCredential(
+    const QString& upstreamId,
+    const QString& kind,
+    const QString& secret) {
+  QVariantMap req;
+  req.insert(QStringLiteral("op"), QStringLiteral("put_credential"));
+  req.insert(QStringLiteral("id"), upstreamId);
+  req.insert(QStringLiteral("kind"), kind);
+  req.insert(QStringLiteral("secret"), secret);
+
+  CredentialWriteOutcome out;
+  QVariantMap resp;
+  bool transportErr = false;
+  QString err;
+  if (!sendRequest(req, resp, transportErr, err)) {
+    out.ok = false;
+    out.transportError = transportErr;
+    out.errorMessage = err;
+    return out;
+  }
+
+  if (!resp.value(QStringLiteral("ok")).toBool()) {
+    out.ok = false;
+    out.errorMessage = resp.value(QStringLiteral("error_message")).toString();
+    return out;
+  }
+  const QVariantMap cred = resp.value(QStringLiteral("credential")).toMap();
+  out.ok = true;
+  out.maskedPreview = cred.value(QStringLiteral("masked_preview")).toString();
+  return out;
+}
+
+HostingPreviewOutcome LocalUdsControlPlaneClient::previewAgentHosting(
+    const QString& agentId,
+    bool /*inspectDriftDiff*/) {
+  QVariantMap req;
+  req.insert(QStringLiteral("op"), QStringLiteral("agent_hosting_preview"));
+  req.insert(QStringLiteral("agent"), agentId);
+
+  HostingPreviewOutcome out;
+  out.agentId = agentId;
+  QVariantMap resp;
+  bool transportErr = false;
+  QString err;
+  if (!sendRequest(req, resp, transportErr, err)) {
+    out.ok = false;
+    out.transportError = transportErr;
+    out.errorMessage = err;
+    return out;
+  }
+
+  if (!resp.value(QStringLiteral("ok")).toBool()) {
+    out.ok = false;
+    out.errorMessage = resp.value(QStringLiteral("error_message")).toString();
+    return out;
+  }
+  out.ok = true;
+  out.targetPath = resp.value(QStringLiteral("target_path")).toString();
+  out.originalSha256 = resp.value(QStringLiteral("original_sha256")).toString();
+  out.proposedSha256 = resp.value(QStringLiteral("proposed_sha256")).toString();
+  out.unifiedDiff = resp.value(QStringLiteral("unified_diff")).toString();
+  return out;
+}
+
+HostingActionOutcome LocalUdsControlPlaneClient::applyAgentHosting(
+    const QString& agentId,
+    bool forceOverwriteDrift) {
+  QVariantMap req;
+  req.insert(QStringLiteral("op"), QStringLiteral("agent_hosting_apply"));
+  req.insert(QStringLiteral("agent"), agentId);
+  req.insert(QStringLiteral("force_overwrite_drift"), forceOverwriteDrift);
+
+  HostingActionOutcome out;
+  out.agentId = agentId;
+  QVariantMap resp;
+  bool transportErr = false;
+  QString err;
+  if (!sendRequest(req, resp, transportErr, err)) {
+    out.ok = false;
+    out.transportError = transportErr;
+    out.errorMessage = err;
+    return out;
+  }
+
+  if (!resp.value(QStringLiteral("ok")).toBool()) {
+    out.ok = false;
+    out.errorMessage = resp.value(QStringLiteral("error_message")).toString();
+    return out;
+  }
+  out.ok = true;
+  out.attachMode = resp.value(QStringLiteral("state"), QStringLiteral("managed")).toString();
+  out.targetPath = resp.value(QStringLiteral("target_path")).toString();
+  const QString origSha = resp.value(QStringLiteral("original_sha256")).toString();
+  out.backupSha = origSha.size() > 14
+                      ? (origSha.left(8) + QStringLiteral("...") + origSha.right(4))
+                      : origSha;
+  out.unifiedDiff = resp.value(QStringLiteral("unified_diff")).toString();
+  return out;
+}
+
+HostingActionOutcome LocalUdsControlPlaneClient::restoreAgentHosting(
+    const QString& agentId) {
+  QVariantMap req;
+  req.insert(QStringLiteral("op"), QStringLiteral("agent_hosting_restore"));
+  req.insert(QStringLiteral("agent"), agentId);
+
+  HostingActionOutcome out;
+  out.agentId = agentId;
+  QVariantMap resp;
+  bool transportErr = false;
+  QString err;
+  if (!sendRequest(req, resp, transportErr, err)) {
+    out.ok = false;
+    out.transportError = transportErr;
+    out.errorMessage = err;
+    return out;
+  }
+
+  if (!resp.value(QStringLiteral("ok")).toBool()) {
+    out.ok = false;
+    out.errorMessage = resp.value(QStringLiteral("error_message")).toString();
+    return out;
+  }
+  out.ok = true;
+  out.attachMode = QStringLiteral("wrap");
+  out.targetPath = resp.value(QStringLiteral("target_path")).toString();
+  return out;
+}
+
+}  // namespace lexweir::studio

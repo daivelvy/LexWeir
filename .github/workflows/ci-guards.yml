@@ -85,3 +85,70 @@ jobs:
             exit 1
           fi
           ctest --test-dir build-control-plane --output-on-failure
+
+  studio:
+    name: Studio Qt 6 QML (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LGPLv3 Qt 6 Quick/QML dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            g++ \
+            libgl1-mesa-dev \
+            libxkbcommon-dev \
+            qt6-base-dev \
+            qt6-declarative-dev \
+            qml6-module-qtquick \
+            qml6-module-qtquick-controls \
+            qml6-module-qtquick-layouts \
+            qml6-module-qtquick-window \
+            qml6-module-qtquick-templates
+
+      - name: Install LGPLv3 Qt 6 Quick/QML dependencies (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          for pkg in qtbase qtdeclarative; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+
+      - name: Configure, Build & Test Standalone LexWeir Studio (apps/studio)
+        run: |
+          CMAKE_ARGS=()
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            CMAKE_ARGS+=(
+              "-DCMAKE_PREFIX_PATH=$(brew --prefix qtbase)"
+              "-DQT_ADDITIONAL_PACKAGES_PREFIX_PATH=$(brew --prefix qtdeclarative)"
+            )
+          fi
+          cmake -S apps/studio -B build-studio "${CMAKE_ARGS[@]}"
+          cmake --build build-studio --parallel
+          ctest --test-dir build-studio --output-on-failure
+
+      - name: Verify LGPLv3 Dynamic Linking & Zero Direct DB / Commercial Qt Modules
+        run: |
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            LINK_OUT="$(otool -L build-studio/lexweir-studio)"
+          else
+            LINK_OUT="$(ldd build-studio/lexweir-studio)"
+          fi
+          echo "${LINK_OUT}"
+          echo "${LINK_OUT}" | grep -E 'Qt(6)?Core' >/dev/null
+          echo "${LINK_OUT}" | grep -E 'Qt(6)?Quick' >/dev/null
+          if echo "${LINK_OUT}" | grep -Ei 'Qt(6)?(Charts|DataVisualization|Quick3D|WebEngine)|rocksdb|mongocxx|bsoncxx' >/dev/null; then
+            echo "ERROR: Forbidden commercial/GPL Qt module or direct DB library linked into lexweir-studio." >&2
+            exit 1
+          fi
