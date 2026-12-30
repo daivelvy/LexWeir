@@ -92,9 +92,14 @@ class ControlPlaneIpcServer {
                                                   bool peer_uid_authorized,
                                                   uid_t peer_uid);
 
+  // Drains any queued lock-free L3 RedactedTraceEvents via the single L4 writer.
+  void flush_pending_traces();
+
  private:
   void accept_loop() noexcept;
   void worker_loop() noexcept;
+  void trace_writer_loop() noexcept;
+  void drain_gateway_traces() noexcept;
   void handle_client_fd(int client_fd) noexcept;
   [[nodiscard]] bool verify_session_token(std::string_view candidate) const noexcept;
 
@@ -109,6 +114,10 @@ class ControlPlaneIpcServer {
   [[nodiscard]] std::string handle_probe_upstream(std::string_view upstream_id,
                                                   std::uint32_t timeout_ms);
   [[nodiscard]] std::string handle_list_field_permissions();
+  [[nodiscard]] std::string handle_query_traffic_list(
+      const policy::TrafficListQueryRequest& req);
+  [[nodiscard]] std::string handle_query_cost_and_quota_metrics(
+      const policy::CostAndQuotaMetricsRequest& req);
   [[nodiscard]] std::string handle_put_credential(std::string_view id,
                                                   std::string_view kind,
                                                   std::string_view secret);
@@ -143,6 +152,12 @@ class ControlPlaneIpcServer {
   std::deque<int> pending_fds_;
   std::vector<int> active_client_fds_;
   std::vector<std::thread> workers_;
+
+  std::mutex trace_drain_mu_;
+  std::mutex trace_cv_mu_;
+  std::condition_variable trace_stop_cv_;
+  std::thread trace_writer_thread_;
+  std::atomic<std::uint64_t> rejected_trace_writes_{0};
 };
 
 // Lightweight UDS IPC client for CLI commands, Studio integration, and E2E tests.

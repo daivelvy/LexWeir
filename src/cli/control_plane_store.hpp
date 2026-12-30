@@ -2,6 +2,7 @@
 
 #include "core/secure_zero.hpp"
 #include "policy/agent_router.hpp"
+#include "policy/control_plane_protocol.hpp"
 
 #include <array>
 #include <cstdint>
@@ -122,6 +123,26 @@ struct AgentHostingBackupRecord {
 // Resolves default ~/.lexweir data directory.
 [[nodiscard]] std::string resolve_lexweir_data_dir();
 
+// Zero-plaintext defense-in-depth guard enforced before any cf_traffic_redacted /
+// cf_audit_meta write. Rejects PEM private keys, plaintext API keys/tokens
+// (sk-, sk-ant-, ghp_, AKIA, AIza, Bearer, cookies), forbidden raw-body keys,
+// and raw source code snippets.
+[[nodiscard]] bool validate_redacted_traffic_payload(std::string_view payload,
+                                                     std::string& reason_out);
+
+// Formats reverse-chronological RocksDB key `<reverse_ts_unix_ms>:<reverse_seq_u64>`
+// (20-digit zero-padded) so SeekToFirst() yields newest entries first.
+[[nodiscard]] std::string format_reverse_trace_key(std::int64_t timestamp_unix_ms,
+                                                   std::uint64_t seq);
+
+// Serializes / parses TrafficTraceSummary to/from compact redacted JSON.
+[[nodiscard]] std::string serialize_traffic_trace_summary_json(
+    const policy::TrafficTraceSummary& summary);
+[[nodiscard]] bool parse_traffic_trace_summary_json(
+    std::string_view raw_json,
+    policy::TrafficTraceSummary& summary_out,
+    std::string& error_out);
+
 // Single-writer RocksDB 4-ColumnFamily storage engine exclusively owned by L4 control plane.
 // - cf_config:           active policy snapshot, rev, AES-256-GCM credentials, Agent backups
 // - cf_audit_meta:       structured audit metadata (reserved for MVP 1.1)
@@ -206,6 +227,24 @@ class ControlPlaneStore {
   [[nodiscard]] bool get_redacted_traffic_summary(std::string_view key,
                                                   std::string& value_out,
                                                   std::string& error_out) const;
+
+  // MVP 1.1 structured redacted traffic & audit-meta write/query pipeline:
+  // - write_traffic_trace: enforces validate_redacted_traffic_payload fail_closed,
+  //   writes <reverse_ts_unix_ms>:<reverse_seq_u64> to cf_traffic_redacted (64 MiB FIFO)
+  //   and companion metadata-only JSON to cf_audit_meta in one WriteBatch.
+  // - query_traffic_list: supports agent, status category, hide_synthetic & after_seq cursor.
+  // - query_cost_and_quota_metrics: aggregates 24h/7d/30d x tier|agent|upstream metrics
+  //   with conserved 100.00% (10000 bps) ratios and 429 same-tier failover success rate.
+  [[nodiscard]] bool write_traffic_trace(const policy::TrafficTraceSummary& summary,
+                                         std::string& error_out);
+  [[nodiscard]] bool query_traffic_list(
+      const policy::TrafficListQueryRequest& req,
+      policy::TrafficListQueryResponse& resp_out,
+      std::string& error_out) const;
+  [[nodiscard]] bool query_cost_and_quota_metrics(
+      const policy::CostAndQuotaMetricsRequest& req,
+      policy::CostAndQuotaMetricsResponse& resp_out,
+      std::string& error_out) const;
 
   [[nodiscard]] bool put_cache_entry(std::string_view key,
                                      std::string_view value,

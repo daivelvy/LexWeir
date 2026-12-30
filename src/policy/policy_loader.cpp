@@ -283,8 +283,10 @@ FailoverSelectionResult RuntimeGatewayPolicy::select_upstream_with_failover(
       (route != nullptr) ? route->confidential_min_tier
                          : UpstreamTrustTier::kEnterpriseZdr;
 
-  const bool is_confidential = payload_contains_confidential_marker(request_body);
+  const ConfidentialRuleKind conf_kind = detect_confidential_rule_kind(request_body);
+  const bool is_confidential = (conf_kind != ConfidentialRuleKind::kNone);
   res.confidential_payload = is_confidential;
+  res.confidential_rule_kind = conf_kind;
   const bool enforce_confidential = is_confidential && !audit_only;
 
   auto is_cooling_down = [&](std::string_view id) noexcept -> bool {
@@ -376,6 +378,8 @@ FailoverSelectionResult RuntimeGatewayPolicy::select_upstream_with_failover(
       same_tier_peer != nullptr) {
     res.selected = same_tier_peer;
     res.failed_over = true;
+    res.same_tier_failover = true;
+    res.failover_from_upstream_id = primary->id;
     if (is_confidential && audit_only &&
         !trust_tier_meets_min(same_tier_peer->trust_tier, conf_min_tier)) {
       res.audit_logged_confidential = true;
@@ -421,6 +425,8 @@ FailoverSelectionResult RuntimeGatewayPolicy::select_upstream_with_failover(
         cross_peer != nullptr) {
       res.selected = cross_peer;
       res.failed_over = true;
+      res.same_tier_failover = false;
+      res.failover_from_upstream_id = primary->id;
       if (is_confidential && audit_only &&
           !trust_tier_meets_min(cross_peer->trust_tier, conf_min_tier)) {
         res.audit_logged_confidential = true;

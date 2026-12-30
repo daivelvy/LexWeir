@@ -26,6 +26,21 @@ enum class WireProto : std::uint8_t {
   kGeminiGenerate = 3,
 };
 
+[[nodiscard]] constexpr std::string_view wire_proto_label(
+    WireProto proto) noexcept {
+  switch (proto) {
+    case WireProto::kAnthropicMessages:
+      return "anthropic_messages";
+    case WireProto::kOpenAiChat:
+      return "openai_chat";
+    case WireProto::kOpenAiResponses:
+      return "openai_responses";
+    case WireProto::kGeminiGenerate:
+      return "gemini_generate";
+  }
+  return "openai_chat";
+}
+
 // Ordered 4-tier trust hierarchy (lower numeric rank = higher trust):
 //   Tier 0: local_private       (local/intranet private model, highest trust)
 //   Tier 1: enterprise_zdr      (enterprise Zero-Data-Retention API)
@@ -85,10 +100,59 @@ enum class UpstreamAuthMode : std::uint8_t {
   kNone = 2,
 };
 
+[[nodiscard]] constexpr std::string_view auth_mode_label(
+    UpstreamAuthMode mode) noexcept {
+  switch (mode) {
+    case UpstreamAuthMode::kPassthrough:
+      return "passthrough";
+    case UpstreamAuthMode::kReplace:
+      return "replace";
+    case UpstreamAuthMode::kNone:
+      return "none";
+  }
+  return "passthrough";
+}
+
 enum class UpstreamToolMode : std::uint8_t {
   kNative = 0,
   kXmlShim = 1,
 };
+
+[[nodiscard]] constexpr std::string_view tool_mode_label(
+    UpstreamToolMode mode) noexcept {
+  switch (mode) {
+    case UpstreamToolMode::kNative:
+      return "native";
+    case UpstreamToolMode::kXmlShim:
+      return "xml_shim";
+  }
+  return "native";
+}
+
+enum class ConfidentialRuleKind : std::uint8_t {
+  kNone = 0,
+  kConfidentialCommentTag = 1,
+  kPemPrivateKey = 2,
+  kEnvProd = 3,
+  kProtectedPath = 4,
+};
+
+[[nodiscard]] constexpr std::string_view confidential_rule_kind_label(
+    ConfidentialRuleKind kind) noexcept {
+  switch (kind) {
+    case ConfidentialRuleKind::kNone:
+      return "none";
+    case ConfidentialRuleKind::kConfidentialCommentTag:
+      return "confidential_comment";
+    case ConfidentialRuleKind::kPemPrivateKey:
+      return "pem_private_key";
+    case ConfidentialRuleKind::kEnvProd:
+      return "env_prod";
+    case ConfidentialRuleKind::kProtectedPath:
+      return "protected_path";
+  }
+  return "none";
+}
 
 struct UpstreamEndpointPolicy {
   std::string id;
@@ -121,6 +185,7 @@ struct RouteDecision {
   std::uint16_t reject_http_status{0};
   std::string_view reject_code{};
   bool audit_logged_confidential{false};
+  ConfidentialRuleKind confidential_rule_kind{ConfidentialRuleKind::kNone};
   AgentId agent{AgentId::kUnknown};
   WireProto ingress_proto{WireProto::kOpenAiChat};
   WireProto egress_proto{WireProto::kOpenAiChat};
@@ -154,6 +219,10 @@ struct RouteDecision {
 [[nodiscard]] bool is_loopback_request_allowed(
     std::string_view listen_host,
     std::span<const IncomingHeaderView> headers) noexcept;
+
+// Classifies which confidential fence rule matched the request payload, if any.
+[[nodiscard]] ConfidentialRuleKind detect_confidential_rule_kind(
+    std::string_view request_body) noexcept;
 
 // Detects comment-scoped @confidential tags or high-risk private key / production
 // env blocks that must never enter a non-ZDR web_session_sidecar upstream.

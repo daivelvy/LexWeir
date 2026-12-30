@@ -38,43 +38,179 @@ struct ScopedArrayScrub {
   ~ScopedArrayScrub() noexcept { core::secure_zero(arr.data(), arr.size()); }
 };
 
-[[nodiscard]] constexpr std::string_view wire_proto_label(
-    policy::WireProto proto) noexcept {
-  switch (proto) {
-    case policy::WireProto::kAnthropicMessages:
-      return "anthropic_messages";
-    case policy::WireProto::kOpenAiChat:
-      return "openai_chat";
-    case policy::WireProto::kOpenAiResponses:
-      return "openai_responses";
-    case policy::WireProto::kGeminiGenerate:
-      return "gemini_generate";
-  }
-  return "openai_chat";
+template <std::size_t N>
+[[nodiscard]] std::string fixed_array_to_string(
+    const std::array<char, N>& buf) {
+  const std::size_t len = ::strnlen(buf.data(), buf.size());
+  return std::string(buf.data(), len);
 }
 
-[[nodiscard]] constexpr std::string_view tool_mode_label(
-    policy::UpstreamToolMode mode) noexcept {
-  switch (mode) {
-    case policy::UpstreamToolMode::kNative:
-      return "native";
-    case policy::UpstreamToolMode::kXmlShim:
-      return "xml_shim";
+[[nodiscard]] policy::TrafficTraceSummary trace_event_to_summary(
+    const net::RedactedTraceEvent& ev) {
+  policy::TrafficTraceSummary s{};
+  s.seq = ev.seq;
+  s.timestamp_unix_ms = ev.timestamp_unix_ms;
+  s.policy_rev = ev.policy_rev;
+  s.allowed = ev.allowed;
+  s.reject_http_status = ev.reject_http_status;
+  s.reject_code = fixed_array_to_string(ev.reject_code);
+  s.audit_logged_confidential = ev.audit_logged_confidential;
+  s.agent = ev.agent;
+  s.ingress_proto = ev.ingress_proto;
+  s.egress_proto = ev.egress_proto;
+  s.tool_mode = ev.tool_mode;
+  s.effective_auth_mode = ev.effective_auth_mode;
+  s.strip_client_credentials = ev.strip_client_credentials;
+  s.stripped_subpath = fixed_array_to_string(ev.stripped_subpath);
+  s.forwarded_target = fixed_array_to_string(ev.forwarded_target);
+  s.upstream_id = fixed_array_to_string(ev.upstream_id);
+  s.trust_tier = ev.trust_tier;
+  s.failed_over = ev.failed_over;
+  s.same_tier_failover = ev.same_tier_failover;
+  s.failover_from_upstream = fixed_array_to_string(ev.failover_from_upstream);
+  s.blocked_cross_tier = ev.blocked_cross_tier;
+  s.http_status = ev.http_status;
+  s.model_in = fixed_array_to_string(ev.model_in);
+  s.model_out = fixed_array_to_string(ev.model_out);
+  s.effort_in = fixed_array_to_string(ev.effort_in);
+  s.effort_out = fixed_array_to_string(ev.effort_out);
+  if ((ev.stripped_headers_mask & net::kStrippedHeaderAuthorization) != 0u) {
+    s.stripped_headers.emplace_back("Authorization");
   }
-  return "native";
+  if ((ev.stripped_headers_mask & net::kStrippedHeaderXApiKey) != 0u) {
+    s.stripped_headers.emplace_back("x-api-key");
+  }
+  if ((ev.stripped_headers_mask & net::kStrippedHeaderXGoogApiKey) != 0u) {
+    s.stripped_headers.emplace_back("x-goog-api-key");
+  }
+  if ((ev.stripped_headers_mask & net::kStrippedHeaderAnthropicBeta) != 0u) {
+    s.stripped_headers.emplace_back("anthropic-beta");
+  }
+  if ((ev.stripped_headers_mask & net::kStrippedHeaderAnthropicVersion) != 0u) {
+    s.stripped_headers.emplace_back("anthropic-version");
+  }
+  s.confidential_rule_kind = ev.confidential_rule_kind;
+  s.synthetic_self_test = ev.synthetic_self_test;
+  s.gateway_overhead_us = ev.gateway_overhead_us;
+  s.ttft_ms = ev.ttft_ms;
+  s.total_ms = ev.total_ms;
+  s.prompt_tokens = ev.prompt_tokens;
+  s.completion_tokens = ev.completion_tokens;
+  s.reasoning_tokens = ev.reasoning_tokens;
+  s.cache_read_tokens = ev.cache_read_tokens;
+  s.total_tokens = ev.total_tokens;
+  s.system_bytes = ev.system_bytes;
+  s.tools_bytes = ev.tools_bytes;
+  s.history_bytes = ev.history_bytes;
+  s.current_turn_bytes = ev.current_turn_bytes;
+  s.shimmed_tool_calls = ev.shimmed_tool_calls;
+  return s;
 }
 
-[[nodiscard]] constexpr std::string_view auth_mode_label(
-    policy::UpstreamAuthMode mode) noexcept {
-  switch (mode) {
-    case policy::UpstreamAuthMode::kPassthrough:
-      return "passthrough";
-    case policy::UpstreamAuthMode::kReplace:
-      return "replace";
-    case policy::UpstreamAuthMode::kNone:
-      return "none";
+void append_bps_as_pct_decimal(std::string& out, std::uint32_t bps) {
+  char buf[24]{};
+  std::snprintf(buf, sizeof(buf), "%u.%02u", bps / 100u, bps % 100u);
+  out.append(buf);
+}
+
+void append_prompt_composition_json(
+    std::string& out,
+    const policy::PromptCompositionBreakdown& c) {
+  out.append("{\"system_bytes\":");
+  out.append(std::to_string(c.system_bytes));
+  out.append(",\"tools_bytes\":");
+  out.append(std::to_string(c.tools_bytes));
+  out.append(",\"history_bytes\":");
+  out.append(std::to_string(c.history_bytes));
+  out.append(",\"current_turn_bytes\":");
+  out.append(std::to_string(c.current_turn_bytes));
+  out.append(",\"system_tokens\":");
+  out.append(std::to_string(c.system_tokens));
+  out.append(",\"tools_tokens\":");
+  out.append(std::to_string(c.tools_tokens));
+  out.append(",\"history_tokens\":");
+  out.append(std::to_string(c.history_tokens));
+  out.append(",\"current_turn_tokens\":");
+  out.append(std::to_string(c.current_turn_tokens));
+  out.append(",\"system_pct_bps\":");
+  out.append(std::to_string(c.system_pct_bps));
+  out.append(",\"tools_pct_bps\":");
+  out.append(std::to_string(c.tools_pct_bps));
+  out.append(",\"history_pct_bps\":");
+  out.append(std::to_string(c.history_pct_bps));
+  out.append(",\"current_turn_pct_bps\":");
+  out.append(std::to_string(c.current_turn_pct_bps));
+  out.append(",\"system_pct\":");
+  append_bps_as_pct_decimal(out, c.system_pct_bps);
+  out.append(",\"tools_pct\":");
+  append_bps_as_pct_decimal(out, c.tools_pct_bps);
+  out.append(",\"history_pct\":");
+  append_bps_as_pct_decimal(out, c.history_pct_bps);
+  out.append(",\"current_turn_pct\":");
+  append_bps_as_pct_decimal(out, c.current_turn_pct_bps);
+  out.push_back('}');
+}
+
+[[nodiscard]] bool parse_traffic_status_filter_str(
+    std::string_view sv,
+    policy::TrafficStatusFilter& out) noexcept {
+  if (sv.empty() || sv == "all") {
+    out = policy::TrafficStatusFilter::kAll;
+    return true;
   }
-  return "passthrough";
+  if (sv == "blocked") {
+    out = policy::TrafficStatusFilter::kBlocked;
+    return true;
+  }
+  if (sv == "failover_429" || sv == "failover" || sv == "429") {
+    out = policy::TrafficStatusFilter::kFailover429;
+    return true;
+  }
+  if (sv == "confidential") {
+    out = policy::TrafficStatusFilter::kConfidential;
+    return true;
+  }
+  if (sv == "slow") {
+    out = policy::TrafficStatusFilter::kSlow;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool parse_metrics_window_str(
+    std::string_view sv,
+    policy::MetricsTimeWindow& out) noexcept {
+  if (sv.empty() || sv == "24h") {
+    out = policy::MetricsTimeWindow::kLast24Hours;
+    return true;
+  }
+  if (sv == "7d") {
+    out = policy::MetricsTimeWindow::kLast7Days;
+    return true;
+  }
+  if (sv == "30d") {
+    out = policy::MetricsTimeWindow::kLast30Days;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool parse_metrics_group_by_str(
+    std::string_view sv,
+    policy::MetricsGroupBy& out) noexcept {
+  if (sv.empty() || sv == "tier") {
+    out = policy::MetricsGroupBy::kTier;
+    return true;
+  }
+  if (sv == "agent") {
+    out = policy::MetricsGroupBy::kAgent;
+    return true;
+  }
+  if (sv == "upstream") {
+    out = policy::MetricsGroupBy::kUpstream;
+    return true;
+  }
+  return false;
 }
 
 [[nodiscard]] constexpr std::string_view route_agent_label(
@@ -743,6 +879,10 @@ bool ControlPlaneIpcServer::start(const ControlPlaneEndpointConfig& config,
   stop_requested_.store(false, std::memory_order_release);
   listen_fd_.store(fd, std::memory_order_release);
   running_.store(true, std::memory_order_release);
+  if (gateway_server_ != nullptr) {
+    gateway_server_->set_trace_emission_enabled(true);
+    trace_writer_thread_ = std::thread([this]() { trace_writer_loop(); });
+  }
   workers_.clear();
   workers_.reserve(kIpcWorkerCount);
   for (std::size_t i = 0; i < kIpcWorkerCount; ++i) {
@@ -754,6 +894,7 @@ bool ControlPlaneIpcServer::start(const ControlPlaneEndpointConfig& config,
 
 void ControlPlaneIpcServer::stop() noexcept {
   stop_requested_.store(true, std::memory_order_release);
+  trace_stop_cv_.notify_all();
   const int fd = listen_fd_.load(std::memory_order_acquire);
   if (fd >= 0) {
     (void)::shutdown(fd, SHUT_RDWR);
@@ -779,6 +920,13 @@ void ControlPlaneIpcServer::stop() noexcept {
     }
   }
   workers_.clear();
+  if (trace_writer_thread_.joinable()) {
+    trace_writer_thread_.join();
+  }
+  if (gateway_server_ != nullptr) {
+    gateway_server_->set_trace_emission_enabled(false);
+    drain_gateway_traces();
+  }
   const int fd_close = listen_fd_.exchange(-1, std::memory_order_acq_rel);
   if (fd_close >= 0) {
     (void)::close(fd_close);
@@ -894,6 +1042,40 @@ void ControlPlaneIpcServer::worker_loop() noexcept {
     }
     (void)::close(client_fd);
   }
+}
+
+void ControlPlaneIpcServer::flush_pending_traces() {
+  drain_gateway_traces();
+}
+
+void ControlPlaneIpcServer::drain_gateway_traces() noexcept {
+  if (gateway_server_ == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> drain_lock(trace_drain_mu_);
+  net::RedactedTraceEvent ev{};
+  while (gateway_server_->pop_trace_event(ev)) {
+    try {
+      const policy::TrafficTraceSummary summary = trace_event_to_summary(ev);
+      std::string err;
+      if (!store_.write_traffic_trace(summary, err)) {
+        rejected_trace_writes_.fetch_add(1, std::memory_order_relaxed);
+      }
+    } catch (...) {
+      rejected_trace_writes_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+}
+
+void ControlPlaneIpcServer::trace_writer_loop() noexcept {
+  while (!stop_requested_.load(std::memory_order_acquire)) {
+    drain_gateway_traces();
+    std::unique_lock<std::mutex> lk(trace_cv_mu_);
+    trace_stop_cv_.wait_for(lk, std::chrono::milliseconds(15), [this]() {
+      return stop_requested_.load(std::memory_order_acquire);
+    });
+  }
+  drain_gateway_traces();
 }
 
 void ControlPlaneIpcServer::handle_client_fd(int client_fd) noexcept {
@@ -1027,6 +1209,80 @@ std::string ControlPlaneIpcServer::dispatch_json_request(std::string_view raw_js
     return handle_list_field_permissions();
   }
 
+  if (op_sv == "query_traffic_list") {
+    policy::TrafficListQueryRequest qreq{};
+    std::string_view agent_sv;
+    if (obj["agent"].get_string().get(agent_sv) == simdjson::SUCCESS ||
+        obj["agent_filter"].get_string().get(agent_sv) == simdjson::SUCCESS) {
+      if (!agent_sv.empty() && agent_sv != "all") {
+        if (agent_sv == "openai_generic" || agent_sv == "default") {
+          qreq.agent_filter = policy::AgentId::kOpenAiGeneric;
+        } else {
+          qreq.agent_filter = parse_agent_name(agent_sv);
+          if (qreq.agent_filter == policy::AgentId::kUnknown) {
+            return make_error_response(
+                policy::ControlPlaneErrorCode::kInvalidRequest,
+                "invalid agent filter in query_traffic_list",
+                current_rev);
+          }
+        }
+      }
+    }
+    std::string_view status_sv;
+    if (obj["status_filter"].get_string().get(status_sv) == simdjson::SUCCESS ||
+        obj["status"].get_string().get(status_sv) == simdjson::SUCCESS) {
+      if (!parse_traffic_status_filter_str(status_sv, qreq.status_filter)) {
+        return make_error_response(
+            policy::ControlPlaneErrorCode::kInvalidRequest,
+            "invalid status_filter (expected all|blocked|failover_429|confidential|slow)",
+            current_rev);
+      }
+    }
+    (void)obj["hide_synthetic"].get_bool().get(qreq.hide_synthetic);
+    (void)obj["after_seq"].get_uint64().get(qreq.after_seq);
+    std::uint64_t limit_u64 = 50;
+    if (obj["limit"].get_uint64().get(limit_u64) == simdjson::SUCCESS) {
+      qreq.limit = static_cast<std::uint32_t>(
+          std::clamp<std::uint64_t>(limit_u64, 1, 500));
+    }
+    std::uint64_t slow_ms = 3000;
+    if (obj["slow_threshold_ms"].get_uint64().get(slow_ms) == simdjson::SUCCESS &&
+        slow_ms > 0) {
+      qreq.slow_threshold_ms = slow_ms;
+    }
+    return handle_query_traffic_list(qreq);
+  }
+
+  if (op_sv == "query_cost_and_quota_metrics") {
+    policy::CostAndQuotaMetricsRequest mreq{};
+    std::string_view win_sv;
+    if (obj["window"].get_string().get(win_sv) == simdjson::SUCCESS) {
+      if (!parse_metrics_window_str(win_sv, mreq.window)) {
+        return make_error_response(
+            policy::ControlPlaneErrorCode::kInvalidRequest,
+            "invalid window (expected 24h|7d|30d)",
+            current_rev);
+      }
+    }
+    std::string_view grp_sv;
+    if (obj["group_by"].get_string().get(grp_sv) == simdjson::SUCCESS) {
+      if (!parse_metrics_group_by_str(grp_sv, mreq.group_by)) {
+        return make_error_response(
+            policy::ControlPlaneErrorCode::kInvalidRequest,
+            "invalid group_by (expected tier|agent|upstream)",
+            current_rev);
+      }
+    }
+    (void)obj["hide_synthetic"].get_bool().get(mreq.hide_synthetic);
+    std::int64_t now_override = 0;
+    if (obj["now_unix_ms_override"].get_int64().get(now_override) ==
+            simdjson::SUCCESS &&
+        now_override > 0) {
+      mreq.now_unix_ms_override = now_override;
+    }
+    return handle_query_cost_and_quota_metrics(mreq);
+  }
+
   if (op_sv == "put_credential") {
     std::string_view id_sv;
     std::string_view kind_sv;
@@ -1127,6 +1383,12 @@ std::string ControlPlaneIpcServer::handle_status_query(
   out.append(std::to_string(m.policy_audited_requests));
   out.append(",\"kill_switch_rejected_requests\":");
   out.append(std::to_string(m.kill_switch_rejected_requests));
+  out.append(",\"supported_capabilities_mask\":");
+  out.append(std::to_string(policy::kAllMvp11CapabilitiesMask));
+  out.append(",\"gateway_overhead_p99_us\":");
+  out.append(std::to_string(m.gateway_overhead_p99_us));
+  out.append(",\"dropped_trace_count\":");
+  out.append(std::to_string(m.dropped_trace_count));
 
   out.append(",\"upstreams\":[");
   if (include_upstreams && snap != nullptr) {
@@ -1156,13 +1418,13 @@ std::string ControlPlaneIpcServer::handle_status_query(
       out.append(",\"plugin\":");
       json_append_escaped(out, up.managed_plugin);
       out.append(",\"protocol\":");
-      json_append_escaped(out, wire_proto_label(up.protocol));
+      json_append_escaped(out, policy::wire_proto_label(up.protocol));
       out.append(",\"tool_mode\":");
-      json_append_escaped(out, tool_mode_label(up.tool_mode));
+      json_append_escaped(out, policy::tool_mode_label(up.tool_mode));
       out.append(",\"trust_tier\":");
       json_append_escaped(out, policy::trust_tier_label(up.trust_tier));
       out.append(",\"auth_mode\":");
-      json_append_escaped(out, auth_mode_label(up.auth_mode));
+      json_append_escaped(out, policy::auth_mode_label(up.auth_mode));
       out.append(",\"weight\":");
       out.append(std::to_string(up.weight));
       out.append(",\"cooldown_sec\":");
@@ -1546,6 +1808,203 @@ std::string ControlPlaneIpcServer::handle_list_field_permissions() {
   out.append(",\"field_permissions\":");
   append_field_permissions_json(out, build_personal_field_permissions());
   out.push_back('}');
+  return out;
+}
+
+std::string ControlPlaneIpcServer::handle_query_traffic_list(
+    const policy::TrafficListQueryRequest& req) {
+  drain_gateway_traces();
+  const std::uint64_t active_rev = policy_mgr_.rev();
+  const std::uint64_t dropped =
+      (gateway_server_ != nullptr) ? gateway_server_->dropped_trace_count() : 0ULL;
+
+  policy::TrafficListQueryResponse resp{};
+  std::string err;
+  if (!store_.query_traffic_list(req, resp, err)) {
+    return make_error_response(
+        resp.error_code == policy::ControlPlaneErrorCode::kOk
+            ? policy::ControlPlaneErrorCode::kInternalError
+            : resp.error_code,
+        err,
+        active_rev);
+  }
+
+  std::string out;
+  out.reserve(512 + resp.items.size() * 640);
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":true,\"error_code\":\"ok\",\"error_message\":\"\"");
+  out.append(",\"active_rev\":");
+  out.append(std::to_string(active_rev));
+  out.append(",\"total_matched\":");
+  out.append(std::to_string(resp.total_matched));
+  out.append(",\"next_after_seq\":");
+  out.append(std::to_string(resp.next_after_seq));
+  out.append(",\"has_more\":");
+  out.append(resp.has_more ? "true" : "false");
+  out.append(",\"dropped_trace_count\":");
+  out.append(std::to_string(dropped));
+  out.append(",\"items\":[");
+  for (std::size_t i = 0; i < resp.items.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    out.append(serialize_traffic_trace_summary_json(resp.items[i]));
+  }
+  out.append("]}");
+  return out;
+}
+
+std::string ControlPlaneIpcServer::handle_query_cost_and_quota_metrics(
+    const policy::CostAndQuotaMetricsRequest& req) {
+  drain_gateway_traces();
+  const std::uint64_t active_rev = policy_mgr_.rev();
+
+  policy::CostAndQuotaMetricsResponse resp{};
+  std::string err;
+  if (!store_.query_cost_and_quota_metrics(req, resp, err)) {
+    return make_error_response(
+        resp.error_code == policy::ControlPlaneErrorCode::kOk
+            ? policy::ControlPlaneErrorCode::kInternalError
+            : resp.error_code,
+        err,
+        active_rev);
+  }
+  if (resp.gateway_overhead_p99_us == 0 && gateway_server_ != nullptr) {
+    resp.gateway_overhead_p99_us = gateway_server_->gateway_overhead_p99_us();
+  }
+
+  std::string out;
+  out.reserve(2048);
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":true,\"error_code\":\"ok\",\"error_message\":\"\"");
+  out.append(",\"active_rev\":");
+  out.append(std::to_string(active_rev));
+  out.append(",\"window\":");
+  json_append_escaped(out, policy::metrics_time_window_label(resp.window));
+  out.append(",\"group_by\":");
+  json_append_escaped(out, policy::metrics_group_by_label(resp.group_by));
+  out.append(",\"total_requests\":");
+  out.append(std::to_string(resp.total_requests));
+  out.append(",\"blocked_requests\":");
+  out.append(std::to_string(resp.blocked_requests));
+  out.append(",\"confidential_requests\":");
+  out.append(std::to_string(resp.confidential_requests));
+  out.append(",\"upstream_429_count\":");
+  out.append(std::to_string(resp.upstream_429_count));
+  out.append(",\"same_tier_failover_attempts\":");
+  out.append(std::to_string(resp.same_tier_failover_attempts));
+  out.append(",\"same_tier_failover_successes\":");
+  out.append(std::to_string(resp.same_tier_failover_successes));
+  out.append(",\"same_tier_failover_success_rate_bps\":");
+  out.append(std::to_string(resp.same_tier_failover_success_rate_bps));
+  out.append(",\"same_tier_failover_success_rate_pct\":");
+  append_bps_as_pct_decimal(out, resp.same_tier_failover_success_rate_bps);
+  out.append(",\"total_prompt_tokens\":");
+  out.append(std::to_string(resp.total_prompt_tokens));
+  out.append(",\"total_completion_tokens\":");
+  out.append(std::to_string(resp.total_completion_tokens));
+  out.append(",\"total_reasoning_tokens\":");
+  out.append(std::to_string(resp.total_reasoning_tokens));
+  out.append(",\"total_cache_read_tokens\":");
+  out.append(std::to_string(resp.total_cache_read_tokens));
+  out.append(",\"total_tokens\":");
+  out.append(std::to_string(resp.total_tokens));
+  out.append(",\"gateway_overhead_p99_us\":");
+  out.append(std::to_string(resp.gateway_overhead_p99_us));
+  out.append(",\"overall_composition\":");
+  append_prompt_composition_json(out, resp.overall_composition);
+
+  out.append(",\"tier_distribution\":[");
+  for (std::size_t i = 0; i < resp.tier_distribution.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    const auto& td = resp.tier_distribution[i];
+    out.append("{\"trust_tier\":");
+    json_append_escaped(out, policy::trust_tier_label(td.trust_tier));
+    out.append(",\"request_count\":");
+    out.append(std::to_string(td.request_count));
+    out.append(",\"prompt_tokens\":");
+    out.append(std::to_string(td.prompt_tokens));
+    out.append(",\"completion_tokens\":");
+    out.append(std::to_string(td.completion_tokens));
+    out.append(",\"reasoning_tokens\":");
+    out.append(std::to_string(td.reasoning_tokens));
+    out.append(",\"cache_read_tokens\":");
+    out.append(std::to_string(td.cache_read_tokens));
+    out.append(",\"total_tokens\":");
+    out.append(std::to_string(td.total_tokens));
+    out.append(",\"token_share_bps\":");
+    out.append(std::to_string(td.token_share_bps));
+    out.append(",\"token_share_pct\":");
+    append_bps_as_pct_decimal(out, td.token_share_bps);
+    out.push_back('}');
+  }
+  out.push_back(']');
+
+  out.append(",\"agent_breakdowns\":[");
+  for (std::size_t i = 0; i < resp.agent_breakdowns.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    const auto& ab = resp.agent_breakdowns[i];
+    out.append("{\"agent\":");
+    json_append_escaped(out, policy::agent_id_label(ab.agent));
+    out.append(",\"request_count\":");
+    out.append(std::to_string(ab.request_count));
+    out.append(",\"prompt_tokens\":");
+    out.append(std::to_string(ab.prompt_tokens));
+    out.append(",\"completion_tokens\":");
+    out.append(std::to_string(ab.completion_tokens));
+    out.append(",\"reasoning_tokens\":");
+    out.append(std::to_string(ab.reasoning_tokens));
+    out.append(",\"total_tokens\":");
+    out.append(std::to_string(ab.total_tokens));
+    out.append(",\"composition\":");
+    append_prompt_composition_json(out, ab.composition);
+    out.push_back('}');
+  }
+  out.push_back(']');
+
+  out.append(",\"groups\":[");
+  for (std::size_t i = 0; i < resp.groups.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    const auto& g = resp.groups[i];
+    out.append("{\"group_key\":");
+    json_append_escaped(out, g.group_key);
+    out.append(",\"request_count\":");
+    out.append(std::to_string(g.request_count));
+    out.append(",\"blocked_count\":");
+    out.append(std::to_string(g.blocked_count));
+    out.append(",\"upstream_429_count\":");
+    out.append(std::to_string(g.upstream_429_count));
+    out.append(",\"failover_attempts\":");
+    out.append(std::to_string(g.failover_attempts));
+    out.append(",\"failover_successes\":");
+    out.append(std::to_string(g.failover_successes));
+    out.append(",\"prompt_tokens\":");
+    out.append(std::to_string(g.prompt_tokens));
+    out.append(",\"completion_tokens\":");
+    out.append(std::to_string(g.completion_tokens));
+    out.append(",\"reasoning_tokens\":");
+    out.append(std::to_string(g.reasoning_tokens));
+    out.append(",\"cache_read_tokens\":");
+    out.append(std::to_string(g.cache_read_tokens));
+    out.append(",\"total_tokens\":");
+    out.append(std::to_string(g.total_tokens));
+    out.append(",\"token_share_bps\":");
+    out.append(std::to_string(g.token_share_bps));
+    out.append(",\"token_share_pct\":");
+    append_bps_as_pct_decimal(out, g.token_share_bps);
+    out.append(",\"composition\":");
+    append_prompt_composition_json(out, g.composition);
+    out.push_back('}');
+  }
+  out.append("]}");
   return out;
 }
 

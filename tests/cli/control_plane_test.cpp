@@ -1467,6 +1467,725 @@ TEST(ControlPlaneRocksDbAndIpc,
   ipc.stop();
 }
 
+TEST(ControlPlaneRocksDbAndIpc,
+     RedactedTrafficGuardRejectsPlaintextSecretsAndRawSourceFailClosed) {
+  TempDirGuard tmp("redact_guard");
+  const auto opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  // 1. Raw cf_traffic_redacted writes MUST reject PEM, sk-ant-, sk-, ghp_, AKIA,
+  //    cookies, forbidden prompt JSON fields, and raw source code.
+  const std::vector<std::string> hostile_payloads = {
+      "{\"note\":\"-----BEGIN PRIVATE KEY-----\\nMIIE...\\n-----END PRIVATE KEY-----\"}",
+      "{\"note\":\"-----BEGIN RSA PRIVATE KEY-----\\nMIIE...\\n-----END RSA PRIVATE KEY-----\"}",
+      "{\"note\":\"sk-ant-api03-CANARYSECRET9988776655\"}",
+      "{\"note\":\"sk-live-CANARYOPENAI1234567890\"}",
+      "{\"note\":\"ghp_CANARYGITHUB1234567890\"}",
+      "{\"note\":\"AKIAIOSFODNN7EXAMPLE\"}",
+      "{\"note\":\"__Secure-1PSID=g.a000CANARYCOOKIE\"}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"my secret prompt\"}]}",
+      "{\"note\":\"#include <iostream>\\nint main() { return 0; }\"}",
+  };
+
+  for (std::size_t i = 0; i < hostile_payloads.size(); ++i) {
+    std::string reject_err;
+    EXPECT_FALSE(store.put_redacted_traffic_summary(
+        "bad:" + std::to_string(i), hostile_payloads[i], reject_err))
+        << "Expected redaction guard rejection for payload #" << i;
+    EXPECT_TRUE(reject_err.find("redaction_violation") != std::string::npos)
+        << reject_err;
+  }
+
+  // 2. Structured write_traffic_trace MUST also fail closed if any field carries sk-ant- or PEM.
+  {
+    lexweir::policy::TrafficTraceSummary poisoned{};
+    poisoned.seq = 1;
+    poisoned.timestamp_unix_ms = 1767000001000LL;
+    poisoned.agent = lexweir::policy::AgentId::kClaudeCode;
+    poisoned.model_in = "sk-ant-api03-POISONEDMODEL9999";
+    std::string reject_err;
+    EXPECT_FALSE(store.write_traffic_trace(poisoned, reject_err));
+    EXPECT_TRUE(reject_err.find("redaction_violation") != std::string::npos)
+        << reject_err;
+  }
+  {
+    lexweir::policy::TrafficTraceSummary poisoned_pem{};
+    poisoned_pem.seq = 2;
+    poisoned_pem.timestamp_unix_ms = 1767000002000LL;
+    poisoned_pem.agent = lexweir::policy::AgentId::kZCode;
+    poisoned_pem.reject_code = "-----BEGIN PRIVATE KEY-----";
+    std::string reject_err;
+    EXPECT_FALSE(store.write_traffic_trace(poisoned_pem, reject_err));
+    EXPECT_TRUE(reject_err.find("redaction_violation") != std::string::npos)
+        << reject_err;
+  }
+
+  // 3. Legitimate model name containing "sk-" inside a word (e.g. "deepseek-chat") MUST pass!
+  {
+    lexweir::policy::TrafficTraceSummary clean{};
+    clean.seq = 3;
+    clean.timestamp_unix_ms = 1767000003000LL;
+    clean.agent = lexweir::policy::AgentId::kZCode;
+    clean.upstream_id = "corp_zdr_a";
+    clean.trust_tier = lexweir::policy::UpstreamTrustTier::kEnterpriseZdr;
+    clean.model_in = "deepseek-chat";
+    clean.model_out = "deepseek-chat";
+    clean.stripped_headers = {"Authorization"};
+    clean.http_status = 200;
+    clean.gateway_overhead_us = 142;
+    ASSERT_TRUE(store.write_traffic_trace(clean, err)) << err;
+  }
+
+  // Verify only the single clean trace exists and ZERO hostile canaries touched disk.
+  lexweir::policy::TrafficListQueryRequest qreq{};
+  lexweir::policy::TrafficListQueryResponse qresp{};
+  ASSERT_TRUE(store.query_traffic_list(qreq, qresp, err)) << err;
+  ASSERT_EQ(qresp.items.size(), 1u);
+  EXPECT_EQ(qresp.items[0].seq, 3u);
+  EXPECT_EQ(qresp.items[0].model_in, "deepseek-chat");
+
+  store.close();
+  for (const auto& entry : fs::recursive_directory_iterator(opts.db_dir)) {
+    if (!entry.is_regular_file()) {
+      continue;
+    }
+    const std::string raw = read_file_bytes(entry.path());
+    EXPECT_TRUE(raw.find("CANARYSECRET9988776655") == std::string::npos);
+    EXPECT_TRUE(raw.find("POISONEDMODEL9999") == std::string::npos);
+    EXPECT_TRUE(raw.find("AKIAIOSFODNN7EXAMPLE") == std::string::npos);
+    EXPECT_TRUE(raw.find("BEGIN PRIVATE KEY") == std::string::npos);
+  }
+}
+
+TEST(ControlPlaneRocksDbAndIpc,
+     QueryTrafficListAndCostMetricsFiltersPaginationAndConservedRatios) {
+  TempDirGuard tmp("obs_queries");
+  const auto opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  const std::string yaml = sample_policy_yaml(4982, 4983);
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(yaml, 4);
+  ASSERT_TRUE(parsed.ok);
+  lexweir::policy::RcuGatewayPolicyManager policy_mgr(parsed.policy);
+
+  lexweir::cli::ControlPlaneIpcServer ipc(store, policy_mgr);
+  lexweir::cli::ControlPlaneEndpointConfig ep;
+  ep.endpoint_path = (tmp.path / "ctl.sock").string();
+  ASSERT_TRUE(ipc.start(ep, err)) << err;
+
+  lexweir::cli::ControlPlaneIpcClient client(ipc.endpoint_path(), ipc.session_token());
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  std::string resp;
+
+  // 1. status_query exposes MVP 1.1 capability negotiation bitmask & P99 overhead field.
+  ASSERT_TRUE(client.send_json("{\"op\":\"status_query\"}", resp, err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_EQ(doc["supported_capabilities_mask"].get_uint64().value(),
+            lexweir::policy::kAllMvp11CapabilitiesMask);
+  EXPECT_EQ(doc["gateway_overhead_p99_us"].get_uint64().value(), 0u);
+  EXPECT_EQ(doc["dropped_trace_count"].get_uint64().value(), 0u);
+
+  // 2. Empty cf_traffic_redacted returns empty list & zero counts cleanly.
+  ASSERT_TRUE(client.send_json("{\"op\":\"query_traffic_list\"}", resp, err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_TRUE(doc["ok"].get_bool().value());
+  EXPECT_EQ(doc["total_matched"].get_uint64().value(), 0u);
+  EXPECT_EQ(doc["items"].get_array().value().size(), 0u);
+  EXPECT_FALSE(doc["has_more"].get_bool().value());
+
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"query_cost_and_quota_metrics\",\"window\":\"24h\",\"group_by\":\"tier\"}",
+      resp,
+      err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_TRUE(doc["ok"].get_bool().value());
+  EXPECT_EQ(doc["total_requests"].get_uint64().value(), 0u);
+  EXPECT_EQ(doc["total_tokens"].get_uint64().value(), 0u);
+  EXPECT_EQ(doc["tier_distribution"].get_array().value().size(), 4u);
+
+  // 3. Populate traces across 4 tiers, 3 agents, blocked/429/failover/slow/synthetic,
+  //    and 24h / 7d / 30d time windows.
+  const std::int64_t kNowMs = 1767200000000LL;
+  const std::int64_t kHourMs = 3600LL * 1000LL;
+  const std::int64_t kDayMs = 24LL * kHourMs;
+
+  auto write_trace = [&](lexweir::policy::TrafficTraceSummary s) {
+    ASSERT_TRUE(store.write_traffic_trace(s, err)) << err;
+    // Verify companion cf_audit_meta entry was written in the same batch.
+    std::string audit_val;
+    ASSERT_TRUE(store.get_audit_meta_entry(
+        lexweir::cli::format_reverse_trace_key(s.timestamp_unix_ms, s.seq),
+        audit_val,
+        err));
+    EXPECT_TRUE(audit_val.find("\"seq\":" + std::to_string(s.seq)) !=
+                std::string::npos);
+  };
+
+  // Trace 1 (20 days ago -> 30d only): local_private / codex
+  {
+    lexweir::policy::TrafficTraceSummary s{};
+    s.seq = 1;
+    s.timestamp_unix_ms = kNowMs - 20 * kDayMs;
+    s.policy_rev = 4;
+    s.agent = lexweir::policy::AgentId::kCodexCli;
+    s.ingress_proto = lexweir::policy::WireProto::kOpenAiResponses;
+    s.egress_proto = lexweir::policy::WireProto::kOpenAiResponses;
+    s.upstream_id = "local_vllm";
+    s.trust_tier = lexweir::policy::UpstreamTrustTier::kLocalPrivate;
+    s.http_status = 200;
+    s.gateway_overhead_us = 95;
+    s.ttft_ms = 120;
+    s.total_ms = 600;
+    s.prompt_tokens = 300;
+    s.completion_tokens = 100;
+    s.total_tokens = 400;
+    s.system_bytes = 100;
+    s.tools_bytes = 100;
+    s.history_bytes = 100;
+    s.current_turn_bytes = 0;
+    write_trace(s);
+  }
+
+  // Trace 2 (3 days ago -> 7d & 30d, excluded from 24h): personal_paid / claude
+  {
+    lexweir::policy::TrafficTraceSummary s{};
+    s.seq = 2;
+    s.timestamp_unix_ms = kNowMs - 3 * kDayMs;
+    s.policy_rev = 4;
+    s.agent = lexweir::policy::AgentId::kClaudeCode;
+    s.ingress_proto = lexweir::policy::WireProto::kAnthropicMessages;
+    s.egress_proto = lexweir::policy::WireProto::kAnthropicMessages;
+    s.upstream_id = "paid_api";
+    s.trust_tier = lexweir::policy::UpstreamTrustTier::kPersonalPaid;
+    s.http_status = 200;
+    s.gateway_overhead_us = 180;
+    s.ttft_ms = 250;
+    s.total_ms = 4200;  // Slow request
+    s.prompt_tokens = 600;
+    s.completion_tokens = 200;
+    s.total_tokens = 800;
+    s.system_bytes = 400;
+    s.tools_bytes = 300;
+    s.history_bytes = 200;
+    s.current_turn_bytes = 100;
+    write_trace(s);
+  }
+
+  // Trace 3 (2h ago): zcode -> enterprise_zdr primary returned 429
+  {
+    lexweir::policy::TrafficTraceSummary s{};
+    s.seq = 3;
+    s.timestamp_unix_ms = kNowMs - 2 * kHourMs;
+    s.policy_rev = 4;
+    s.agent = lexweir::policy::AgentId::kZCode;
+    s.upstream_id = "corp_zdr_a";
+    s.trust_tier = lexweir::policy::UpstreamTrustTier::kEnterpriseZdr;
+    s.http_status = 429;
+    s.gateway_overhead_us = 110;
+    s.ttft_ms = 40;
+    s.total_ms = 50;
+    write_trace(s);
+  }
+
+  // Trace 4 (90m ago): zcode same-tier 429 failover SUCCESS (corp_zdr_a -> corp_zdr_b)
+  {
+    lexweir::policy::TrafficTraceSummary s{};
+    s.seq = 4;
+    s.timestamp_unix_ms = kNowMs - 90 * 60 * 1000LL;
+    s.policy_rev = 4;
+    s.agent = lexweir::policy::AgentId::kZCode;
+    s.ingress_proto = lexweir::policy::WireProto::kOpenAiChat;
+    s.egress_proto = lexweir::policy::WireProto::kOpenAiChat;
+    s.tool_mode = lexweir::policy::UpstreamToolMode::kNative;
+    s.effective_auth_mode = lexweir::policy::UpstreamAuthMode::kPassthrough;
+    s.stripped_subpath = "/v1/chat/completions";
+    s.forwarded_target = "/v1/chat/completions";
+    s.upstream_id = "corp_zdr_b";
+    s.trust_tier = lexweir::policy::UpstreamTrustTier::kEnterpriseZdr;
+    s.failed_over = true;
+    s.same_tier_failover = true;
+    s.failover_from_upstream = "corp_zdr_a";
+    s.http_status = 200;
+    s.model_in = "gpt-4o";
+    s.model_out = "corp-zdr-model";
+    s.effort_in = "xhigh";
+    s.effort_out = "high";
+    s.gateway_overhead_us = 215;
+    s.ttft_ms = 310;
+    s.total_ms = 1100;
+    s.prompt_tokens = 1000;
+    s.completion_tokens = 500;
+    s.reasoning_tokens = 120;
+    s.cache_read_tokens = 250;
+    s.total_tokens = 1500;
+    // Equal 3-way split (1:1:1:0) stress-tests exact 100.00% conservation!
+    s.system_bytes = 333;
+    s.tools_bytes = 333;
+    s.history_bytes = 333;
+    s.current_turn_bytes = 0;
+    write_trace(s);
+  }
+
+  // Trace 5 (60m ago): zcode same-tier 429 failover FAILED (502) -> 1/2 = 50.00% takeover rate
+  {
+    lexweir::policy::TrafficTraceSummary s{};
+    s.seq = 5;
+    s.timestamp_unix_ms = kNowMs - 60 * 60 * 1000LL;
+    s.policy_rev = 4;
+    s.agent = lexweir::policy::AgentId::kZCode;
+    s.upstream_id = "corp_zdr_b";
+    s.trust_tier = lexweir::policy::UpstreamTrustTier::kEnterpriseZdr;
+    s.failed_over = true;
+    s.same_tier_failover = true;
+    s.failover_from_upstream = "corp_zdr_a";
+    s.http_status = 502;
+    s.gateway_overhead_us = 130;
+    write_trace(s);
+  }
+
+  // Trace 6 (30m ago): claude -> web_session_sidecar blocked confidential (PEM)
+  {
+    lexweir::policy::TrafficTraceSummary s{};
+    s.seq = 6;
+    s.timestamp_unix_ms = kNowMs - 30 * 60 * 1000LL;
+    s.policy_rev = 4;
+    s.allowed = false;
+    s.reject_http_status = 400;
+    s.reject_code = "confidential_blocked_on_web_sidecar";
+    s.agent = lexweir::policy::AgentId::kClaudeCode;
+    s.ingress_proto = lexweir::policy::WireProto::kAnthropicMessages;
+    s.egress_proto = lexweir::policy::WireProto::kOpenAiChat;
+    s.tool_mode = lexweir::policy::UpstreamToolMode::kXmlShim;
+    s.effective_auth_mode = lexweir::policy::UpstreamAuthMode::kReplace;
+    s.strip_client_credentials = true;
+    s.stripped_headers = {"Authorization", "x-api-key"};
+    s.upstream_id = "local_sidecar";
+    s.trust_tier = lexweir::policy::UpstreamTrustTier::kWebSessionSidecar;
+    s.confidential_rule_kind = lexweir::policy::ConfidentialRuleKind::kPemPrivateKey;
+    s.http_status = 400;
+    s.gateway_overhead_us = 64;
+    write_trace(s);
+  }
+
+  // Trace 7 (10m ago): claude -> web_session_sidecar allowed normal traffic (24h)
+  {
+    lexweir::policy::TrafficTraceSummary s{};
+    s.seq = 7;
+    s.timestamp_unix_ms = kNowMs - 10 * 60 * 1000LL;
+    s.policy_rev = 4;
+    s.agent = lexweir::policy::AgentId::kClaudeCode;
+    s.upstream_id = "local_sidecar";
+    s.trust_tier = lexweir::policy::UpstreamTrustTier::kWebSessionSidecar;
+    s.http_status = 200;
+    s.gateway_overhead_us = 290;
+    s.prompt_tokens = 300;
+    s.completion_tokens = 200;
+    s.total_tokens = 500;
+    s.system_bytes = 500;
+    s.tools_bytes = 250;
+    s.history_bytes = 150;
+    s.current_turn_bytes = 100;
+    write_trace(s);
+  }
+
+  // Trace 8 (5m ago): synthetic self-test traffic (filtered out by hide_synthetic=true)
+  {
+    lexweir::policy::TrafficTraceSummary s{};
+    s.seq = 8;
+    s.timestamp_unix_ms = kNowMs - 5 * 60 * 1000LL;
+    s.policy_rev = 4;
+    s.agent = lexweir::policy::AgentId::kZCode;
+    s.upstream_id = "local_sidecar";
+    s.trust_tier = lexweir::policy::UpstreamTrustTier::kWebSessionSidecar;
+    s.synthetic_self_test = true;
+    s.http_status = 200;
+    s.gateway_overhead_us = 50;
+    s.prompt_tokens = 9999;
+    s.completion_tokens = 1;
+    s.total_tokens = 10000;
+    write_trace(s);
+  }
+
+  // 4. Verify query_traffic_list filters + cursor pagination over UDS!
+  // 4a. Cursor pagination across hide_synthetic=true (7 non-synthetic traces: seq 7..1)
+  std::vector<std::uint64_t> paged_seqs;
+  std::uint64_t cursor = 0;
+  for (int page = 0; page < 10; ++page) {
+    ASSERT_TRUE(client.send_json(
+        "{\"op\":\"query_traffic_list\",\"hide_synthetic\":true,\"limit\":2,\"after_seq\":" +
+            std::to_string(cursor) + "}",
+        resp,
+        err)) << err;
+    ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+    EXPECT_TRUE(doc["ok"].get_bool().value());
+    EXPECT_EQ(doc["total_matched"].get_uint64().value(), 7u);
+    simdjson::dom::array arr = doc["items"].get_array().value();
+    for (simdjson::dom::element it : arr) {
+      paged_seqs.push_back(it["seq"].get_uint64().value());
+    }
+    const bool has_more = doc["has_more"].get_bool().value();
+    cursor = doc["next_after_seq"].get_uint64().value();
+    if (!has_more) {
+      break;
+    }
+  }
+  const std::vector<std::uint64_t> expected_seqs = {7, 6, 5, 4, 3, 2, 1};
+  ASSERT_EQ(paged_seqs.size(), expected_seqs.size());
+  for (std::size_t i = 0; i < expected_seqs.size(); ++i) {
+    EXPECT_EQ(paged_seqs[i], expected_seqs[i]);
+  }
+
+  // 4b. Agent filter + status_filter=failover_429 + full RouteDecision field fidelity
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"query_traffic_list\",\"agent\":\"zcode\",\"status_filter\":\"failover_429\",\"hide_synthetic\":true}",
+      resp,
+      err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_EQ(doc["total_matched"].get_uint64().value(), 3u);  // seq 5, 4, 3
+  simdjson::dom::array fo_items = doc["items"].get_array().value();
+  ASSERT_EQ(fo_items.size(), 3u);
+  EXPECT_EQ(fo_items.at(1)["seq"].get_uint64().value(), 4u);
+  EXPECT_EQ(fo_items.at(1)["failover_from_upstream"].get_string().value(), "corp_zdr_a");
+  EXPECT_EQ(fo_items.at(1)["upstream_id"].get_string().value(), "corp_zdr_b");
+  EXPECT_EQ(fo_items.at(1)["model_in"].get_string().value(), "gpt-4o");
+  EXPECT_EQ(fo_items.at(1)["model_out"].get_string().value(), "corp-zdr-model");
+  EXPECT_EQ(fo_items.at(1)["effort_in"].get_string().value(), "xhigh");
+  EXPECT_EQ(fo_items.at(1)["effort_out"].get_string().value(), "high");
+  EXPECT_EQ(fo_items.at(1)["gateway_overhead_us"].get_uint64().value(), 215u);
+
+  // 4c. Blocked & Confidential & Slow filters
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"query_traffic_list\",\"status_filter\":\"blocked\"}",
+      resp,
+      err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  ASSERT_EQ(doc["items"].get_array().value().size(), 1u);
+  EXPECT_EQ(doc["items"].get_array().value().at(0)["seq"].get_uint64().value(), 6u);
+  EXPECT_EQ(doc["items"].get_array().value().at(0)["reject_code"].get_string().value(),
+            "confidential_blocked_on_web_sidecar");
+
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"query_traffic_list\",\"status_filter\":\"confidential\"}",
+      resp,
+      err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  ASSERT_EQ(doc["items"].get_array().value().size(), 1u);
+  EXPECT_EQ(doc["items"].get_array().value().at(0)["confidential_rule_kind"].get_string().value(),
+            "pem_private_key");
+
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"query_traffic_list\",\"status_filter\":\"slow\",\"slow_threshold_ms\":3000}",
+      resp,
+      err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  ASSERT_EQ(doc["items"].get_array().value().size(), 1u);
+  EXPECT_EQ(doc["items"].get_array().value().at(0)["seq"].get_uint64().value(), 2u);
+
+  // 5. Verify query_cost_and_quota_metrics across 24h / 7d / 30d & tier / agent / upstream!
+  // 5a. 24h window (hide_synthetic=true default -> traces 3,4,5,6,7 => 2000 total tokens)
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"query_cost_and_quota_metrics\",\"window\":\"24h\",\"group_by\":\"tier\","
+      "\"hide_synthetic\":true,\"now_unix_ms_override\":" +
+          std::to_string(kNowMs) + "}",
+      resp,
+      err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_TRUE(doc["ok"].get_bool().value());
+  EXPECT_EQ(doc["total_requests"].get_uint64().value(), 5u);
+  EXPECT_EQ(doc["blocked_requests"].get_uint64().value(), 1u);
+  EXPECT_EQ(doc["confidential_requests"].get_uint64().value(), 1u);
+  EXPECT_EQ(doc["upstream_429_count"].get_uint64().value(), 1u);
+  EXPECT_EQ(doc["same_tier_failover_attempts"].get_uint64().value(), 2u);
+  EXPECT_EQ(doc["same_tier_failover_successes"].get_uint64().value(), 1u);
+  EXPECT_EQ(doc["same_tier_failover_success_rate_bps"].get_uint64().value(), 5000u);
+  EXPECT_EQ(doc["total_tokens"].get_uint64().value(), 2000u);
+
+  // Tier distribution MUST sum to exact 10000 bps (75% enterprise_zdr + 25% web_session_sidecar).
+  simdjson::dom::array tiers = doc["tier_distribution"].get_array().value();
+  ASSERT_EQ(tiers.size(), 4u);
+  std::uint64_t tier_bps_sum = 0;
+  for (simdjson::dom::element t : tiers) {
+    tier_bps_sum += t["token_share_bps"].get_uint64().value();
+  }
+  EXPECT_EQ(tier_bps_sum, 10000u);
+  EXPECT_EQ(tiers.at(1)["token_share_bps"].get_uint64().value(), 7500u);
+  EXPECT_EQ(tiers.at(3)["token_share_bps"].get_uint64().value(), 2500u);
+
+  // Overall & per-Agent prompt composition MUST conserve exact 10000 bps (100.00%)!
+  auto check_comp_conserved = [](simdjson::dom::element comp) {
+    const std::uint64_t s = comp["system_pct_bps"].get_uint64().value() +
+                            comp["tools_pct_bps"].get_uint64().value() +
+                            comp["history_pct_bps"].get_uint64().value() +
+                            comp["current_turn_pct_bps"].get_uint64().value();
+    EXPECT_EQ(s, 10000u);
+  };
+  check_comp_conserved(doc["overall_composition"]);
+  simdjson::dom::array agents_bd = doc["agent_breakdowns"].get_array().value();
+  ASSERT_EQ(agents_bd.size(), 2u);  // zcode & claude
+  for (simdjson::dom::element ab : agents_bd) {
+    check_comp_conserved(ab["composition"]);
+  }
+
+  // 5b. 7d window includes Trace 2 (+800 tokens = 2800), 30d includes Trace 1 (+400 = 3200)!
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"query_cost_and_quota_metrics\",\"window\":\"7d\",\"group_by\":\"agent\","
+      "\"hide_synthetic\":true,\"now_unix_ms_override\":" +
+          std::to_string(kNowMs) + "}",
+      resp,
+      err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_EQ(doc["total_tokens"].get_uint64().value(), 2800u);
+  EXPECT_EQ(doc["groups"].get_array().value().size(), 2u);
+
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"query_cost_and_quota_metrics\",\"window\":\"30d\",\"group_by\":\"upstream\","
+      "\"hide_synthetic\":true,\"now_unix_ms_override\":" +
+          std::to_string(kNowMs) + "}",
+      resp,
+      err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_EQ(doc["total_tokens"].get_uint64().value(), 3200u);
+  std::uint64_t up_bps_sum = 0;
+  for (simdjson::dom::element g : doc["groups"].get_array().value()) {
+    up_bps_sum += g["token_share_bps"].get_uint64().value();
+  }
+  EXPECT_EQ(up_bps_sum, 10000u);
+
+  ipc.stop();
+}
+
+TEST(ControlPlaneRocksDbAndIpc,
+     LiveGatewayToSingleWriterRocksDbAndUdsObservabilityE2E) {
+  TempDirGuard tmp("live_e2e_obs");
+  const auto opts = make_test_store_options(tmp.path);
+
+  // Two loopback stubs: stub_a returns 429, stub_b returns 200 SSE with usage.
+  class CustomStub {
+   public:
+    explicit CustomStub(std::string raw_http_resp)
+        : raw_resp_(std::move(raw_http_resp)) {}
+    ~CustomStub() { stop(); }
+    bool start() {
+      lfd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+      if (lfd_ < 0) return false;
+      int one = 1;
+      (void)::setsockopt(lfd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(0);
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      if (::bind(lfd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+          ::listen(lfd_, 8) != 0) {
+        ::close(lfd_);
+        lfd_ = -1;
+        return false;
+      }
+      socklen_t len = sizeof(addr);
+      if (::getsockname(lfd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        ::close(lfd_);
+        lfd_ = -1;
+        return false;
+      }
+      port_ = ntohs(addr.sin_port);
+      th_ = std::thread([this]() {
+        while (!stop_.load()) {
+          struct pollfd pfd {};
+          pfd.fd = lfd_;
+          pfd.events = POLLIN;
+          if (::poll(&pfd, 1, 30) <= 0) continue;
+          const int cfd = ::accept(lfd_, nullptr, nullptr);
+          if (cfd < 0) continue;
+          char buf[4096]{};
+          (void)::recv(cfd, buf, sizeof(buf), 0);
+          (void)::send(cfd, raw_resp_.data(), raw_resp_.size(), 0);
+          (void)::close(cfd);
+        }
+      });
+      return true;
+    }
+    void stop() {
+      stop_.store(true);
+      if (lfd_ >= 0) (void)::shutdown(lfd_, SHUT_RDWR);
+      if (th_.joinable()) th_.join();
+      if (lfd_ >= 0) {
+        ::close(lfd_);
+        lfd_ = -1;
+      }
+    }
+    std::uint16_t port() const noexcept { return port_; }
+
+   private:
+    std::string raw_resp_;
+    int lfd_{-1};
+    std::uint16_t port_{0};
+    std::atomic<bool> stop_{false};
+    std::thread th_;
+  };
+
+  CustomStub stub_a(
+      "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n"
+      "Retry-After: 60\r\nContent-Length: 22\r\nConnection: close\r\n\r\n"
+      "{\"error\":\"rate_limit\"}");
+  const std::string sse_payload =
+      "data: {\"id\":\"cmpl_b\",\"choices\":[{\"delta\":{\"content\":\"done\"}}],\"usage\":{\"prompt_tokens\":900,\"completion_tokens\":100,\"total_tokens\":1000,\"completion_tokens_details\":{\"reasoning_tokens\":30}}}\n\ndata: [DONE]\n\n";
+  std::ostringstream sse_resp;
+  sse_resp << "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+           << "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+           << std::hex << sse_payload.size() << "\r\n"
+           << sse_payload << "\r\n0\r\n\r\n";
+  CustomStub stub_b(sse_resp.str());
+  ASSERT_TRUE(stub_a.start());
+  ASSERT_TRUE(stub_b.start());
+
+  std::ostringstream pol_ss;
+  pol_ss << "listen:\n  host: 127.0.0.1\n  port: 3425\n  workers: 2\n"
+         << "no_cross_tier_failover: true\n"
+         << "upstreams:\n"
+         << "  - id: zdr_a\n    host: 127.0.0.1\n    port: " << stub_a.port() << "\n"
+         << "    tls: false\n    base_path_prefix: /v1\n    protocol: openai_chat\n"
+         << "    tool_mode: native\n    trust_tier: enterprise_zdr\n    auth_mode: passthrough\n"
+         << "  - id: zdr_b\n    host: 127.0.0.1\n    port: " << stub_b.port() << "\n"
+         << "    tls: false\n    base_path_prefix: /v1\n    protocol: openai_chat\n"
+         << "    tool_mode: native\n    trust_tier: enterprise_zdr\n    auth_mode: passthrough\n"
+         << "  - id: sidecar_web\n    host: 127.0.0.1\n    port: " << stub_b.port() << "\n"
+         << "    tls: false\n    base_path_prefix: /v1\n    protocol: openai_chat\n"
+         << "    tool_mode: native\n    trust_tier: web_session_sidecar\n    auth_mode: replace\n"
+         << "routes:\n"
+         << "  - agent: zcode\n    default_upstream: zdr_a\n"
+         << "  - agent: claude\n    default_upstream: sidecar_web\n";
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(pol_ss.str(), 1);
+  ASSERT_TRUE(parsed.ok) << parsed.error_message;
+  lexweir::policy::RcuGatewayPolicyManager policy_mgr(parsed.policy);
+  lexweir::net::GatewayServer gateway(policy_mgr);
+  ASSERT_TRUE(gateway.start_tcp_listener("127.0.0.1", 0, 2));
+
+  lexweir::cli::ControlPlaneIpcServer ipc(store, policy_mgr, &gateway);
+  lexweir::cli::ControlPlaneEndpointConfig ep;
+  ep.endpoint_path = (tmp.path / "ctl.sock").string();
+  ASSERT_TRUE(ipc.start(ep, err)) << err;
+
+  auto send_gw_http = [&](std::string_view raw_req) -> std::string {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return {};
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(gateway.bound_port());
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ::close(fd);
+      return {};
+    }
+    (void)::send(fd, raw_req.data(), raw_req.size(), 0);
+    std::string out;
+    char buf[4096]{};
+    for (;;) {
+      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      out.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+    return out;
+  };
+
+  const std::string zcode_body =
+      R"({"model":"corp-gpt","stream":true,"tools":[{"type":"function","function":{"name":"ls"}}],"messages":[{"role":"system","content":"sys prompt"},{"role":"user","content":"turn 1"},{"role":"user","content":"RAW_PROMPT_CANARY_NEVER_PERSIST"}]})";
+  const std::string zcode_req =
+      "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+      "Host: 127.0.0.1:" + std::to_string(gateway.bound_port()) + "\r\n"
+      "Authorization: Bearer sk-ant-LIVE-CANARY-99887766\r\n"
+      "Content-Type: application/json\r\nConnection: close\r\n"
+      "Content-Length: " + std::to_string(zcode_body.size()) + "\r\n\r\n" + zcode_body;
+
+  // Request 1 -> zdr_a returns 429 and enters cooldown.
+  const std::string r1 = send_gw_http(zcode_req);
+  EXPECT_TRUE(r1.find("429") != std::string::npos) << r1;
+
+  // Request 2 -> automatic same-tier failover zdr_a -> zdr_b returns 200 SSE with usage!
+  const std::string r2 = send_gw_http(zcode_req);
+  EXPECT_TRUE(r2.find("200 OK") != std::string::npos) << r2;
+
+  // Request 3 -> confidential blocked on web_session_sidecar (400).
+  const std::string claude_body =
+      R"({"model":"claude-3-7","messages":[{"role":"user","content":"// @confidential\nSECRET_FORMULA_CANARY"}]})";
+  const std::string claude_req =
+      "POST /agent/claude/v1/messages HTTP/1.1\r\n"
+      "Host: 127.0.0.1:" + std::to_string(gateway.bound_port()) + "\r\n"
+      "x-api-key: sk-ant-LIVE-CANARY-99887766\r\n"
+      "Content-Type: application/json\r\nConnection: close\r\n"
+      "Content-Length: " + std::to_string(claude_body.size()) + "\r\n\r\n" + claude_body;
+  const std::string r3 = send_gw_http(claude_req);
+  EXPECT_TRUE(r3.find("400 Bad Request") != std::string::npos) << r3;
+
+  // Query live observability via UDS IPC (automatically flushes single writer!).
+  lexweir::cli::ControlPlaneIpcClient client(ipc.endpoint_path(), ipc.session_token());
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  std::string resp;
+
+  ASSERT_TRUE(client.send_json("{\"op\":\"query_traffic_list\"}", resp, err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_EQ(doc["total_matched"].get_uint64().value(), 3u);
+  EXPECT_EQ(doc["dropped_trace_count"].get_uint64().value(), 0u);
+
+  // Verify zero plaintext secret or prompt canary in IPC response!
+  EXPECT_TRUE(resp.find("sk-ant-LIVE-CANARY-99887766") == std::string::npos);
+  EXPECT_TRUE(resp.find("RAW_PROMPT_CANARY_NEVER_PERSIST") == std::string::npos);
+  EXPECT_TRUE(resp.find("SECRET_FORMULA_CANARY") == std::string::npos);
+
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"query_cost_and_quota_metrics\",\"window\":\"24h\",\"group_by\":\"tier\"}",
+      resp,
+      err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_EQ(doc["total_requests"].get_uint64().value(), 3u);
+  EXPECT_EQ(doc["blocked_requests"].get_uint64().value(), 1u);
+  EXPECT_EQ(doc["upstream_429_count"].get_uint64().value(), 1u);
+  EXPECT_EQ(doc["same_tier_failover_attempts"].get_uint64().value(), 1u);
+  EXPECT_EQ(doc["same_tier_failover_successes"].get_uint64().value(), 1u);
+  EXPECT_EQ(doc["same_tier_failover_success_rate_bps"].get_uint64().value(), 10000u);
+  EXPECT_EQ(doc["total_prompt_tokens"].get_uint64().value(), 900u);
+  EXPECT_EQ(doc["total_completion_tokens"].get_uint64().value(), 100u);
+  EXPECT_EQ(doc["total_reasoning_tokens"].get_uint64().value(), 30u);
+  EXPECT_EQ(doc["total_tokens"].get_uint64().value(), 1000u);
+
+  const auto comp = doc["overall_composition"];
+  EXPECT_EQ(comp["system_pct_bps"].get_uint64().value() +
+                comp["tools_pct_bps"].get_uint64().value() +
+                comp["history_pct_bps"].get_uint64().value() +
+                comp["current_turn_pct_bps"].get_uint64().value(),
+            10000u);
+
+  ipc.stop();
+  gateway.stop();
+  stub_a.stop();
+  stub_b.stop();
+  store.close();
+
+  // Scan ALL RocksDB files on disk -> ZERO plaintext API key or prompt canaries!
+  for (const auto& entry : fs::recursive_directory_iterator(opts.db_dir)) {
+    if (!entry.is_regular_file()) continue;
+    const std::string raw = read_file_bytes(entry.path());
+    EXPECT_TRUE(raw.find("sk-ant-LIVE-CANARY-99887766") == std::string::npos)
+        << "Leaked API key in RocksDB file: " << entry.path().string();
+    EXPECT_TRUE(raw.find("RAW_PROMPT_CANARY_NEVER_PERSIST") == std::string::npos)
+        << "Leaked raw prompt in RocksDB file: " << entry.path().string();
+    EXPECT_TRUE(raw.find("SECRET_FORMULA_CANARY") == std::string::npos)
+        << "Leaked confidential source in RocksDB file: " << entry.path().string();
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc > 0 && argv[0] != nullptr) {
     std::error_code ec;
