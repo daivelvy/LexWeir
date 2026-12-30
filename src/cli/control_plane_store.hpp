@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audit/audit_chain.hpp"
 #include "core/secure_zero.hpp"
 #include "policy/agent_router.hpp"
 #include "policy/control_plane_protocol.hpp"
@@ -145,7 +146,7 @@ struct AgentHostingBackupRecord {
 
 // Single-writer RocksDB 4-ColumnFamily storage engine exclusively owned by L4 control plane.
 // - cf_config:           active policy snapshot, rev, AES-256-GCM credentials, Agent backups
-// - cf_audit_meta:       structured audit metadata (reserved for MVP 1.1)
+// - cf_audit_meta:       HMAC hash-chained audit metadata index (`chain:<20-digit-seq>`)
 // - cf_traffic_redacted: redacted-only summaries with FIFO compaction cap (reserved for MVP 1.1)
 // - cf_cache:            TTL-enforced cache with compaction filter expiry (reserved for MVP 1.1)
 class ControlPlaneStore {
@@ -213,13 +214,26 @@ class ControlPlaneStore {
   [[nodiscard]] bool delete_agent_backup(policy::AgentId agent,
                                          std::string& error_out);
 
-  // Reserved MVP 1.1 CF primitives (smoke-tested for 4-CF isolation, FIFO & TTL contracts)
+  // Tamper-evident audit metadata index in cf_audit_meta (`chain:<20-digit-seq>`)
   [[nodiscard]] bool put_audit_meta_entry(std::string_view key,
                                           std::string_view json_meta,
                                           std::string& error_out);
   [[nodiscard]] bool get_audit_meta_entry(std::string_view key,
                                           std::string& value_out,
                                           std::string& error_out) const;
+  [[nodiscard]] bool put_audit_chain_entry(const audit::AuditChainEntry& entry,
+                                           std::string& error_out);
+  [[nodiscard]] bool get_audit_chain_entry(std::uint64_t chain_seq,
+                                           std::string& canonical_json_out,
+                                           std::string& error_out) const;
+  [[nodiscard]] bool list_audit_chain_entries(std::uint64_t start_seq,
+                                              std::size_t max_entries,
+                                              std::vector<std::string>& entries_out,
+                                              std::string& error_out) const;
+  [[nodiscard]] bool load_latest_audit_chain_tip(std::uint64_t& last_seq_out,
+                                                 std::string& last_hmac_hex_out,
+                                                 bool& found_out,
+                                                 std::string& error_out) const;
 
   [[nodiscard]] bool put_redacted_traffic_summary(std::string_view key,
                                                   std::string_view redacted_summary,
