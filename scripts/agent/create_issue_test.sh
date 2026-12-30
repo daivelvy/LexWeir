@@ -14,7 +14,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CREATE_ISSUE_SRC="${SCRIPT_DIR}/create_issue.sh"
-WORKFLOW_YML="$(cd "${SCRIPT_DIR}/../.." && pwd)/.github/workflows/issue-language-guard.yml"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+WORKFLOW_YML="${REPO_ROOT}/.github/workflows/issue-language-guard.yml"
+TEMPLATE_DIR="${REPO_ROOT}/.github/ISSUE_TEMPLATE"
 
 TMP_ROOT="$(mktemp -d /tmp/lexweir-create-issue-test.XXXXXX)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
@@ -201,6 +203,76 @@ if [[ "$RC_FAIL" -eq 0 ]] || ! grep -Fq "HTTP 422: Validation Failed" <<<"$FAIL_
   exit 1
 fi
 
+# Case 3e: Verify dual-track .github/ISSUE_TEMPLATE/*.md security & prototype contract
+# and .github/workflows/issue-language-guard.yml `labeled` event coverage.
+python3 - "$TEMPLATE_DIR" "$WORKFLOW_YML" <<'PY'
+import json, pathlib, re, sys
+
+template_dir = pathlib.Path(sys.argv[1])
+workflow_yml = pathlib.Path(sys.argv[2])
+
+expected_templates = {"agent-task.md", "bug-report.md", "feature-request.md"}
+found_templates = {p.name for p in template_dir.glob("*.md")}
+missing = expected_templates - found_templates
+if missing:
+    raise SystemExit(f"[FAIL] Missing required Issue templates in {template_dir}: {sorted(missing)}")
+
+def parse_frontmatter_labels(md_path: pathlib.Path) -> list[str]:
+    text = md_path.read_text(encoding="utf-8")
+    m = re.match(r"^---\r?\n([\s\S]*?)\r?\n---\r?\n", text)
+    if not m:
+        raise SystemExit(f"[FAIL] {md_path.name} missing YAML frontmatter block")
+    fm = m.group(1)
+    lbl_m = re.search(r"^labels:\s*(\[[^\r\n]*\])\s*$", fm, flags=re.MULTILINE)
+    if not lbl_m:
+        raise SystemExit(f"[FAIL] {md_path.name} frontmatter missing inline `labels: [...]` list")
+    labels = json.loads(lbl_m.group(1))
+    if not isinstance(labels, list) or not labels:
+        raise SystemExit(f"[FAIL] {md_path.name} frontmatter `labels` must be a non-empty list")
+    return [str(x).strip().lower() for x in labels]
+
+for tmpl_path in sorted(template_dir.glob("*.md")):
+    labels = parse_frontmatter_labels(tmpl_path)
+    if "ready" in labels:
+        raise SystemExit(
+            f"[FAIL] Security breach in {tmpl_path.name}: public Issue template must NEVER auto-attach 'ready' (got labels={labels})"
+        )
+
+agent_labels = parse_frontmatter_labels(template_dir / "agent-task.md")
+if "agent-task" not in agent_labels:
+    raise SystemExit(f"[FAIL] agent-task.md must carry 'agent-task' label (got {agent_labels})")
+for triage_tmpl, req_lbl in [("bug-report.md", "bug"), ("feature-request.md", "proposal")]:
+    t_labels = parse_frontmatter_labels(template_dir / triage_tmpl)
+    if "triage" not in t_labels or req_lbl not in t_labels:
+        raise SystemExit(f"[FAIL] {triage_tmpl} must carry '{req_lbl}' and 'triage' labels (got {t_labels})")
+
+agent_text = (template_dir / "agent-task.md").read_text(encoding="utf-8")
+required_snippets = [
+    "lexweir-prototypes",
+    "raw.githubusercontent.com",
+    "/tmp",
+    "核心数据与状态不变量",
+    "前置依赖（硬阻塞",
+    "并行接口契约与 Mock 边界",
+    "Maintainer Stop-Line 施工预授权",
+]
+for snippet in required_snippets:
+    if snippet not in agent_text:
+        raise SystemExit(f"[FAIL] agent-task.md missing required contract clause: {snippet!r}")
+
+for line in agent_text.splitlines():
+    if "并行接口契约与 Mock 边界" in line:
+        if re.search(r"(?:depends\s+on|blocked\s+by|前置依赖)", line, flags=re.IGNORECASE):
+            raise SystemExit(
+                f"[FAIL] Parallel contract line in agent-task.md contains claim_issue.sh blocker keyword: {line!r}"
+            )
+
+wf_text = workflow_yml.read_text(encoding="utf-8")
+types_m = re.search(r"types:\s*\[([^\]]+)\]", wf_text)
+if not types_m or "labeled" not in {t.strip() for t in types_m.group(1).split(",")}:
+    raise SystemExit("[FAIL] issue-language-guard.yml must listen to `labeled` in on.issues.types")
+PY
+
 # Case 4: Execute `.github/workflows/issue-language-guard.yml`'s actual JS script in Node `vm` for workflow parity
 WORKFLOW_PARITY_VERIFIED=0
 if command -v node >/dev/null 2>&1; then
@@ -359,6 +431,44 @@ async function runGuard(issue, existingComments = []) {
     0,
     're-editing an already-passed Chinese issue must skip redundant updateComment when body is unchanged'
   );
+
+  // 4f. Untriaged external English bug report (`bug` + `triage`, no `ready` or `agent-task`, no prior guard comment) -> zero noise!
+  const untriagedEnglishRes = await runGuard({
+    number: 13,
+    title: '[Bug] Crash on Ubuntu 24.04 when peer closes TLS socket',
+    body: 'Steps to reproduce:\n1. Start lexweir serve\n2. Disconnect client mid-stream',
+    labels: [{ name: 'bug' }, { name: 'triage' }],
+  });
+  assert.strictEqual(untriagedEnglishRes.removedLabels.length, 0, 'untriaged bug report must not have labels removed');
+  assert.strictEqual(untriagedEnglishRes.addedLabels.length, 0, 'untriaged bug report must not get needs-human-review');
+  assert.strictEqual(untriagedEnglishRes.createdComments.length, 0, 'untriaged bug report must not get scolded');
+  assert.strictEqual(untriagedEnglishRes.updatedComments.length, 0);
+
+  // 4g. Arming that non-Chinese issue with `ready` (or `agent-task`) -> immediately blocks, strips `ready`, adds `needs-human-review` idempotently
+  const armedEnglishRes = await runGuard({
+    number: 13,
+    title: '[Bug] Crash on Ubuntu 24.04 when peer closes TLS socket',
+    body: 'Steps to reproduce:\n1. Start lexweir serve\n2. Disconnect client mid-stream',
+    labels: [{ name: 'bug' }, { name: 'ready' }],
+  });
+  assert.deepStrictEqual(armedEnglishRes.removedLabels, ['ready']);
+  assert.deepStrictEqual(armedEnglishRes.addedLabels, ['needs-human-review']);
+  assert.strictEqual(armedEnglishRes.createdComments.length, 1);
+  assert(armedEnglishRes.createdComments[0].includes('标题与正文'));
+
+  const rerunAlreadyFlaggedRes = await runGuard(
+    {
+      number: 13,
+      title: '[Bug] Crash on Ubuntu 24.04 when peer closes TLS socket',
+      body: 'Steps to reproduce:\n1. Start lexweir serve\n2. Disconnect client mid-stream',
+      labels: [{ name: 'agent-task' }, { name: 'needs-human-review' }],
+    },
+    [armedEnglishRes.createdComments[0]]
+  );
+  assert.strictEqual(rerunAlreadyFlaggedRes.removedLabels.length, 0);
+  assert.strictEqual(rerunAlreadyFlaggedRes.addedLabels.length, 0, 'must skip redundant addLabels when needs-human-review already present');
+  assert.strictEqual(rerunAlreadyFlaggedRes.createdComments.length, 0);
+  assert.strictEqual(rerunAlreadyFlaggedRes.updatedComments.length, 0);
 })().catch(err => {
   console.error('[FAIL] Workflow vm parity check failed:', err);
   process.exit(1);
