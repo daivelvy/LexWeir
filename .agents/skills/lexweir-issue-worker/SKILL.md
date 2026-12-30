@@ -29,17 +29,18 @@ bash scripts/agent/claim_issue.sh
 - Pre-flight validates `OPEN` state, absence of `in-progress` (unless `--force`), and branch/worktree availability before editing labels, rolling labels back automatically if `git worktree add` fails.
 - Perform **all** subsequent reads, edits, builds, tests, and commits strictly inside the printed `WORKTREE_PATH` (never edit the main checkout).
 
-### 2. Inspect Scope and Stop-Lines
+### 2. Inspect Scope, Prototype Baselines, and Stop-Lines
 Read the claimed issue card (`gh issue view <num>`) and check against `scripts/agent/stop_lines.json` and `docs/contributors.md` §3:
-- Does the task touch any Maintainer Stop-Line path/patch rule or security/product boundary without explicit Maintainer authorization?
-- Does cross-layer work depend on an unlocked shared `.hpp` header not yet merged on `main`?
+- Does the task touch any Maintainer Stop-Line path/patch rule or security/product boundary **without** explicit Maintainer pre-authorization in the Issue's `Maintainer Stop-Line 施工预授权` field (or an explicit Maintainer comment on the Issue)? (Note: pre-authorization permits implementation and PR creation within the named paths, while the PR still retains `stop-line-hit` for human SHA-locked merge.)
+- Does cross-layer work have an open hard blocker on the `前置依赖` / `Depends on` / `Blocked by` line or depend on an unlocked shared `.hpp` header not yet merged on `main`?
+- For UI / interactive tasks, does the Issue rely solely on a missing transient local path (such as `/tmp/...`) instead of an inline state contract / `<details>` HTML source or a Commit-SHA-pinned prototype in the independent `lexweir-prototypes` GitHub Pages repository?
 
-If either blocker applies, stop immediately: comment the blocker on the Issue **in Chinese (中文)**, add `needs-human-review`, and wait (likewise, whenever creating a tracked Issue, write the title and body in **Chinese (中文)** and submit via `bash scripts/agent/create_issue.sh`).
+If any blocker applies, stop immediately: comment the blocker on the Issue **in Chinese (中文)**, add `needs-human-review`, and wait (likewise, whenever creating a tracked task card, write the title and body in **Chinese (中文)** and submit via `bash scripts/agent/create_issue.sh`).
 
 ### 3. Implement and Keep Runtime Docs Synchronized
-- Follow the C++20 layering, self-contained header, banned-primitive, loopback-bind (`LOOPBACK_ONLY_BIND`), and two-tier arena rules in `AGENTS.md` §2 and `docs/code-standards.md`.
+- Follow the C++20 layering, self-contained header, banned-primitive, loopback-bind (`LOOPBACK_ONLY_BIND`), and two-tier arena rules in `AGENTS.md` §2 and `docs/code-standards.md`, plus every data/round-trip invariant listed in the Issue's `核心数据与状态不变量`.
 - Update the owning runtime contract under `docs/subsystems/*.md` in the same PR (never create `docs/rfcs/`).
-- **UI / Local Console PRs (see `docs/contributors.md` §2)**: Keep proposals/wireframes in the GitHub Issue and merged routes/states/API contracts in `docs/subsystems/*.md`. When a headless browser tool is available, capture and verify screenshots across **normal, empty, and error states** before opening the PR; if unavailable, explicitly disclose the missing browser visual check in `Explicit Unverified List`.
+- **UI / Desktop Studio & Local Console PRs (see `docs/contributors.md` §2)**: Interactive HTML prototypes live in the independent `lexweir-prototypes` GitHub Pages repository (linked in the Issue via both the live `github.io` preview URL and a Commit-SHA-locked `raw.githubusercontent.com` source URL or `<details>` block, paired with inline state specs in the Issue) while merged routes/states/API contracts live in `docs/subsystems/*.md` (e.g., `docs/subsystems/studio-desktop-ui.md`). When a headless browser or visual test harness is available, verify across **normal, empty, and error states** before opening the PR; if unavailable, explicitly disclose the missing visual check in `Explicit Unverified List`.
 
 ### 4. Red-Green Ablation and Mandatory Verification
 1. Temporarily break the guarded logic on purpose, run the new/relevant test, and capture a real behavioral `FAIL` output (a compile error or skipped test does not count).

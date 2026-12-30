@@ -2,7 +2,7 @@ name: Issue Chinese Language Guard
 
 on:
   issues:
-    types: [opened, edited, reopened]
+    types: [opened, edited, reopened, labeled]
 
 permissions:
   issues: write
@@ -12,7 +12,7 @@ jobs:
     if: ${{ !github.event.issue.pull_request }}
     runs-on: ubuntu-latest
     steps:
-      - name: Enforce Mandatory Chinese Title & Body on GitHub Issues
+      - name: Enforce Mandatory Chinese Title & Body on Agent-Track Issues
         uses: actions/github-script@v7
         with:
           script: |
@@ -22,6 +22,30 @@ jobs:
               return;
             }
             const issue_number = issue.number;
+
+            const labelNames = new Set(
+              (Array.isArray(issue.labels) ? issue.labels : [])
+                .map(l => (typeof l === 'string' ? l : (l && l.name)) || '')
+                .map(name => String(name).trim().toLowerCase())
+                .filter(Boolean)
+            );
+            const isAgentTrack = labelNames.has('ready') || labelNames.has('agent-task');
+
+            const marker = '<!-- lexweir-issue-language-guard -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+
+            // Dual-track triage gate: untriaged external bug reports / proposals that carry
+            // neither `ready` nor `agent-task` (and have no prior language-guard warning thread)
+            // stay noise-free. The moment `ready` or `agent-task` is attached, enforce Chinese.
+            if (!isAgentTrack && !existing) {
+              return;
+            }
 
             function stripFencedCodeBlocks(text) {
               const out = [];
@@ -73,20 +97,8 @@ jobs:
               missingFields.push(`**正文**（去除 HTML 注释、围栏代码块与行内反引号后仅含 ${bodyCjkCount} 个汉字，要求 \`>= 8\` 个汉字）`);
             }
 
-            const marker = '<!-- lexweir-issue-language-guard -->';
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              owner,
-              repo,
-              issue_number,
-              per_page: 100,
-            });
-            const existing = comments.find(c => c.body && c.body.includes(marker));
-
             if (missingFields.length > 0) {
-              const hasReady = Array.isArray(issue.labels) && issue.labels.some(
-                l => (typeof l === 'string' ? l : (l && l.name)) === 'ready'
-              );
-              if (hasReady) {
+              if (labelNames.has('ready')) {
                 try {
                   await github.rest.issues.removeLabel({
                     owner,
@@ -101,23 +113,25 @@ jobs:
                 }
               }
 
-              await github.rest.issues.addLabels({
-                owner,
-                repo,
-                issue_number,
-                labels: ['needs-human-review'],
-              });
+              if (!labelNames.has('needs-human-review')) {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number,
+                  labels: ['needs-human-review'],
+                });
+              }
 
               const fieldSummary = missingFields.length === 2 ? '标题与正文' : (titleCjkCount < 2 ? '标题' : '正文');
               const body = [
                 marker,
                 `### ⚠️ Issue 中文语言检查未通过（${fieldSummary}缺少中文说明）`,
                 '',
-                'LexWeir 规范要求所有 GitHub Issue 的**标题描述**与**正文说明**必须使用**中文**撰写（技术标识符、路径与代码块除外）：',
+                'LexWeir 规范要求所有进入研发队列（携带 `ready` 或 `agent-task` 标签）的 GitHub Issue **标题描述**与**正文说明**必须使用**中文**撰写（技术标识符、路径与代码块除外）：',
                 '',
                 ...missingFields.map(item => `- ${item}`),
                 '',
-                '系统已自动移除 `ready` 标签（若存在）并添加 `needs-human-review`。请将 Issue 标题与正文编辑为中文后，再重新添加 `ready` 标签（本地建卡请使用 `bash scripts/agent/create_issue.sh`）。',
+                '系统已自动移除 `ready` 标签（若存在）并添加 `needs-human-review`。请将施工卡标题与正文编辑为中文后，再由 Maintainer 重新添加 `ready` 标签（本地建卡请使用 `bash scripts/agent/create_issue.sh`）。',
               ].join('\n');
 
               if (existing) {
