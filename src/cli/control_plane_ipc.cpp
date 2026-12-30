@@ -38,6 +38,53 @@ struct ScopedArrayScrub {
   ~ScopedArrayScrub() noexcept { core::secure_zero(arr.data(), arr.size()); }
 };
 
+[[nodiscard]] constexpr std::string_view wire_proto_label(
+    policy::WireProto proto) noexcept {
+  switch (proto) {
+    case policy::WireProto::kAnthropicMessages:
+      return "anthropic_messages";
+    case policy::WireProto::kOpenAiChat:
+      return "openai_chat";
+    case policy::WireProto::kOpenAiResponses:
+      return "openai_responses";
+    case policy::WireProto::kGeminiGenerate:
+      return "gemini_generate";
+  }
+  return "openai_chat";
+}
+
+[[nodiscard]] constexpr std::string_view tool_mode_label(
+    policy::UpstreamToolMode mode) noexcept {
+  switch (mode) {
+    case policy::UpstreamToolMode::kNative:
+      return "native";
+    case policy::UpstreamToolMode::kXmlShim:
+      return "xml_shim";
+  }
+  return "native";
+}
+
+[[nodiscard]] constexpr std::string_view auth_mode_label(
+    policy::UpstreamAuthMode mode) noexcept {
+  switch (mode) {
+    case policy::UpstreamAuthMode::kPassthrough:
+      return "passthrough";
+    case policy::UpstreamAuthMode::kReplace:
+      return "replace";
+    case policy::UpstreamAuthMode::kNone:
+      return "none";
+  }
+  return "passthrough";
+}
+
+[[nodiscard]] constexpr std::string_view route_agent_label(
+    policy::AgentId id) noexcept {
+  if (id == policy::AgentId::kOpenAiGeneric) {
+    return "default";
+  }
+  return policy::agent_id_label(id);
+}
+
 void json_append_escaped(std::string& out, std::string_view sv) {
   out.push_back('"');
   for (unsigned char ch : sv) {
@@ -923,7 +970,10 @@ std::string ControlPlaneIpcServer::dispatch_json_request(std::string_view raw_js
     bool include_field_perms = false;
     (void)obj["include_upstreams"].get_bool().get(include_upstreams);
     (void)obj["include_field_permissions"].get_bool().get(include_field_perms);
-    return handle_status_query(include_upstreams, include_field_perms);
+    bool include_routes = include_upstreams;
+    (void)obj["include_routes"].get_bool().get(include_routes);
+    return handle_status_query(
+        include_upstreams, include_field_perms, include_routes);
   }
 
   if (op_sv == "validate_draft") {
@@ -1031,7 +1081,8 @@ std::string ControlPlaneIpcServer::dispatch_json_request(std::string_view raw_js
 
 std::string ControlPlaneIpcServer::handle_status_query(
     bool include_upstreams,
-    bool include_field_permissions) {
+    bool include_field_permissions,
+    bool include_routes) {
   const auto snap = policy_mgr_.active();
   const net::GatewayMetricsSnapshot m =
       (gateway_server_ != nullptr) ? gateway_server_->metrics_snapshot()
@@ -1045,9 +1096,10 @@ std::string ControlPlaneIpcServer::handle_status_query(
           ? gateway_server_->bound_port()
           : (snap ? snap->listen_port : 0);
   const std::string listen_host = snap ? snap->listen_host : "127.0.0.1";
+  const std::uint32_t listen_workers = snap ? snap->workers : 2u;
 
   std::string out;
-  out.reserve(512);
+  out.reserve(2048);
   out.append("{\"protocol_version\":");
   out.append(std::to_string(policy::kControlPlaneProtocolVersion));
   out.append(",\"ok\":true,\"error_code\":\"ok\",\"error_message\":\"\"");
@@ -1065,6 +1117,8 @@ std::string ControlPlaneIpcServer::handle_status_query(
   json_append_escaped(out, listen_host);
   out.append(",\"listen_port\":");
   out.append(std::to_string(bound_port));
+  out.append(",\"listen_workers\":");
+  out.append(std::to_string(listen_workers));
   out.append(",\"total_requests\":");
   out.append(std::to_string(m.total_requests));
   out.append(",\"policy_blocked_requests\":");
@@ -1091,8 +1145,24 @@ std::string ControlPlaneIpcServer::handle_status_query(
 
       out.append("{\"id\":");
       json_append_escaped(out, up.id);
+      out.append(",\"host\":");
+      json_append_escaped(out, up.host);
+      out.append(",\"port\":");
+      out.append(std::to_string(up.port));
+      out.append(",\"tls\":");
+      out.append(up.tls ? "true" : "false");
+      out.append(",\"base_path_prefix\":");
+      json_append_escaped(out, up.base_path_prefix);
+      out.append(",\"plugin\":");
+      json_append_escaped(out, up.managed_plugin);
+      out.append(",\"protocol\":");
+      json_append_escaped(out, wire_proto_label(up.protocol));
+      out.append(",\"tool_mode\":");
+      json_append_escaped(out, tool_mode_label(up.tool_mode));
       out.append(",\"trust_tier\":");
       json_append_escaped(out, policy::trust_tier_label(up.trust_tier));
+      out.append(",\"auth_mode\":");
+      json_append_escaped(out, auth_mode_label(up.auth_mode));
       out.append(",\"weight\":");
       out.append(std::to_string(up.weight));
       out.append(",\"cooldown_sec\":");
@@ -1101,6 +1171,49 @@ std::string ControlPlaneIpcServer::handle_status_query(
       out.append(in_cd ? "true" : "false");
       out.append(",\"cooldown_remaining_ms\":");
       out.append(std::to_string(rem_ms));
+      out.push_back('}');
+    }
+  }
+  out.push_back(']');
+
+  out.append(",\"routes\":[");
+  if (include_routes && snap != nullptr) {
+    static constexpr std::array<policy::UpstreamTrustTier, 4> kOrderedTiers = {
+        policy::UpstreamTrustTier::kLocalPrivate,
+        policy::UpstreamTrustTier::kEnterpriseZdr,
+        policy::UpstreamTrustTier::kPersonalPaid,
+        policy::UpstreamTrustTier::kWebSessionSidecar,
+    };
+    for (std::size_t i = 0; i < snap->routes.size(); ++i) {
+      if (i > 0) {
+        out.push_back(',');
+      }
+      const auto& r = snap->routes[i];
+      out.append("{\"agent\":");
+      json_append_escaped(out, route_agent_label(r.agent));
+      out.append(",\"default_upstream\":");
+      json_append_escaped(out, r.default_upstream_id);
+      out.append(",\"allowed_tiers\":[");
+      bool first_tier = true;
+      for (const auto tier : kOrderedTiers) {
+        if (policy::trust_tier_in_mask(tier, r.allowed_tiers_mask)) {
+          if (!first_tier) {
+            out.push_back(',');
+          }
+          first_tier = false;
+          json_append_escaped(out, policy::trust_tier_label(tier));
+        }
+      }
+      out.append("],\"confidential_min_tier\":");
+      json_append_escaped(out, policy::trust_tier_label(r.confidential_min_tier));
+      out.append(",\"override_model\":");
+      json_append_escaped(out, r.override_model);
+      out.append(",\"reasoning_override_model\":");
+      json_append_escaped(out, r.reasoning_override_model);
+      out.append(",\"reasoning_model_suffix\":");
+      json_append_escaped(out, r.reasoning_model_suffix);
+      out.append(",\"reasoning_effort_max\":");
+      json_append_escaped(out, r.reasoning_effort_max);
       out.push_back('}');
     }
   }
