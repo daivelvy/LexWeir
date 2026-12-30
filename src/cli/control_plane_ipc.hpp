@@ -99,7 +99,8 @@ class ControlPlaneIpcServer {
   [[nodiscard]] bool verify_session_token(std::string_view candidate) const noexcept;
 
   [[nodiscard]] std::string handle_status_query(bool include_upstreams,
-                                                bool include_field_permissions);
+                                                bool include_field_permissions,
+                                                bool include_routes = true);
   [[nodiscard]] std::string handle_validate_draft(std::string_view yaml_text);
   [[nodiscard]] std::string handle_publish_policy(std::string_view yaml_text,
                                                   std::uint64_t expected_rev);

@@ -336,16 +336,13 @@ void StudioController::refreshFromControlPlane(bool preserveLocalDraft) {
   activeRev_ = snap.activeRev;
   listenHost_ = snap.listenHost;
   listenPort_ = snap.listenPort;
+  listenWorkers_ = std::clamp(snap.listenWorkers, 1, 256);
 
   const bool keepDraft = preserveLocalDraft && dirtyCount_ > 0;
   if (!keepDraft) {
     noCrossTierFailover_ = snap.noCrossTierFailover;
-    if (!snap.upstreams.empty()) {
-      upstreams_ = snap.upstreams;
-    }
-    if (!snap.agents.empty()) {
-      agents_ = snap.agents;
-    }
+    upstreams_ = snap.upstreams;
+    agents_ = snap.agents;
     dirtyCount_ = 0;
     saveCommittedBaseline();
   }
@@ -446,30 +443,40 @@ QString StudioController::exportDraftPolicyYaml() const {
                                   auditOnly_,
                                   noCrossTierFailover_,
                                   upstreams_,
-                                  agents_);
+                                  agents_,
+                                  listenWorkers_);
 }
 
 bool StudioController::validateAndApplyChanges() {
-  // 1. Local referential integrity check (catches dangling/disabled default_upstream
-  //    immediately with exact offending agent jump target).
+  // 1. Local referential integrity & field constraint check (catches blank host
+  //    or dangling/disabled default_upstream immediately with jump target).
   const DraftValidationError localErr =
       validateStudioDraftLocally(upstreams_, agents_);
   if (!localErr.ok) {
     const auto* offendingAgent = findAgent(localErr.offendingAgentId);
     const QString targetName =
         offendingAgent != nullptr ? offendingAgent->name : localErr.offendingAgentId;
+    const QString primaryLabel =
+        !targetName.isEmpty()
+            ? QStringLiteral("定位到 %1").arg(targetName)
+            : (!localErr.offendingUpstreamId.isEmpty()
+                   ? QStringLiteral("定位到 %1").arg(localErr.offendingUpstreamId)
+                   : QStringLiteral("知道了"));
     openModal(
         QStringLiteral("validation_error"),
         QStringLiteral("⚠️ 策略校验失败（已保留旧快照 rev #%1）").arg(activeRev_),
-        QStringLiteral(
-            "引用完整性错误：以下 Agent 路由引用的默认上游已被删除或禁用，按 TestBrokenFileIsKept 契约拒绝发布："),
+        offendingAgent != nullptr
+            ? QStringLiteral(
+                  "引用完整性错误：以下 Agent 路由引用的默认上游已被删除或禁用，按 TestBrokenFileIsKept 契约拒绝发布：")
+            : QStringLiteral(
+                  "配置校验错误：以下字段不符合策略约束，按 TestBrokenFileIsKept 契约拒绝发布："),
         localErr.errorMessage,
         QStringLiteral(
             "正在进行的 SSE 流未受影响。本地草稿已保留，请先修复后再应用。"),
-        targetName.isEmpty() ? QStringLiteral("知道了")
-                             : QStringLiteral("定位到 %1").arg(targetName),
+        primaryLabel,
         /*primaryDanger=*/false,
-        localErr.offendingAgentId);
+        localErr.offendingAgentId,
+        localErr.offendingUpstreamId);
     return false;
   }
 
@@ -846,14 +853,26 @@ bool StudioController::saveUpstreamCredential(const QString& upstreamId,
     return false;
   }
 
-  // Write-only contract: only store masked preview in ViewModel.
+  // Write-only contract: credential is persisted immediately to cf_config
+  // (not serialized in policy.yaml). Sync committedUpstreams_ baseline so
+  // clicking Discard never reverts persisted credMask/health, and do NOT
+  // pollute policy.yaml draft dirtyCount_.
+  connected_ = true;
+  connectionError_.clear();
   u->credMask = res.maskedPreview;
   if (u->health == QLatin1String("err")) {
     u->health = QStringLiteral("ok");
     u->latencyMs = 136;
     u->errorMsg.clear();
   }
-  markDirty();
+  for (auto& cu : committedUpstreams_) {
+    if (cu.id == upstreamId) {
+      cu.credMask = u->credMask;
+      cu.health = u->health;
+      cu.latencyMs = u->latencyMs;
+      cu.errorMsg = u->errorMsg;
+    }
+  }
   emit stateChanged();
   showToast(QStringLiteral("已安全写入加密凭证至 %1（只写不回显：%2）")
                 .arg(upstreamId, res.maskedPreview));
@@ -1171,6 +1190,9 @@ bool StudioController::confirmModalAction() {
     if (!agentId.isEmpty()) {
       setActivePage(QStringLiteral("agents"));
       selectAgent(agentId);
+    } else if (!upstreamId.isEmpty()) {
+      setActivePage(QStringLiteral("pools"));
+      selectUpstream(upstreamId);
     }
     return true;
   }
@@ -1227,6 +1249,15 @@ void StudioController::copyToClipboard(const QString& text, const QString& label
 bool StudioController::launchWrapInDefaultTerminal(const QString& agentId) {
   const auto* a = findAgent(agentId);
   if (a == nullptr) {
+    return false;
+  }
+  if (isAgentBlocked(agentId)) {
+    showToast(QStringLiteral("🔒 企业策略已禁用客户端 %1，禁止拉起默认终端").arg(a->name));
+    return false;
+  }
+  if (agentId == QLatin1String("default")) {
+    showToast(QStringLiteral(
+        "Default 模板含占位符命令，请复制并替换 <your-agent-cmd> 后在终端手动运行"));
     return false;
   }
   const QString cmd = buildAgentWrapCommand(agentId);

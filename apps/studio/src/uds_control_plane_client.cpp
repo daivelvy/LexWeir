@@ -8,6 +8,8 @@
 #include <QJsonObject>
 #include <QLocalSocket>
 
+#include <algorithm>
+
 namespace lexweir::studio {
 namespace {
 
@@ -30,6 +32,37 @@ void scrubByteArray(QByteArray& buf) noexcept {
     }
     buf.clear();
   }
+}
+
+[[nodiscard]] AgentRouteItem makeBaseAgentRouteItem(const QString& rawAgentId) {
+  const QString normalized =
+      (rawAgentId == QLatin1String("openai_generic"))
+          ? QStringLiteral("default")
+          : rawAgentId.trimmed();
+  AgentRouteItem a;
+  a.id = normalized;
+  if (normalized == QLatin1String("zcode")) {
+    a.name = QStringLiteral("ZCode");
+    a.icon = QStringLiteral("ZC");
+  } else if (normalized == QLatin1String("claude")) {
+    a.name = QStringLiteral("Claude Code");
+    a.icon = QStringLiteral("CC");
+  } else if (normalized == QLatin1String("codex")) {
+    a.name = QStringLiteral("Codex CLI");
+    a.icon = QStringLiteral("CX");
+  } else if (normalized == QLatin1String("gemini")) {
+    a.name = QStringLiteral("Gemini CLI");
+    a.icon = QStringLiteral("GM");
+  } else if (normalized == QLatin1String("default")) {
+    a.name = QStringLiteral("Default / 其他兼容客户端");
+    a.icon = QStringLiteral("DF");
+  } else {
+    a.name = normalized;
+    a.icon = normalized.left(2).toUpper();
+  }
+  a.configPath = defaultAgentConfigPath(normalized);
+  a.attachMode = QStringLiteral("wrap");
+  return a;
 }
 
 }  // namespace
@@ -171,6 +204,7 @@ ControlPlaneSnapshot LocalUdsControlPlaneClient::fetchSnapshot() {
   QVariantMap req;
   req.insert(QStringLiteral("op"), QStringLiteral("status_query"));
   req.insert(QStringLiteral("include_upstreams"), true);
+  req.insert(QStringLiteral("include_routes"), true);
   req.insert(QStringLiteral("include_field_permissions"), true);
 
   QVariantMap resp;
@@ -190,6 +224,28 @@ ControlPlaneSnapshot LocalUdsControlPlaneClient::fetchSnapshot() {
     return snap;
   }
 
+  // Fail closed if the daemon returned only a partial runtime status projection
+  // without full upstream config or routes[], preventing lossless publish clobber.
+  const QVariantList liveUps = resp.value(QStringLiteral("upstreams")).toList();
+  for (const QVariant& item : liveUps) {
+    const QVariantMap um = item.toMap();
+    if (!um.contains(QStringLiteral("host")) ||
+        um.value(QStringLiteral("host")).toString().trimmed().isEmpty()) {
+      snap.connected = false;
+      snap.gatewayRunning = false;
+      snap.errorMessage = QStringLiteral(
+          "控制面 status_query 未返回完整上游配置（缺少 host），已拒绝加载以防覆盖本地策略");
+      return snap;
+    }
+  }
+  if (!resp.contains(QStringLiteral("routes"))) {
+    snap.connected = false;
+    snap.gatewayRunning = false;
+    snap.errorMessage = QStringLiteral(
+        "控制面 status_query 未返回 routes[] 配置，已拒绝加载以防覆盖本地策略");
+    return snap;
+  }
+
   snap.connected = true;
   snap.gatewayRunning = resp.value(QStringLiteral("gateway_running")).toBool();
   snap.killSwitchActive = resp.value(QStringLiteral("kill_switch_active")).toBool();
@@ -200,6 +256,8 @@ ControlPlaneSnapshot LocalUdsControlPlaneClient::fetchSnapshot() {
   snap.listenHost =
       resp.value(QStringLiteral("listen_host"), QStringLiteral("127.0.0.1")).toString();
   snap.listenPort = resp.value(QStringLiteral("listen_port"), 3425).toInt();
+  snap.listenWorkers =
+      std::clamp(resp.value(QStringLiteral("listen_workers"), 2).toInt(), 1, 256);
 
   // Map field permissions from live status_query.
   const QVariantList perms = resp.value(QStringLiteral("field_permissions")).toList();
@@ -233,16 +291,33 @@ ControlPlaneSnapshot LocalUdsControlPlaneClient::fetchSnapshot() {
     }
   }
 
-  // Merge live upstreams from status_query.
-  const QVariantList liveUps = resp.value(QStringLiteral("upstreams")).toList();
+  // Hydrate full live upstreams losslessly from status_query (never hardcoding defaults).
   for (const QVariant& item : liveUps) {
     const QVariantMap um = item.toMap();
     UpstreamItem u;
     u.id = um.value(QStringLiteral("id")).toString();
+    u.host = um.value(QStringLiteral("host")).toString();
+    u.port = std::clamp(um.value(QStringLiteral("port"), 443).toInt(), 1, 65535);
+    u.tls = um.value(QStringLiteral("tls"), true).toBool();
+    u.basePathPrefix = um.contains(QStringLiteral("base_path_prefix"))
+                           ? um.value(QStringLiteral("base_path_prefix")).toString()
+                           : QString();
+    u.plugin = um.value(QStringLiteral("plugin")).toString();
+    u.protocol = um.value(QStringLiteral("protocol"), QStringLiteral("openai_chat"))
+                     .toString();
+    u.toolMode =
+        um.value(QStringLiteral("tool_mode"), QStringLiteral("native")).toString();
     u.tier = um.value(QStringLiteral("trust_tier"), QStringLiteral("personal_paid"))
                  .toString();
-    u.weight = um.value(QStringLiteral("weight"), 1).toInt();
-    u.cooldownSec = um.value(QStringLiteral("cooldown_sec"), 60).toInt();
+    u.authMode = um.value(QStringLiteral("auth_mode"), QStringLiteral("passthrough"))
+                     .toString();
+    if (u.tier == QLatin1String("web_session_sidecar") &&
+        u.authMode == QLatin1String("passthrough")) {
+      u.authMode = QStringLiteral("replace");
+    }
+    u.weight = std::clamp(um.value(QStringLiteral("weight"), 1).toInt(), 1, 10000);
+    u.cooldownSec =
+        std::clamp(um.value(QStringLiteral("cooldown_sec"), 60).toInt(), 0, 86400);
     u.inCooldown = um.value(QStringLiteral("in_cooldown")).toBool();
     u.cooldownRemainingMs =
         um.value(QStringLiteral("cooldown_remaining_ms")).toLongLong();
@@ -256,57 +331,69 @@ ControlPlaneSnapshot LocalUdsControlPlaneClient::fetchSnapshot() {
     if (masks.contains(u.id)) {
       u.credMask = masks.value(u.id);
     }
-    if (u.tier == QLatin1String("web_session_sidecar")) {
-      u.host = QStringLiteral("127.0.0.1");
-      u.port = 4982;
-      u.tls = false;
-      u.authMode = QStringLiteral("replace");
-    }
     snap.upstreams.push_back(std::move(u));
   }
 
-  // Populate canonical 5 Agent routes and query live reversible hosting status.
-  snap.agents = defaultDemoAgents();
-  if (!snap.upstreams.empty()) {
-    const QString fallbackUp = snap.upstreams.front().id;
-    for (auto& a : snap.agents) {
-      bool found = false;
-      for (const auto& u : snap.upstreams) {
-        if (u.id == a.defaultUpstream) {
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        a.defaultUpstream = fallbackUp;
-      }
-      if (a.id != QLatin1String("default")) {
-        QVariantMap hReq;
-        hReq.insert(QStringLiteral("op"), QStringLiteral("agent_hosting_status"));
-        hReq.insert(QStringLiteral("agent"), a.id);
-        QVariantMap hResp;
-        bool tErr = false;
-        QString hErr;
-        if (sendRequest(hReq, hResp, tErr, hErr) &&
-            hResp.value(QStringLiteral("ok")).toBool()) {
-          const QString st = hResp.value(QStringLiteral("state")).toString();
-          if (st == QLatin1String("managed") || st == QLatin1String("drift")) {
-            a.attachMode = st;
-          } else {
-            a.attachMode = QStringLiteral("wrap");
-          }
-          const QString tp = hResp.value(QStringLiteral("target_path")).toString();
-          if (!tp.isEmpty()) {
-            a.configPath = tp;
-          }
-          const QString origSha =
-              hResp.value(QStringLiteral("original_sha256")).toString();
-          a.backupSha = origSha.size() > 14
-                            ? (origSha.left(8) + QStringLiteral("...") + origSha.right(4))
-                            : origSha;
-        }
+  // Hydrate active routes[] losslessly from status_query (never fabricating demo routes).
+  const QVariantList liveRoutes = resp.value(QStringLiteral("routes")).toList();
+  for (const QVariant& item : liveRoutes) {
+    const QVariantMap rm = item.toMap();
+    const QString agentId = rm.value(QStringLiteral("agent")).toString();
+    if (agentId.trimmed().isEmpty()) {
+      continue;
+    }
+    AgentRouteItem a = makeBaseAgentRouteItem(agentId);
+    a.defaultUpstream = rm.value(QStringLiteral("default_upstream")).toString();
+    const QVariantList tiers = rm.value(QStringLiteral("allowed_tiers")).toList();
+    for (const QVariant& tv : tiers) {
+      const QString ts = tv.toString().trimmed();
+      if (!ts.isEmpty()) {
+        a.allowedTiers.append(ts);
       }
     }
+    if (a.allowedTiers.isEmpty()) {
+      a.allowedTiers = {QStringLiteral("local_private"),
+                        QStringLiteral("enterprise_zdr"),
+                        QStringLiteral("personal_paid"),
+                        QStringLiteral("web_session_sidecar")};
+    }
+    a.confidentialMinTier =
+        rm.value(QStringLiteral("confidential_min_tier"), QStringLiteral("enterprise_zdr"))
+            .toString();
+    a.overrideModel = rm.value(QStringLiteral("override_model")).toString();
+    a.reasoningOverrideModel =
+        rm.value(QStringLiteral("reasoning_override_model")).toString();
+    a.reasoningModelSuffix =
+        rm.value(QStringLiteral("reasoning_model_suffix")).toString();
+    a.reasoningEffortMax = rm.value(QStringLiteral("reasoning_effort_max")).toString();
+
+    if (a.id != QLatin1String("default")) {
+      QVariantMap hReq;
+      hReq.insert(QStringLiteral("op"), QStringLiteral("agent_hosting_status"));
+      hReq.insert(QStringLiteral("agent"), a.id);
+      QVariantMap hResp;
+      bool tErr = false;
+      QString hErr;
+      if (sendRequest(hReq, hResp, tErr, hErr) &&
+          hResp.value(QStringLiteral("ok")).toBool()) {
+        const QString st = hResp.value(QStringLiteral("state")).toString();
+        if (st == QLatin1String("managed") || st == QLatin1String("drift")) {
+          a.attachMode = st;
+        } else {
+          a.attachMode = QStringLiteral("wrap");
+        }
+        const QString tp = hResp.value(QStringLiteral("target_path")).toString();
+        if (!tp.isEmpty()) {
+          a.configPath = tp;
+        }
+        const QString origSha =
+            hResp.value(QStringLiteral("original_sha256")).toString();
+        a.backupSha = origSha.size() > 14
+                          ? (origSha.left(8) + QStringLiteral("...") + origSha.right(4))
+                          : origSha;
+      }
+    }
+    snap.agents.push_back(std::move(a));
   }
 
   return snap;

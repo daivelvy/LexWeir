@@ -1,4 +1,5 @@
 #include "mock_control_plane_client.hpp"
+#include "policy/policy_loader.hpp"
 #include "studio_controller.hpp"
 #include "studio_types.hpp"
 #include "uds_control_plane_client.hpp"
@@ -37,6 +38,7 @@ class StudioViewModelTest : public QObject {
   void testWrapEnvPreviewAndReversibleHostingAndDriftFlow();
   void testDisconnectedAndValidationErrorPreserveLocalDraft();
   void testWriteOnlyCredentialClipboardImport();
+  void testYamlQuotingAndBlankHostValidation();
   void testRealLocalUdsClientLoopbackRoundTrip();
   void testQmlMainWindowInstantiationHeadless();
 };
@@ -325,12 +327,26 @@ void StudioViewModelTest::testWrapEnvPreviewAndReversibleHostingAndDriftFlow() {
   StudioController ctrl(std::move(personal), std::move(enterprise));
 
   QString launchedCmd;
+  int launchCalls = 0;
   ctrl.setTerminalLauncherForTest([&](const QString& cmd) {
     launchedCmd = cmd;
+    ++launchCalls;
     return true;
   });
   QVERIFY(ctrl.launchWrapInDefaultTerminal(QStringLiteral("claude")));
   QCOMPARE(launchedCmd, QStringLiteral("lexweir wrap -- claude"));
+  QCOMPARE(launchCalls, 1);
+
+  // Default template contains `<your-agent-cmd>` shell redirection placeholder and MUST fail closed.
+  QVERIFY(!ctrl.launchWrapInDefaultTerminal(QStringLiteral("default")));
+  QCOMPARE(launchCalls, 1);
+
+  // Enterprise-blocked client (`gemini`) MUST also fail closed in launchWrapInDefaultTerminal.
+  ctrl.switchMode(QStringLiteral("enterprise"));
+  QVERIFY(ctrl.isAgentBlocked(QStringLiteral("gemini")));
+  QVERIFY(!ctrl.launchWrapInDefaultTerminal(QStringLiteral("gemini")));
+  QCOMPARE(launchCalls, 1);
+  ctrl.switchMode(QStringLiteral("personal"));
 
   // Claude: preview Diff -> confirm -> managed -> one-click restore -> wrap
   ctrl.selectAgent(QStringLiteral("claude"));
@@ -428,13 +444,97 @@ void StudioViewModelTest::testWriteOnlyCredentialClipboardImport() {
   ctrl.selectUpstream(QStringLiteral("external_web2api_high"));
   QCOMPARE(ctrl.selectedUpstream().value(QStringLiteral("health")).toString(),
            QStringLiteral("err"));
+  QCOMPARE(ctrl.dirtyCount(), 0);
 
   QVERIFY(ctrl.importCookieFromClipboard(QStringLiteral("external_web2api_high")));
+  // Immediate cf_config credential write MUST NOT mark policy.yaml draft dirty.
+  QCOMPARE(ctrl.dirtyCount(), 0);
   const QVariantMap updated = ctrl.selectedUpstream();
   QCOMPARE(updated.value(QStringLiteral("health")).toString(), QStringLiteral("ok"));
   const QString mask = updated.value(QStringLiteral("credMask")).toString();
   QVERIFY(mask.endsWith(QStringLiteral("XYZ9")));
   QVERIFY(!mask.contains(QStringLiteral("SECRET_TOKEN_VALUE")));
+
+  // Edit an unrelated YAML field, then click Discard: YAML edit reverts while
+  // committedUpstreams_ retains the persisted credential mask and healthy state.
+  QVERIFY(ctrl.updateUpstreamField(
+      QStringLiteral("external_web2api_high"), QStringLiteral("weight"), 777));
+  QCOMPARE(ctrl.dirtyCount(), 1);
+  ctrl.discardChanges();
+  QCOMPARE(ctrl.dirtyCount(), 0);
+  const QVariantMap afterDiscard = ctrl.selectedUpstream();
+  QCOMPARE(afterDiscard.value(QStringLiteral("weight")).toInt(), 90);
+  QCOMPARE(afterDiscard.value(QStringLiteral("health")).toString(), QStringLiteral("ok"));
+  QCOMPARE(afterDiscard.value(QStringLiteral("credMask")).toString(), mask);
+}
+
+void StudioViewModelTest::testYamlQuotingAndBlankHostValidation() {
+  // 1. Blank / whitespace-only host MUST be rejected by validateStudioDraftLocally
+  //    and StudioController::validateAndApplyChanges without publishing.
+  auto personal = std::make_unique<MockControlPlaneClient>(StudioMode::kPersonalLocal);
+  auto* personalRaw = personal.get();
+  auto enterprise =
+      std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
+  StudioController ctrl(std::move(personal), std::move(enterprise));
+
+  QVERIFY(ctrl.updateUpstreamField(
+      QStringLiteral("local_gemini_web"), QStringLiteral("host"), QStringLiteral("   ")));
+  QVERIFY(!ctrl.validateAndApplyChanges());
+  QCOMPARE(ctrl.activeRev(), quint64{14});
+  QCOMPARE(personalRaw->publishCallCount(), 0);
+  QVERIFY(ctrl.modalVisible());
+  QCOMPARE(ctrl.modalKind(), QStringLiteral("validation_error"));
+  QCOMPARE(ctrl.modalTargetUpstreamId(), QStringLiteral("local_gemini_web"));
+  QVERIFY(ctrl.modalCodeBlock().contains(QStringLiteral("host")));
+  ctrl.closeModal();
+
+  // 2. User-editable string scalars containing `#` must be quoted by yamlQuote(...)
+  //    so policy_loader::strip_inline_comment() never truncates them.
+  UpstreamItem up;
+  up.id = QStringLiteral("pool#canary");
+  up.host = QStringLiteral("gw#1.internal");
+  up.port = 8443;
+  up.tls = true;
+  up.basePathPrefix = QStringLiteral("/v1#beta");
+  up.protocol = QStringLiteral("openai_chat");
+  up.toolMode = QStringLiteral("native");
+  up.tier = QStringLiteral("local_private");
+  up.authMode = QStringLiteral("none");
+  up.weight = 42;
+  up.cooldownSec = 15;
+  up.enabled = true;
+
+  AgentRouteItem route;
+  route.id = QStringLiteral("zcode");
+  route.defaultUpstream = QStringLiteral("pool#canary");
+  route.allowedTiers = {QStringLiteral("local_private")};
+  route.confidentialMinTier = QStringLiteral("local_private");
+  route.overrideModel = QStringLiteral("model#v2");
+
+  const QString yaml = serializePolicyDraftYaml(
+      QStringLiteral("127.0.0.1"), 3425, false, true, {up}, {route}, 3);
+  QVERIFY(yaml.contains(QStringLiteral("host: \"127.0.0.1\"")));
+  QVERIFY(yaml.contains(QStringLiteral("workers: 3")));
+  QVERIFY(yaml.contains(QStringLiteral("- id: \"pool#canary\"")));
+  QVERIFY(yaml.contains(QStringLiteral("host: \"gw#1.internal\"")));
+  QVERIFY(yaml.contains(QStringLiteral("base_path_prefix: \"/v1#beta\"")));
+  QVERIFY(yaml.contains(QStringLiteral("default_upstream: \"pool#canary\"")));
+
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(yaml.toStdString(), 9);
+  QVERIFY2(parsed.ok, parsed.error_message.c_str());
+  QCOMPARE(parsed.policy->workers, std::uint32_t{3});
+  QCOMPARE(parsed.policy->upstreams.size(), std::size_t{1});
+  QCOMPARE(QString::fromStdString(parsed.policy->upstreams[0].id),
+           QStringLiteral("pool#canary"));
+  QCOMPARE(QString::fromStdString(parsed.policy->upstreams[0].host),
+           QStringLiteral("gw#1.internal"));
+  QCOMPARE(QString::fromStdString(parsed.policy->upstreams[0].base_path_prefix),
+           QStringLiteral("/v1#beta"));
+  QCOMPARE(parsed.policy->routes.size(), std::size_t{1});
+  QCOMPARE(QString::fromStdString(parsed.policy->routes[0].default_upstream_id),
+           QStringLiteral("pool#canary"));
+  QCOMPARE(QString::fromStdString(parsed.policy->routes[0].override_model),
+           QStringLiteral("model#v2"));
 }
 
 void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
@@ -451,7 +551,8 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
     QVERIFY(!snap.errorMessage.isEmpty());
   }
 
-  // 2. Write 0600 session token and launch deterministic local UDS stub server
+  // 2. Write 0600 session token and launch deterministic local UDS server backed
+  //    by a REAL parsed lexweir::policy::RuntimeGatewayPolicy.
   const QString expectedToken = QStringLiteral("0123456789abcdef0123456789abcdef");
   {
     QFile tf(tokPath);
@@ -460,12 +561,111 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
     tf.close();
   }
 
+  const std::string initialPolicyYaml =
+      "no_cross_tier_failover: true\n"
+      "audit_only: false\n"
+      "listen:\n"
+      "  host: \"127.0.0.1\"\n"
+      "  port: 3425\n"
+      "  workers: 3\n"
+      "upstreams:\n"
+      "  - id: \"corp_private\"\n"
+      "    host: \"10.88.0.7\"\n"
+      "    port: 8001\n"
+      "    tls: false\n"
+      "    base_path_prefix: \"/internal/v1\"\n"
+      "    protocol: openai_chat\n"
+      "    tool_mode: native\n"
+      "    trust_tier: local_private\n"
+      "    auth_mode: none\n"
+      "    weight: 120\n"
+      "    cooldown_sec: 15\n"
+      "  - id: \"anth_prod\"\n"
+      "    host: \"api.anthropic.com\"\n"
+      "    port: 443\n"
+      "    tls: true\n"
+      "    base_path_prefix: \"/v1\"\n"
+      "    protocol: anthropic_messages\n"
+      "    tool_mode: native\n"
+      "    trust_tier: enterprise_zdr\n"
+      "    auth_mode: replace\n"
+      "    weight: 100\n"
+      "    cooldown_sec: 45\n"
+      "  - id: \"custom_web2api\"\n"
+      "    plugin: \"gemini-web\"\n"
+      "    host: \"127.0.0.1\"\n"
+      "    port: 8888\n"
+      "    tls: false\n"
+      "    base_path_prefix: \"/v1\"\n"
+      "    protocol: openai_chat\n"
+      "    tool_mode: xml_shim\n"
+      "    trust_tier: web_session_sidecar\n"
+      "    auth_mode: replace\n"
+      "    weight: 50\n"
+      "    cooldown_sec: 30\n"
+      "routes:\n"
+      "  - agent: zcode\n"
+      "    default_upstream: \"custom_web2api\"\n"
+      "    allowed_tiers: [local_private, web_session_sidecar]\n"
+      "    confidential_min_tier: local_private\n"
+      "    override_model: \"gemini-2.5-pro\"\n"
+      "    reasoning_override_model: \"gemini-2.5-pro-thinking\"\n"
+      "    reasoning_model_suffix: \"@think=high\"\n"
+      "    reasoning_effort_max: high\n"
+      "  - agent: claude\n"
+      "    default_upstream: \"anth_prod\"\n"
+      "    allowed_tiers: [local_private, enterprise_zdr]\n"
+      "    confidential_min_tier: enterprise_zdr\n";
+
+  auto initParsed = lexweir::policy::parse_gateway_policy_yaml(initialPolicyYaml, 7);
+  QVERIFY2(initParsed.ok, initParsed.error_message.c_str());
+  std::shared_ptr<const lexweir::policy::RuntimeGatewayPolicy> activePolicy =
+      initParsed.policy;
+
+  auto protoLabel = [](lexweir::policy::WireProto p) -> QString {
+    switch (p) {
+      case lexweir::policy::WireProto::kAnthropicMessages:
+        return QStringLiteral("anthropic_messages");
+      case lexweir::policy::WireProto::kOpenAiChat:
+        return QStringLiteral("openai_chat");
+      case lexweir::policy::WireProto::kOpenAiResponses:
+        return QStringLiteral("openai_responses");
+      case lexweir::policy::WireProto::kGeminiGenerate:
+        return QStringLiteral("gemini_generate");
+    }
+    return QStringLiteral("openai_chat");
+  };
+  auto toolModeLabel = [](lexweir::policy::UpstreamToolMode m) -> QString {
+    return m == lexweir::policy::UpstreamToolMode::kXmlShim
+               ? QStringLiteral("xml_shim")
+               : QStringLiteral("native");
+  };
+  auto authModeLabel = [](lexweir::policy::UpstreamAuthMode m) -> QString {
+    if (m == lexweir::policy::UpstreamAuthMode::kReplace) {
+      return QStringLiteral("replace");
+    }
+    if (m == lexweir::policy::UpstreamAuthMode::kNone) {
+      return QStringLiteral("none");
+    }
+    return QStringLiteral("passthrough");
+  };
+  auto routeAgentLabel = [](lexweir::policy::AgentId id) -> QString {
+    if (id == lexweir::policy::AgentId::kOpenAiGeneric) {
+      return QStringLiteral("default");
+    }
+    const auto sv = lexweir::policy::agent_id_label(id);
+    return QString::fromUtf8(sv.data(), static_cast<int>(sv.size()));
+  };
+
   QLocalServer server;
   QLocalServer::removeServer(sockPath);
   QVERIFY(server.listen(sockPath));
 
   quint64 mockRev = 7;
   bool mockKill = false;
+  bool simulatePartialProjection = false;
+  QString lastServerPublishedYaml;
+
   QObject::connect(&server, &QLocalServer::newConnection, [&]() {
     QLocalSocket* conn = server.nextPendingConnection();
     if (!conn) return;
@@ -486,18 +686,82 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
         if (op == QLatin1String("status_query")) {
           resp.insert(QStringLiteral("gateway_running"), true);
           resp.insert(QStringLiteral("kill_switch_active"), mockKill);
-          resp.insert(QStringLiteral("no_cross_tier_failover"), true);
+          resp.insert(QStringLiteral("audit_only"), activePolicy->audit_only);
+          resp.insert(QStringLiteral("no_cross_tier_failover"),
+                      activePolicy->no_cross_tier_failover);
           resp.insert(QStringLiteral("active_rev"), static_cast<qint64>(mockRev));
-          resp.insert(QStringLiteral("listen_host"), QStringLiteral("127.0.0.1"));
-          resp.insert(QStringLiteral("listen_port"), 3425);
-          QJsonObject up;
-          up.insert(QStringLiteral("id"), QStringLiteral("local_gemini_web"));
-          up.insert(QStringLiteral("trust_tier"), QStringLiteral("web_session_sidecar"));
-          up.insert(QStringLiteral("weight"), 100);
-          up.insert(QStringLiteral("cooldown_sec"), 30);
-          up.insert(QStringLiteral("in_cooldown"), false);
-          up.insert(QStringLiteral("cooldown_remaining_ms"), 0);
-          resp.insert(QStringLiteral("upstreams"), QJsonArray{up});
+          resp.insert(QStringLiteral("listen_host"),
+                      QString::fromStdString(activePolicy->listen_host));
+          resp.insert(QStringLiteral("listen_port"),
+                      static_cast<int>(activePolicy->listen_port));
+          resp.insert(QStringLiteral("listen_workers"),
+                      static_cast<int>(activePolicy->workers));
+
+          QJsonArray upsArr;
+          for (const auto& u : activePolicy->upstreams) {
+            QJsonObject up;
+            up.insert(QStringLiteral("id"), QString::fromStdString(u.id));
+            if (!simulatePartialProjection) {
+              up.insert(QStringLiteral("host"), QString::fromStdString(u.host));
+              up.insert(QStringLiteral("port"), static_cast<int>(u.port));
+              up.insert(QStringLiteral("tls"), u.tls);
+              up.insert(QStringLiteral("base_path_prefix"),
+                        QString::fromStdString(u.base_path_prefix));
+              up.insert(QStringLiteral("plugin"),
+                        QString::fromStdString(u.managed_plugin));
+              up.insert(QStringLiteral("protocol"), protoLabel(u.protocol));
+              up.insert(QStringLiteral("tool_mode"), toolModeLabel(u.tool_mode));
+              up.insert(QStringLiteral("auth_mode"), authModeLabel(u.auth_mode));
+            }
+            const auto tierSv = lexweir::policy::trust_tier_label(u.trust_tier);
+            up.insert(QStringLiteral("trust_tier"),
+                      QString::fromUtf8(tierSv.data(), static_cast<int>(tierSv.size())));
+            up.insert(QStringLiteral("weight"), static_cast<int>(u.weight));
+            up.insert(QStringLiteral("cooldown_sec"), static_cast<int>(u.cooldown_sec));
+            up.insert(QStringLiteral("in_cooldown"), false);
+            up.insert(QStringLiteral("cooldown_remaining_ms"), 0);
+            upsArr.append(up);
+          }
+          resp.insert(QStringLiteral("upstreams"), upsArr);
+
+          if (!simulatePartialProjection) {
+            QJsonArray routesArr;
+            static constexpr lexweir::policy::UpstreamTrustTier kTiers[4] = {
+                lexweir::policy::UpstreamTrustTier::kLocalPrivate,
+                lexweir::policy::UpstreamTrustTier::kEnterpriseZdr,
+                lexweir::policy::UpstreamTrustTier::kPersonalPaid,
+                lexweir::policy::UpstreamTrustTier::kWebSessionSidecar,
+            };
+            for (const auto& r : activePolicy->routes) {
+              QJsonObject ro;
+              ro.insert(QStringLiteral("agent"), routeAgentLabel(r.agent));
+              ro.insert(QStringLiteral("default_upstream"),
+                        QString::fromStdString(r.default_upstream_id));
+              QJsonArray tiersArr;
+              for (auto t : kTiers) {
+                if (lexweir::policy::trust_tier_in_mask(t, r.allowed_tiers_mask)) {
+                  const auto sv = lexweir::policy::trust_tier_label(t);
+                  tiersArr.append(
+                      QString::fromUtf8(sv.data(), static_cast<int>(sv.size())));
+                }
+              }
+              ro.insert(QStringLiteral("allowed_tiers"), tiersArr);
+              const auto confSv =
+                  lexweir::policy::trust_tier_label(r.confidential_min_tier);
+              ro.insert(QStringLiteral("confidential_min_tier"),
+                        QString::fromUtf8(confSv.data(), static_cast<int>(confSv.size())));
+              ro.insert(QStringLiteral("override_model"),
+                        QString::fromStdString(r.override_model));
+              ro.insert(QStringLiteral("reasoning_override_model"),
+                        QString::fromStdString(r.reasoning_override_model));
+              ro.insert(QStringLiteral("reasoning_model_suffix"),
+                        QString::fromStdString(r.reasoning_model_suffix));
+              ro.insert(QStringLiteral("reasoning_effort_max"),
+                        QString::fromStdString(r.reasoning_effort_max));
+              routesArr.append(ro);
+            }
+            resp.insert(QStringLiteral("routes"), routesArr);
+          }
           resp.insert(QStringLiteral("field_permissions"), QJsonArray{});
         } else if (op == QLatin1String("list_credentials")) {
           resp.insert(QStringLiteral("credentials"), QJsonArray{});
@@ -510,9 +774,24 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
           resp.insert(QStringLiteral("active"), mockKill);
           resp.insert(QStringLiteral("active_rev"), static_cast<qint64>(mockRev));
         } else if (op == QLatin1String("publish_policy")) {
-          ++mockRev;
-          resp.insert(QStringLiteral("previous_rev"), static_cast<qint64>(mockRev - 1));
-          resp.insert(QStringLiteral("published_rev"), static_cast<qint64>(mockRev));
+          const QString yaml = req.value(QStringLiteral("yaml_text")).toString();
+          const auto parsed = lexweir::policy::parse_gateway_policy_yaml(
+              yaml.toStdString(), mockRev + 1);
+          if (!parsed.ok) {
+            resp.insert(QStringLiteral("ok"), false);
+            resp.insert(QStringLiteral("error_code"), QStringLiteral("policy_syntax_error"));
+            resp.insert(QStringLiteral("error_line"), static_cast<int>(parsed.error_line));
+            resp.insert(QStringLiteral("error_message"),
+                        QString::fromStdString(parsed.error_message));
+            resp.insert(QStringLiteral("previous_rev"), static_cast<qint64>(mockRev));
+            resp.insert(QStringLiteral("published_rev"), static_cast<qint64>(mockRev));
+          } else {
+            lastServerPublishedYaml = yaml;
+            activePolicy = parsed.policy;
+            ++mockRev;
+            resp.insert(QStringLiteral("previous_rev"), static_cast<qint64>(mockRev - 1));
+            resp.insert(QStringLiteral("published_rev"), static_cast<qint64>(mockRev));
+          }
         } else if (op == QLatin1String("probe_upstream")) {
           resp.insert(QStringLiteral("reachable"), true);
           resp.insert(QStringLiteral("latency_ms"), 41);
@@ -525,23 +804,45 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
     });
   });
 
-  // Run UDS client in a worker thread while Qt event loop pumps QLocalServer
-  LocalUdsControlPlaneClient udsClient(sockPath, tokPath, 1500);
-  ControlPlaneSnapshot snap;
-  PublishOutcome pubOut;
-  ProbeOutcome probeOut;
-  bool killRes = false;
-  bool killActiveOut = false;
-  quint64 killRevOut = 0;
-  QString killErr;
+  // 3. End-to-end StudioController + LocalUdsControlPlaneClient round-trip:
+  //    fetchSnapshot -> single-field edit (weight 50 -> 75) -> validateAndApplyChanges()
+  //    -> server parses YAML with real parse_gateway_policy_yaml -> verify 0 clobbering!
+  bool initialConnected = false;
+  int hydratedUpstreams = 0;
+  int hydratedAgents = 0;
+  int hydratedWorkers = 0;
+  bool editOk = false;
+  bool applyOk = false;
+  quint64 revAfterApply = 0;
+  bool killToggled = false;
+  bool probeOk = false;
+  ControlPlaneSnapshot partialSnap;
 
   QThread worker;
   QEventLoop doneLoop;
   QObject::connect(&worker, &QThread::started, [&]() {
-    snap = udsClient.fetchSnapshot();
-    killRes = udsClient.setKillSwitch(true, QStringLiteral("test"), killActiveOut, killRevOut, killErr);
-    probeOut = udsClient.probeUpstream(QStringLiteral("local_gemini_web"));
-    pubOut = udsClient.publishPolicy(QStringLiteral("upstreams:\n"), 7);
+    auto personal = std::make_unique<LocalUdsControlPlaneClient>(sockPath, tokPath, 1500);
+    auto enterprise =
+        std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
+    StudioController ctrl(std::move(personal), std::move(enterprise));
+
+    initialConnected = ctrl.connected();
+    hydratedUpstreams = ctrl.upstreamCount();
+    hydratedAgents = static_cast<int>(ctrl.agents().size());
+    hydratedWorkers = ctrl.listenWorkers();
+
+    editOk = ctrl.updateUpstreamField(
+        QStringLiteral("custom_web2api"), QStringLiteral("weight"), 75);
+    applyOk = ctrl.validateAndApplyChanges();
+    revAfterApply = ctrl.activeRev();
+    killToggled = ctrl.toggleKillSwitch();
+    probeOk = ctrl.probeUpstream(QStringLiteral("custom_web2api"));
+
+    // Verify fail-closed rejection when daemon returns partial status projection.
+    simulatePartialProjection = true;
+    LocalUdsControlPlaneClient legacyClient(sockPath, tokPath, 1500);
+    partialSnap = legacyClient.fetchSnapshot();
+
     QMetaObject::invokeMethod(&doneLoop, &QEventLoop::quit, Qt::QueuedConnection);
   });
   worker.start();
@@ -549,17 +850,76 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
   worker.quit();
   worker.wait();
 
-  QVERIFY(snap.connected);
-  QVERIFY(snap.gatewayRunning);
-  QCOMPARE(snap.activeRev, quint64{7});
-  QCOMPARE(snap.upstreams.size(), std::size_t{1});
-  QCOMPARE(snap.upstreams.front().id, QStringLiteral("local_gemini_web"));
-  QVERIFY(killRes);
-  QVERIFY(killActiveOut);
-  QVERIFY(probeOut.ok && probeOut.reachable);
-  QCOMPARE(probeOut.latencyMs, 41);
-  QVERIFY(pubOut.ok);
-  QCOMPARE(pubOut.publishedRev, quint64{8});
+  QVERIFY(initialConnected);
+  QCOMPARE(hydratedUpstreams, 3);
+  QCOMPARE(hydratedAgents, 2);
+  QCOMPARE(hydratedWorkers, 3);
+  QVERIFY(editOk);
+  QVERIFY(applyOk);
+  QCOMPARE(revAfterApply, quint64{8});
+  QVERIFY(killToggled);
+  QVERIFY(mockKill);
+  QVERIFY(probeOk);
+
+  // Assert ZERO clobbering across every upstream, worker count, and route field!
+  QVERIFY(!lastServerPublishedYaml.contains(QStringLiteral("api.example.com")));
+  QCOMPARE(activePolicy->workers, std::uint32_t{3});
+  QCOMPARE(activePolicy->upstreams.size(), std::size_t{3});
+
+  const auto* corp = activePolicy->find_upstream_by_id("corp_private");
+  QVERIFY(corp != nullptr);
+  QCOMPARE(QString::fromStdString(corp->host), QStringLiteral("10.88.0.7"));
+  QCOMPARE(corp->port, std::uint16_t{8001});
+  QVERIFY(!corp->tls);
+  QCOMPARE(QString::fromStdString(corp->base_path_prefix), QStringLiteral("/internal/v1"));
+  QCOMPARE(corp->auth_mode, lexweir::policy::UpstreamAuthMode::kNone);
+  QCOMPARE(corp->weight, std::uint32_t{120});
+
+  const auto* anth = activePolicy->find_upstream_by_id("anth_prod");
+  QVERIFY(anth != nullptr);
+  QCOMPARE(QString::fromStdString(anth->host), QStringLiteral("api.anthropic.com"));
+  QCOMPARE(anth->port, std::uint16_t{443});
+  QVERIFY(anth->tls);
+  QCOMPARE(anth->protocol, lexweir::policy::WireProto::kAnthropicMessages);
+  QCOMPARE(anth->trust_tier, lexweir::policy::UpstreamTrustTier::kEnterpriseZdr);
+
+  const auto* web2api = activePolicy->find_upstream_by_id("custom_web2api");
+  QVERIFY(web2api != nullptr);
+  QCOMPARE(QString::fromStdString(web2api->host), QStringLiteral("127.0.0.1"));
+  QCOMPARE(web2api->port, std::uint16_t{8888});
+  QVERIFY(!web2api->tls);
+  QCOMPARE(QString::fromStdString(web2api->managed_plugin), QStringLiteral("gemini-web"));
+  QCOMPARE(web2api->tool_mode, lexweir::policy::UpstreamToolMode::kXmlShim);
+  QCOMPARE(web2api->auth_mode, lexweir::policy::UpstreamAuthMode::kReplace);
+  QCOMPARE(web2api->weight, std::uint32_t{75});
+  QCOMPARE(web2api->cooldown_sec, std::uint32_t{30});
+
+  QCOMPARE(activePolicy->routes.size(), std::size_t{2});
+  const auto* zcodeRoute =
+      activePolicy->resolve_route_for_agent(lexweir::policy::AgentId::kZCode);
+  QVERIFY(zcodeRoute != nullptr);
+  QCOMPARE(QString::fromStdString(zcodeRoute->default_upstream_id),
+           QStringLiteral("custom_web2api"));
+  QCOMPARE(QString::fromStdString(zcodeRoute->override_model),
+           QStringLiteral("gemini-2.5-pro"));
+  QCOMPARE(QString::fromStdString(zcodeRoute->reasoning_override_model),
+           QStringLiteral("gemini-2.5-pro-thinking"));
+  QCOMPARE(QString::fromStdString(zcodeRoute->reasoning_model_suffix),
+           QStringLiteral("@think=high"));
+  QCOMPARE(QString::fromStdString(zcodeRoute->reasoning_effort_max),
+           QStringLiteral("high"));
+  QCOMPARE(zcodeRoute->confidential_min_tier,
+           lexweir::policy::UpstreamTrustTier::kLocalPrivate);
+
+  const auto* claudeRoute =
+      activePolicy->resolve_route_for_agent(lexweir::policy::AgentId::kClaudeCode);
+  QVERIFY(claudeRoute != nullptr);
+  QCOMPARE(QString::fromStdString(claudeRoute->default_upstream_id),
+           QStringLiteral("anth_prod"));
+
+  // Partial status projection MUST fail closed instead of hydrating defaults.
+  QVERIFY(!partialSnap.connected);
+  QVERIFY(!partialSnap.errorMessage.isEmpty());
 }
 
 void StudioViewModelTest::testQmlMainWindowInstantiationHeadless() {

@@ -97,6 +97,7 @@ struct ControlPlaneSnapshot {
   quint64 activeRev{1};
   QString listenHost{"127.0.0.1"};
   int listenPort{3425};
+  int listenWorkers{4};
   QString modeLabel;
   QString storageHeadline;
   QString storageEndpoint;
@@ -197,7 +198,8 @@ struct HostingActionOutcome {
     bool auditOnly,
     bool noCrossTierFailover,
     const std::vector<UpstreamItem>& upstreams,
-    const std::vector<AgentRouteItem>& agents);
+    const std::vector<AgentRouteItem>& agents,
+    int listenWorkers = 4);
 
 [[nodiscard]] std::vector<UpstreamItem> defaultDemoUpstreams();
 [[nodiscard]] std::vector<AgentRouteItem> defaultDemoAgents();

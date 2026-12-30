@@ -375,6 +375,15 @@ DraftValidationError validateStudioDraftLocally(
           trimmedId};
     }
     seenIds.insert(trimmedId);
+    if (u.host.trimmed().isEmpty()) {
+      return DraftValidationError{
+          false,
+          QStringLiteral("policy_constraint_violation"),
+          static_cast<int>(i + 1),
+          QStringLiteral("上游 '%1' 的 host 不能为空").arg(trimmedId),
+          {},
+          trimmedId};
+    }
     if (u.port < 1 || u.port > 65535) {
       return DraftValidationError{
           false,
@@ -438,7 +447,8 @@ QString serializePolicyDraftYaml(
     bool auditOnly,
     bool noCrossTierFailover,
     const std::vector<UpstreamItem>& upstreams,
-    const std::vector<AgentRouteItem>& agents) {
+    const std::vector<AgentRouteItem>& agents,
+    int listenWorkers) {
   QString out;
   out.reserve(4096);
   out += QStringLiteral("no_cross_tier_failover: %1\n")
@@ -447,69 +457,74 @@ QString serializePolicyDraftYaml(
   out += QStringLiteral("audit_only: %1\n")
              .arg(auditOnly ? QStringLiteral("true") : QStringLiteral("false"));
   out += QStringLiteral("\nlisten:\n");
-  out += QStringLiteral("  host: %1\n")
-             .arg(listenHost.isEmpty() ? QStringLiteral("127.0.0.1")
-                                       : listenHost);
+  const QString effectiveListenHost =
+      listenHost.trimmed().isEmpty() ? QStringLiteral("127.0.0.1")
+                                     : listenHost.trimmed();
+  out += QStringLiteral("  host: %1\n").arg(yamlQuote(effectiveListenHost));
   out += QStringLiteral("  port: %1\n").arg(listenPort);
-  out += QStringLiteral("  workers: 4\n");
+  out += QStringLiteral("  workers: %1\n").arg(std::clamp(listenWorkers, 1, 256));
 
   out += QStringLiteral("\nupstreams:\n");
   for (const auto& u : upstreams) {
     if (!u.enabled) {
       continue;
     }
-    out += QStringLiteral("  - id: %1\n").arg(u.id);
-    if (!u.plugin.isEmpty()) {
-      out += QStringLiteral("    plugin: %1\n").arg(u.plugin);
+    out += QStringLiteral("  - id: %1\n").arg(yamlQuote(u.id.trimmed()));
+    if (!u.plugin.trimmed().isEmpty()) {
+      out += QStringLiteral("    plugin: %1\n").arg(yamlQuote(u.plugin.trimmed()));
     }
-    out += QStringLiteral("    host: %1\n").arg(u.host);
+    out += QStringLiteral("    host: %1\n").arg(yamlQuote(u.host.trimmed()));
     out += QStringLiteral("    port: %1\n").arg(u.port);
     out += QStringLiteral("    tls: %1\n")
                .arg(u.tls ? QStringLiteral("true") : QStringLiteral("false"));
-    if (!u.basePathPrefix.isEmpty()) {
-      out += QStringLiteral("    base_path_prefix: %1\n").arg(u.basePathPrefix);
+    if (!u.basePathPrefix.trimmed().isEmpty()) {
+      out += QStringLiteral("    base_path_prefix: %1\n")
+                 .arg(yamlQuote(u.basePathPrefix.trimmed()));
     }
-    out += QStringLiteral("    protocol: %1\n").arg(u.protocol);
-    out += QStringLiteral("    tool_mode: %1\n").arg(u.toolMode);
-    out += QStringLiteral("    trust_tier: %1\n").arg(u.tier);
+    out += QStringLiteral("    protocol: %1\n").arg(u.protocol.trimmed());
+    out += QStringLiteral("    tool_mode: %1\n").arg(u.toolMode.trimmed());
+    out += QStringLiteral("    trust_tier: %1\n").arg(u.tier.trimmed());
     const QString effectiveAuth =
         (u.tier == QLatin1String("web_session_sidecar") &&
          u.authMode == QLatin1String("passthrough"))
             ? QStringLiteral("replace")
-            : u.authMode;
+            : u.authMode.trimmed();
     out += QStringLiteral("    auth_mode: %1\n").arg(effectiveAuth);
     out += QStringLiteral("    weight: %1\n").arg(std::max(1, u.weight));
     out += QStringLiteral("    cooldown_sec: %1\n")
                .arg(std::clamp(u.cooldownSec, 0, 86400));
   }
 
-  out += QStringLiteral("\nroutes:\n");
-  for (const auto& a : agents) {
-    out += QStringLiteral("  - agent: %1\n").arg(a.id);
-    out += QStringLiteral("    default_upstream: %1\n").arg(a.defaultUpstream);
-    if (!a.allowedTiers.isEmpty()) {
-      out += QStringLiteral("    allowed_tiers: [%1]\n")
-                 .arg(a.allowedTiers.join(QStringLiteral(", ")));
-    }
-    if (!a.confidentialMinTier.isEmpty()) {
-      out += QStringLiteral("    confidential_min_tier: %1\n")
-                 .arg(a.confidentialMinTier);
-    }
-    if (!a.overrideModel.trimmed().isEmpty()) {
-      out += QStringLiteral("    override_model: %1\n")
-                 .arg(yamlQuote(a.overrideModel.trimmed()));
-    }
-    if (!a.reasoningOverrideModel.trimmed().isEmpty()) {
-      out += QStringLiteral("    reasoning_override_model: %1\n")
-                 .arg(yamlQuote(a.reasoningOverrideModel.trimmed()));
-    }
-    if (!a.reasoningModelSuffix.trimmed().isEmpty()) {
-      out += QStringLiteral("    reasoning_model_suffix: %1\n")
-                 .arg(yamlQuote(a.reasoningModelSuffix.trimmed()));
-    }
-    if (!a.reasoningEffortMax.trimmed().isEmpty()) {
-      out += QStringLiteral("    reasoning_effort_max: %1\n")
-                 .arg(a.reasoningEffortMax.trimmed());
+  if (!agents.empty()) {
+    out += QStringLiteral("\nroutes:\n");
+    for (const auto& a : agents) {
+      out += QStringLiteral("  - agent: %1\n").arg(yamlQuote(a.id.trimmed()));
+      out += QStringLiteral("    default_upstream: %1\n")
+                 .arg(yamlQuote(a.defaultUpstream.trimmed()));
+      if (!a.allowedTiers.isEmpty()) {
+        out += QStringLiteral("    allowed_tiers: [%1]\n")
+                   .arg(a.allowedTiers.join(QStringLiteral(", ")));
+      }
+      if (!a.confidentialMinTier.trimmed().isEmpty()) {
+        out += QStringLiteral("    confidential_min_tier: %1\n")
+                   .arg(a.confidentialMinTier.trimmed());
+      }
+      if (!a.overrideModel.trimmed().isEmpty()) {
+        out += QStringLiteral("    override_model: %1\n")
+                   .arg(yamlQuote(a.overrideModel.trimmed()));
+      }
+      if (!a.reasoningOverrideModel.trimmed().isEmpty()) {
+        out += QStringLiteral("    reasoning_override_model: %1\n")
+                   .arg(yamlQuote(a.reasoningOverrideModel.trimmed()));
+      }
+      if (!a.reasoningModelSuffix.trimmed().isEmpty()) {
+        out += QStringLiteral("    reasoning_model_suffix: %1\n")
+                   .arg(yamlQuote(a.reasoningModelSuffix.trimmed()));
+      }
+      if (!a.reasoningEffortMax.trimmed().isEmpty()) {
+        out += QStringLiteral("    reasoning_effort_max: %1\n")
+                   .arg(a.reasoningEffortMax.trimmed());
+      }
     }
   }
 

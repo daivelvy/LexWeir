@@ -714,16 +714,21 @@ Rectangle {
                         }
                     }
                     Button {
+                        enabled: !agentDrawer.isBlocked && item.id !== "default"
                         text: "在默认终端启动"
                         onClicked: studio.launchWrapInDefaultTerminal(item.id)
                         contentItem: Text {
-                            text: parent.text; color: Theme.textPrimary; font.pixelSize: 12
-                            horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                            text: parent.text
+                            color: parent.enabled ? Theme.textPrimary : Theme.textMuted
+                            font.pixelSize: 12
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
                         }
                         background: Rectangle {
                             radius: 6; implicitWidth: 112; implicitHeight: 28
-                            color: parent.hovered ? Theme.bgHover : Theme.bgSurface2
+                            color: parent.enabled && parent.hovered ? Theme.bgHover : Theme.bgSurface2
                             border.color: Theme.borderStrong
+                            opacity: parent.enabled ? 1.0 : 0.55
                         }
                     }
                 }

@@ -26,6 +26,7 @@ All Studio state queries, draft validations, atomic `SIGHUP` publishes, Kill Swi
 
 - **`Personal · Local` (`LocalUdsControlPlaneClient` / `MockControlPlaneClient`)**:
   - Connects via `QLocalSocket` to local `lexweird` Unix Domain Socket (default `~/.lexweir/ctl.sock`, authenticated with `0600` `ctl.token`; falls back to `MockControlPlaneClient` when `--mock` is passed or the local socket does not exist).
+  - Hydrates complete non-secret policy configuration (`listen_workers`, full `upstreams[]` fields, and active `routes[]`) from `status_query` for lossless single-field edit -> full-YAML publish round-trips; fails closed if a partial projection omits `host` or `routes[]`.
   - Scrubs outbound request buffers immediately after socket write.
   - All policy fields are `editable` (except Tier 3 `web_session_sidecar` `auth_mode`, which remains coerced/locked to `replace`).
 - **`Enterprise · Managed` (`MockControlPlaneClient` in MVP 1.0)**:
@@ -42,7 +43,9 @@ All Studio state queries, draft validations, atomic `SIGHUP` publishes, Kill Swi
   - Unsaved draft pill (`未发布草稿 (N)` with `放弃` and `校验并应用 (SIGHUP)`).
   - Emergency `Kill Switch` toggle (displays full-width fail-closed `503 gateway_killed` banner when active).
 - **Fail-Closed Validation & Disconnect Preservation**:
-  - Deleting or disabling an upstream referenced by any `routes[].default_upstream` is intercepted before publish (`TestBrokenFileIsKept`), keeping the active `rev` untouched and opening `StudioModal` (`validation_error`) with a direct jump action to the offending Agent route.
+  - Deleting or disabling an upstream referenced by any `routes[].default_upstream`, or leaving an upstream `host` blank, is intercepted locally before publish (`TestBrokenFileIsKept`), keeping the active `rev` untouched and opening `StudioModal` (`validation_error`) with a direct jump action to the offending Agent route or upstream.
+  - `serializePolicyDraftYaml()` quotes user-editable string scalars (`listen.host`, `id`, `plugin`, `host`, `base_path_prefix`, `agent`, `default_upstream`, `override_model`, `reasoning_override_model`, `reasoning_model_suffix`) via `yamlQuote(...)` so `#` characters are never truncated by `policy_loader` inline-comment stripping.
+  - Write-only credential updates (`saveUpstreamCredential`) persist immediately to `cf_config` and sync `committedUpstreams_` without marking the `policy.yaml` draft dirty (`dirtyCount` unchanged), so clicking `放弃` never reverts persisted `credMask`/health state.
   - When `lexweird` disconnects or returns a server-side validation error, Studio displays `Disconnected` / inline diagnostics and **preserves the unsaved local draft (`dirtyCount` and edited fields) without data loss**.
 
 ## 4. MVP 1.0 Pages & Interaction Contracts
@@ -57,6 +60,6 @@ All Studio state queries, draft validations, atomic `SIGHUP` publishes, Kill Swi
    - Five Agent cards (`ZCode`, `Claude Code`, `Codex CLI`, `Gemini CLI`, `Default`) with one-click endpoint copy, 4-state attach badge (`未接入` / `Wrap 零侵入` / `已托管 · 可无痕还原` / `⚠️ 配置已漂移`, plus `上游不可用 (fail-closed)` and `🔒 企业已禁用`), default upstream + Tier pill, and model/thinking summary.
    - **Tab 1 (`路由与思考映射`)**: `default_upstream`, `allowed_tiers`, `confidential_min_tier`, `override_model`, `reasoning_override_model`, `reasoning_model_suffix`, `reasoning_effort_max`, and real-time `Live Route Preview` enforcing `reasoning_override_model > override_model > client model`, idempotent suffix append, and strictly downward `reasoning_effort_max` clamping.
    - **Tab 2 (`接入方式`)**:
-     - **Wrap zero-invasion mode**: exact command copy, default system terminal launch, and environment variable preview (`claude` omits `/v1` to prevent `400 duplicate_v1_prefix`; `codex` includes `/v1`).
+     - **Wrap zero-invasion mode**: exact command copy, default system terminal launch (disabled in QML and fail-closed in `StudioController::launchWrapInDefaultTerminal` for `default` template containing `<your-agent-cmd>` and enterprise-blocked clients), and environment variable preview (`claude` omits `/v1` to prevent `400 duplicate_v1_prefix`; `codex` includes `/v1`).
      - **Opt-In reversible hosting**: unified Diff confirmation modal before write, backup SHA-256 display, one-click lossless restore, and 3-way Drift resolution (`查看 Diff`, `覆盖为托管配置`, `还原托管前备份`).
 3. **MVP 1.1 Placeholders**: Sidebar retains disabled/placeholder entries for Live Traffic Waterfall, Audit Replay, and Policy Sandbox (out of scope for MVP 1.0).

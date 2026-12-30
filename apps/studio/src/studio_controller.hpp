@@ -28,6 +28,7 @@ class StudioController : public QObject {
   Q_PROPERTY(quint64 activeRev READ activeRev NOTIFY stateChanged)
   Q_PROPERTY(QString listenHost READ listenHost NOTIFY stateChanged)
   Q_PROPERTY(int listenPort READ listenPort NOTIFY stateChanged)
+  Q_PROPERTY(int listenWorkers READ listenWorkers NOTIFY stateChanged)
   Q_PROPERTY(bool noCrossTierFailover READ noCrossTierFailover NOTIFY stateChanged)
   Q_PROPERTY(bool noCrossTierFailoverLocked READ noCrossTierFailoverLocked NOTIFY stateChanged)
   Q_PROPERTY(int dirtyCount READ dirtyCount NOTIFY stateChanged)
@@ -90,6 +91,7 @@ class StudioController : public QObject {
   [[nodiscard]] quint64 activeRev() const noexcept { return activeRev_; }
   [[nodiscard]] QString listenHost() const { return listenHost_; }
   [[nodiscard]] int listenPort() const noexcept { return listenPort_; }
+  [[nodiscard]] int listenWorkers() const noexcept { return listenWorkers_; }
   [[nodiscard]] bool noCrossTierFailover() const noexcept {
     return noCrossTierFailover_;
   }
@@ -246,6 +248,7 @@ class StudioController : public QObject {
   quint64 activeRev_{1};
   QString listenHost_{QStringLiteral("127.0.0.1")};
   int listenPort_{3425};
+  int listenWorkers_{4};
   QString modeLabel_{QStringLiteral("Personal · Local")};
   QString storageHeadline_{QStringLiteral("Local · RocksDB (4 CFs)")};
   QString storageEndpoint_{QStringLiteral("IPC: ~/.lexweir/ctl.sock")};

@@ -1332,6 +1332,141 @@ TEST(ControlPlaneRocksDbAndIpc, SlowProbeDoesNotBlockUrgentKillSwitchOrStatusQue
   stub.stop();
 }
 
+TEST(ControlPlaneRocksDbAndIpc,
+     StatusQueryReturnsFullPolicyConfigWithoutSecretsForLosslessRoundTrip) {
+  TempDirGuard tmp("status_full");
+  const auto opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  const std::string rich_yaml =
+      "no_cross_tier_failover: true\n"
+      "audit_only: false\n"
+      "listen:\n"
+      "  host: \"127.0.0.1\"\n"
+      "  port: 3425\n"
+      "  workers: 3\n"
+      "upstreams:\n"
+      "  - id: \"corp_private\"\n"
+      "    host: \"10.88.0.7\"\n"
+      "    port: 8001\n"
+      "    tls: false\n"
+      "    base_path_prefix: \"/internal/v1\"\n"
+      "    protocol: openai_chat\n"
+      "    tool_mode: native\n"
+      "    trust_tier: local_private\n"
+      "    auth_mode: none\n"
+      "    weight: 120\n"
+      "    cooldown_sec: 15\n"
+      "  - id: \"custom_web2api\"\n"
+      "    plugin: \"gemini-web\"\n"
+      "    host: \"127.0.0.1\"\n"
+      "    port: 8888\n"
+      "    tls: false\n"
+      "    base_path_prefix: \"/v1\"\n"
+      "    protocol: openai_chat\n"
+      "    tool_mode: xml_shim\n"
+      "    trust_tier: web_session_sidecar\n"
+      "    auth_mode: replace\n"
+      "    weight: 50\n"
+      "    cooldown_sec: 30\n"
+      "routes:\n"
+      "  - agent: zcode\n"
+      "    default_upstream: \"custom_web2api\"\n"
+      "    allowed_tiers: [local_private, web_session_sidecar]\n"
+      "    confidential_min_tier: local_private\n"
+      "    override_model: \"gemini-2.5-pro\"\n"
+      "    reasoning_override_model: \"gemini-2.5-pro-thinking\"\n"
+      "    reasoning_model_suffix: \"@think=high\"\n"
+      "    reasoning_effort_max: high\n"
+      "  - agent: default\n"
+      "    default_upstream: \"corp_private\"\n"
+      "    allowed_tiers: [local_private]\n"
+      "    confidential_min_tier: enterprise_zdr\n";
+
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(rich_yaml, 5);
+  ASSERT_TRUE(parsed.ok) << parsed.error_message;
+  // Inject a secret bearer token in memory to verify status_query NEVER exposes it.
+  auto policy_with_secret =
+      std::make_shared<lexweir::policy::RuntimeGatewayPolicy>(*parsed.policy);
+  policy_with_secret->upstreams[0].upstream_bearer_token = "sk-TOP-SECRET-NEVER-LEAK";
+
+  lexweir::policy::RcuGatewayPolicyManager policy_mgr(policy_with_secret);
+  lexweir::cli::ControlPlaneIpcServer ipc(store, policy_mgr);
+  lexweir::cli::ControlPlaneEndpointConfig ep;
+  ep.endpoint_path = (tmp.path / "ctl.sock").string();
+  ASSERT_TRUE(ipc.start(ep, err)) << err;
+
+  lexweir::cli::ControlPlaneIpcClient client(ipc.endpoint_path(), ipc.session_token());
+  std::string resp;
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"status_query\",\"include_upstreams\":true,\"include_routes\":true}",
+      resp,
+      err)) << err;
+
+  // Secret token must NEVER appear in status_query output.
+  EXPECT_TRUE(resp.find("sk-TOP-SECRET-NEVER-LEAK") == std::string::npos);
+
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_TRUE(doc["ok"].get_bool().value());
+  EXPECT_EQ(doc["listen_workers"].get_uint64().value(), 3u);
+
+  simdjson::dom::array ups = doc["upstreams"].get_array().value();
+  ASSERT_EQ(ups.size(), 2u);
+  EXPECT_EQ(ups.at(0)["id"].get_string().value(), "corp_private");
+  EXPECT_EQ(ups.at(0)["host"].get_string().value(), "10.88.0.7");
+  EXPECT_EQ(ups.at(0)["port"].get_uint64().value(), 8001u);
+  EXPECT_FALSE(ups.at(0)["tls"].get_bool().value());
+  EXPECT_EQ(ups.at(0)["base_path_prefix"].get_string().value(), "/internal/v1");
+  EXPECT_EQ(ups.at(0)["plugin"].get_string().value(), "");
+  EXPECT_EQ(ups.at(0)["protocol"].get_string().value(), "openai_chat");
+  EXPECT_EQ(ups.at(0)["tool_mode"].get_string().value(), "native");
+  EXPECT_EQ(ups.at(0)["trust_tier"].get_string().value(), "local_private");
+  EXPECT_EQ(ups.at(0)["auth_mode"].get_string().value(), "none");
+  EXPECT_EQ(ups.at(0)["weight"].get_uint64().value(), 120u);
+  EXPECT_EQ(ups.at(0)["cooldown_sec"].get_uint64().value(), 15u);
+
+  EXPECT_EQ(ups.at(1)["id"].get_string().value(), "custom_web2api");
+  EXPECT_EQ(ups.at(1)["host"].get_string().value(), "127.0.0.1");
+  EXPECT_EQ(ups.at(1)["port"].get_uint64().value(), 8888u);
+  EXPECT_FALSE(ups.at(1)["tls"].get_bool().value());
+  EXPECT_EQ(ups.at(1)["plugin"].get_string().value(), "gemini-web");
+  EXPECT_EQ(ups.at(1)["tool_mode"].get_string().value(), "xml_shim");
+  EXPECT_EQ(ups.at(1)["auth_mode"].get_string().value(), "replace");
+
+  simdjson::dom::array routes = doc["routes"].get_array().value();
+  ASSERT_EQ(routes.size(), 2u);
+  EXPECT_EQ(routes.at(0)["agent"].get_string().value(), "zcode");
+  EXPECT_EQ(routes.at(0)["default_upstream"].get_string().value(), "custom_web2api");
+  EXPECT_EQ(routes.at(0)["confidential_min_tier"].get_string().value(), "local_private");
+  EXPECT_EQ(routes.at(0)["override_model"].get_string().value(), "gemini-2.5-pro");
+  EXPECT_EQ(routes.at(0)["reasoning_override_model"].get_string().value(),
+            "gemini-2.5-pro-thinking");
+  EXPECT_EQ(routes.at(0)["reasoning_model_suffix"].get_string().value(), "@think=high");
+  EXPECT_EQ(routes.at(0)["reasoning_effort_max"].get_string().value(), "high");
+  simdjson::dom::array zcode_tiers = routes.at(0)["allowed_tiers"].get_array().value();
+  ASSERT_EQ(zcode_tiers.size(), 2u);
+  EXPECT_EQ(zcode_tiers.at(0).get_string().value(), "local_private");
+  EXPECT_EQ(zcode_tiers.at(1).get_string().value(), "web_session_sidecar");
+
+  EXPECT_EQ(routes.at(1)["agent"].get_string().value(), "default");
+  EXPECT_EQ(routes.at(1)["default_upstream"].get_string().value(), "corp_private");
+
+  // Explicitly setting include_routes=false returns empty routes[].
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"status_query\",\"include_upstreams\":true,\"include_routes\":false}",
+      resp,
+      err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_EQ(doc["routes"].get_array().value().size(), 0u);
+
+  ipc.stop();
+}
+
 int main(int argc, char** argv) {
   if (argc > 0 && argv[0] != nullptr) {
     std::error_code ec;

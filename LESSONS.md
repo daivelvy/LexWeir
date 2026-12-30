@@ -142,6 +142,14 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Emit multi-line `hint: ...` noise on `stderr` alongside valid JSON on `stdout` (exit `0`) in `scripts/agent/merge_pr_test.sh` and `scripts/agent/post_review_test.sh`, asserting clean JSON parsing on exit `0` and fail-closed `stderr` diagnostics on non-zero `gh` exit.
 - `Seen 1×` (2026-12-28)
 
+### Hydrate full policy documents (never partial runtime status projections) before full-replacement YAML publish, and assert end-to-end fetch -> single-field edit -> `parse_gateway_policy_yaml` lossless round-trips
+
+- **Why & Evidence**: During PR #54 review of `apps/studio/` (`LocalUdsControlPlaneClient::fetchSnapshot()` + `src/cli/control_plane_ipc.cpp::handle_status_query`), `status_query` projected only runtime summary fields (`id`, `trust_tier`, `weight`, `cooldown_sec`, cooldown state) while omitting `host`, `port`, `tls`, `base_path_prefix`, `plugin`, `protocol`, `tool_mode`, `auth_mode`, `listen_workers`, and `routes[]`. Meanwhile, `LocalUdsControlPlaneClient` fell back to struct defaults (`api.example.com`, `4982`, `defaultDemoAgents()`) and `StudioController::validateAndApplyChanges()` published a full-replacement `policy.yaml`. Because mock ViewModel tests and raw UDS transport tests were isolated from each other, both passed green even though editing a single field against a real `lexweird` daemon clobbered the live policy.
+- **How to Test**:
+  - Return complete non-secret policy configuration (`listen_workers`, all `upstreams[]` fields without `upstream_bearer_token`, and active `routes[]`) from `status_query`, fail closed in `LocalUdsControlPlaneClient::fetchSnapshot()` if `host` or `routes` is missing, and quote user-editable YAML scalars (`yamlQuote`) so `policy_loader::strip_inline_comment` never truncates `#`.
+  - Assert an end-to-end `StudioController` + `LocalUdsControlPlaneClient` test (`fetchSnapshot` -> single-field edit -> `validateAndApplyChanges` -> server `parse_gateway_policy_yaml`) verifies zero field clobbering across custom ports, plugins, `workers`, and `routes[]`, plus `StatusQueryReturnsFullPolicyConfigWithoutSecretsForLosslessRoundTrip` in `tests/cli/control_plane_test.cpp`.
+- `Seen 1×` (2026-12-30)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*

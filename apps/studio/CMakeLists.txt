@@ -118,6 +118,8 @@ if(LEXWEIR_STUDIO_BUILD_TESTS)
 
   qt_add_executable(lexweir_studio_viewmodel_test
     tests/studio_viewmodel_test.cpp
+    ../../src/policy/agent_router.cpp
+    ../../src/policy/policy_loader.cpp
   )
 
   target_link_libraries(lexweir_studio_viewmodel_test PRIVATE
