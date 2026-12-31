@@ -503,15 +503,36 @@ SecretVault::SecretVault(core::SessionArena& session_arena,
                          SecretWipeReceipt* destroy_receipt_sink)
     : session_arena_(session_arena),
       config_(std::move(config)),
-      destroy_receipt_sink_(destroy_receipt_sink),
-      entries_(session_arena.resource()) {
+      destroy_receipt_sink_(destroy_receipt_sink) {
   if (shared_engine != nullptr) {
     engine_ = shared_engine;
   } else {
     owned_engine_ = std::make_unique<SecretDetectorEngine>();
     engine_ = owned_engine_.get();
   }
-  entries_.reserve(32);
+}
+
+SecretVault::VaultEntry& SecretVault::entry_at(std::size_t idx) noexcept {
+  if (idx < kInlineSlotCapacity) {
+    return inline_entries_[idx];
+  }
+  const std::size_t rel = idx - kInlineSlotCapacity;
+  return overflow_pages_[rel / kOverflowPageSlots][rel % kOverflowPageSlots];
+}
+
+const SecretVault::VaultEntry& SecretVault::entry_at(std::size_t idx) const noexcept {
+  if (idx < kInlineSlotCapacity) {
+    return inline_entries_[idx];
+  }
+  const std::size_t rel = idx - kInlineSlotCapacity;
+  return overflow_pages_[rel / kOverflowPageSlots][rel % kOverflowPageSlots];
+}
+
+SecretSlotSummary& SecretVault::summary_at(std::size_t idx) noexcept {
+  if (slot_count_ <= kInlineSlotCapacity) {
+    return inline_summaries_[idx];
+  }
+  return overflow_summaries_[idx];
 }
 
 SecretVault::~SecretVault() {
@@ -571,27 +592,52 @@ std::optional<std::size_t> SecretVault::intern_secret(
   }
 
   // Deduplicate existing session secrets so identical tokens keep the same slot ID.
-  for (std::size_t i = 0; i < entries_.size(); ++i) {
-    const VaultEntry& entry = entries_[i];
+  for (std::size_t i = 0; i < slot_count_; ++i) {
+    const VaultEntry& entry = entry_at(i);
     if (entry.plaintext_len == plaintext.size() &&
         std::memcmp(entry.plaintext_ptr, plaintext.data(), plaintext.size()) == 0) {
-      ++summaries_[i].occurrences;
+      ++summary_at(i).occurrences;
       return i;
     }
   }
 
   const std::size_t slot_limit =
       std::min<std::size_t>(config_.max_slots, 65535u);
-  if (entries_.size() >= slot_limit) {
+  if (slot_count_ >= slot_limit) {
     return std::nullopt;
   }
 
   try {
+    VaultEntry* target_entry = nullptr;
+    if (slot_count_ < kInlineSlotCapacity) {
+      target_entry = &inline_entries_[slot_count_];
+    } else {
+      const std::size_t rel = slot_count_ - kInlineSlotCapacity;
+      const std::size_t page_idx = rel / kOverflowPageSlots;
+      const std::size_t page_off = rel % kOverflowPageSlots;
+      if (page_idx >= overflow_pages_.size()) {
+        void* page_mem = session_arena_.resource()->allocate(
+            sizeof(VaultEntry) * kOverflowPageSlots, alignof(VaultEntry));
+        auto* page_ptr = static_cast<VaultEntry*>(page_mem);
+        for (std::size_t k = 0; k < kOverflowPageSlots; ++k) {
+          page_ptr[k] = VaultEntry{};
+        }
+        overflow_pages_.push_back(page_ptr);
+      }
+      target_entry = &overflow_pages_[page_idx][page_off];
+
+      if (overflow_summaries_.empty()) {
+        overflow_summaries_.reserve(kInlineSlotCapacity * 2);
+        overflow_summaries_.assign(inline_summaries_.begin(), inline_summaries_.end());
+      }
+      overflow_summaries_.reserve(slot_count_ + 1);
+    }
+
     void* raw_mem = session_arena_.resource()->allocate(plaintext.size(), 1);
     auto* char_mem = static_cast<char*>(raw_mem);
     std::memcpy(char_mem, plaintext.data(), plaintext.size());
 
-    const std::uint32_t slot_one_based = static_cast<std::uint32_t>(entries_.size() + 1);
+    const std::uint32_t slot_one_based = static_cast<std::uint32_t>(slot_count_ + 1);
     VaultEntry entry;
     entry.plaintext_ptr = char_mem;
     entry.plaintext_len = plaintext.size();
@@ -606,10 +652,16 @@ std::optional<std::size_t> SecretVault::intern_secret(
     summary.original_byte_len = plaintext.size();
     summary.occurrences = 1;
 
-    entries_.push_back(entry);
-    summaries_.push_back(summary);
+    if (slot_count_ < kInlineSlotCapacity) {
+      inline_summaries_[slot_count_] = summary;
+    } else {
+      overflow_summaries_.push_back(summary);
+    }
+    *target_entry = entry;
+    const std::size_t new_index = slot_count_;
+    ++slot_count_;
     created_new = true;
-    return entries_.size() - 1;
+    return new_index;
   } catch (...) {
     return std::nullopt;
   }
@@ -717,7 +769,7 @@ VaultTextResult SecretVault::vault_text(std::string_view input,
       if (span.begin > cursor) {
         out_buf.insert(out_buf.end(), input.data() + cursor, input.data() + span.begin);
       }
-      const auto& ph = entries_[span.slot_index].placeholder;
+      const auto& ph = entry_at(span.slot_index).placeholder;
       out_buf.insert(out_buf.end(), ph.begin(), ph.end());
       cursor = span.end;
       ++res.replacements_made;
@@ -755,7 +807,7 @@ std::optional<std::string_view> SecretVault::register_secret(
   if (!idx.has_value()) {
     return std::nullopt;
   }
-  const auto& ph = entries_[*idx].placeholder;
+  const auto& ph = entry_at(*idx).placeholder;
   return std::string_view(ph.data(), ph.size());
 }
 
@@ -776,10 +828,10 @@ std::optional<std::string_view> SecretVault::lookup(
       (static_cast<std::size_t>(d1) << 8) |
       (static_cast<std::size_t>(d2) << 4) |
       static_cast<std::size_t>(d3);
-  if (one_based == 0 || one_based > entries_.size()) {
+  if (one_based == 0 || one_based > slot_count_) {
     return std::nullopt;
   }
-  const VaultEntry& entry = entries_[one_based - 1];
+  const VaultEntry& entry = entry_at(one_based - 1);
   if (entry.plaintext_ptr == nullptr) {
     return std::nullopt;
   }
@@ -787,12 +839,24 @@ std::optional<std::string_view> SecretVault::lookup(
 }
 
 void SecretVault::scrub_entries_only() noexcept {
-  for (auto& entry : entries_) {
+  for (std::size_t i = 0; i < slot_count_; ++i) {
+    VaultEntry& entry = entry_at(i);
     if (entry.plaintext_ptr != nullptr && entry.plaintext_len > 0) {
       core::secure_zero(entry.plaintext_ptr, entry.plaintext_len);
       entry.plaintext_ptr = nullptr;
       entry.plaintext_len = 0;
     }
+  }
+  for (VaultEntry* page : overflow_pages_) {
+    if (page != nullptr) {
+      core::secure_zero(page, sizeof(VaultEntry) * kOverflowPageSlots);
+    }
+  }
+  core::secure_zero(inline_entries_.data(), sizeof(inline_entries_));
+  core::secure_zero(inline_summaries_.data(), sizeof(inline_summaries_));
+  if (!overflow_summaries_.empty()) {
+    core::secure_zero(overflow_summaries_.data(),
+                      overflow_summaries_.size() * sizeof(SecretSlotSummary));
   }
 }
 
@@ -803,16 +867,19 @@ SecretWipeReceipt SecretVault::wipe_session() noexcept {
     return receipt;
   }
 
-  receipt.slots_wiped = static_cast<std::uint32_t>(entries_.size());
-  for (const auto& entry : entries_) {
-    receipt.plaintext_bytes_wiped += entry.plaintext_len;
+  receipt.slots_wiped = static_cast<std::uint32_t>(slot_count_);
+  for (std::size_t i = 0; i < slot_count_; ++i) {
+    receipt.plaintext_bytes_wiped += entry_at(i).plaintext_len;
   }
   receipt.spillover_blocks_wiped = session_arena_.spillover_count();
   receipt.arena_inline_bytes_wiped = core::SessionArena::kInlineBytes;
 
   scrub_entries_only();
-  entries_.clear();
-  entries_.shrink_to_fit();
+  overflow_pages_.clear();
+  overflow_pages_.shrink_to_fit();
+  overflow_summaries_.clear();
+  overflow_summaries_.shrink_to_fit();
+  slot_count_ = 0;
   session_arena_.wipe_and_reset();
 
   wiped_ = true;

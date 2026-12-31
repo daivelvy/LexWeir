@@ -126,6 +126,7 @@ class HoldBackRestorer final : public PipelineHook {
   void flush_anthropic_channels(ArenaJsonWriter& out) noexcept;
   void flush_openai_channels(ArenaJsonWriter& out) noexcept;
   void flush_all_channels(ArenaJsonWriter& out) noexcept;
+  void emit_pending_anthropic_delta_event(ArenaJsonWriter& out) noexcept;
 
   void emit_anthropic_frame(RestoreChannel channel,
                             std::uint32_t block_index,
@@ -149,6 +150,8 @@ class HoldBackRestorer final : public PipelineHook {
   std::size_t line_len_{0};
   bool line_overflowed_{false};
   bool saw_anthropic_event_line_{false};
+  bool pending_anthropic_delta_event_{false};
+  bool pending_anthropic_delta_event_had_cr_{false};
 
   alignas(64) std::array<std::uint8_t, kMaxSseLineBytes + simdjson::SIMDJSON_PADDING>
       parse_scratch_{};

@@ -198,10 +198,14 @@ class SecretVault {
 
   // Zero-plaintext summaries of all vaulted slots in this session.
   [[nodiscard]] std::span<const SecretSlotSummary> slot_summaries() const noexcept {
-    return std::span<const SecretSlotSummary>(summaries_.data(), summaries_.size());
+    if (slot_count_ <= kInlineSlotCapacity) {
+      return std::span<const SecretSlotSummary>(inline_summaries_.data(), slot_count_);
+    }
+    return std::span<const SecretSlotSummary>(overflow_summaries_.data(),
+                                              overflow_summaries_.size());
   }
 
-  [[nodiscard]] std::size_t slot_count() const noexcept { return entries_.size(); }
+  [[nodiscard]] std::size_t slot_count() const noexcept { return slot_count_; }
   [[nodiscard]] bool is_wiped() const noexcept { return wiped_; }
 
   // Physically wipes all SessionArena-resident plaintext buffers and resets
@@ -209,11 +213,18 @@ class SecretVault {
   SecretWipeReceipt wipe_session() noexcept;
 
  private:
+  static constexpr std::size_t kInlineSlotCapacity = 8;
+  static constexpr std::size_t kOverflowPageSlots = 8;
+
   struct VaultEntry {
     char* plaintext_ptr{nullptr};
     std::size_t plaintext_len{0};
     std::array<char, kSecretPlaceholderLength> placeholder{};
   };
+
+  [[nodiscard]] VaultEntry& entry_at(std::size_t idx) noexcept;
+  [[nodiscard]] const VaultEntry& entry_at(std::size_t idx) const noexcept;
+  [[nodiscard]] SecretSlotSummary& summary_at(std::size_t idx) noexcept;
 
   [[nodiscard]] bool is_allowlisted(std::string_view candidate) const noexcept;
   [[nodiscard]] std::optional<std::size_t> intern_secret(
@@ -231,8 +242,14 @@ class SecretVault {
   const SecretDetectorEngine* engine_{nullptr};
   SecretWipeReceipt* destroy_receipt_sink_{nullptr};
 
-  std::pmr::vector<VaultEntry> entries_;
-  std::vector<SecretSlotSummary> summaries_;
+  // Keep the first 8 slot descriptors and summaries inline and allocate fixed
+  // 256B overflow descriptor pages in SessionArena so unsynchronized_pool_resource
+  // never pre-allocates >=1KB multi-block slabs on Linux libstdc++.
+  std::size_t slot_count_{0};
+  std::array<VaultEntry, kInlineSlotCapacity> inline_entries_{};
+  std::vector<VaultEntry*> overflow_pages_{};
+  std::array<SecretSlotSummary, kInlineSlotCapacity> inline_summaries_{};
+  std::vector<SecretSlotSummary> overflow_summaries_{};
   bool wiped_{false};
 };
 

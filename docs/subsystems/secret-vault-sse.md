@@ -21,7 +21,7 @@
   - Classifies candidates into `CharsetClass::kHex`, `CharsetClass::kBase64`, or `CharsetClass::kMixed` and enforces Shannon entropy thresholds: **Hex `>= 3.0`**, **Base64 / mixed `>= 3.6`**.
 - **Fixed 16-Byte Placeholders & Exclusive `SessionArena` Storage**:
   - Maps each deduplicated secret to a fixed 16-byte `__LEXW_SEC_XXXX_` slot ID (`O(1)` zero-heap hex-index lookup in `SecretVault::lookup`).
-  - Allocates plaintext bytes exclusively inside `core::SessionArena` (16KB inline + `SecureTrackingResource` spillovers). Both explicit `wipe_session()` and `~SecretVault()` scrub every slot and reset `SessionArena` via `core::secure_zero`, emitting a zero-plaintext `SecretWipeReceipt`.
+  - Allocates plaintext bytes exclusively inside `core::SessionArena` (16KB inline + `SecureTrackingResource` spillovers), while keeping the first 8 slot descriptors and summaries inline (+ fixed `256B` segmented overflow pages in `SessionArena`) so `std::pmr::unsynchronized_pool_resource` never pre-allocates `>= 1KB` multi-block slabs on Linux `libstdc++`. Both explicit `wipe_session()` and `~SecretVault()` scrub every plaintext slot, descriptor page, and slot summary and reset `SessionArena` via `core::secure_zero`, emitting a zero-plaintext `SecretWipeReceipt`.
   - Exposes zero-plaintext `SecretSlotSummary` records (`slot_id`, `detector_kind`, `charset_class`, `shannon_entropy`, `masked_preview` formatted as `****` + last 4 printable ASCII chars or `****`, `original_byte_len`, `occurrences`) for downstream audit and X-Ray v2 IPC layers.
 
 ## 3. Dual-Layer SSE `HoldBackRestorer`
@@ -32,7 +32,7 @@
   2. `input_json_delta` (Anthropic `delta.partial_json`, **secondary inner JSON string escape** before outer SSE serialization)
   3. `delta.content` (OpenAI `choices[].delta.content`, single-level JSON escape)
   4. `function.arguments` (OpenAI `choices[].delta.tool_calls[].function.arguments`, **secondary inner JSON string escape** before outer SSE serialization)
-- Handles overlapping prefixes (e.g., `___LEXW_SEC_0001_`, `__LEXW_SEC___LEXW_SEC_0001_`) via KMP-equivalent shift without losing matches, passes unknown slot IDs through verbatim, and flushes held bytes ahead of `content_block_stop` / `message_delta` / `message_stop` / `finish_reason` / `data: [DONE]` / EOF (`on_response_end`).
+- Handles overlapping prefixes (e.g., `___LEXW_SEC_0001_`, `__LEXW_SEC___LEXW_SEC_0001_`) via KMP-equivalent shift without losing matches, passes unknown slot IDs through verbatim, defers Anthropic `event: content_block_delta` headers until any held residual frame from a prior channel or `index` switch is flushed (preserving strict `event:`/`data:` SSE framing even if upstream omits `content_block_stop`), and flushes held bytes ahead of `content_block_stop` / `message_delta` / `message_stop` / `finish_reason` / `data: [DONE]` / EOF (`on_response_end`).
 - Steady-state chunk processing allocates exclusively from `core::ChunkArena` (`ArenaJsonWriter` + `std::pmr::vector`) and achieves **0 global heap allocations** when callers invoke `ChunkArena::reset_chunk()` after each frame flush.
 
 ## 4. Context Slimming (`LogCompactor` & Strictly Opt-In `AstFoldingHook`)

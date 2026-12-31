@@ -425,6 +425,85 @@ TEST(HoldBackRestorerTest, OverlappingPrefixesUnknownSlotAndTruncatedEofLossless
   EXPECT_EQ(restorer.channel_hold_len(RestoreChannel::kOpenAiDeltaContent), 0u);
 }
 
+TEST(HoldBackRestorerTest,
+     AnthropicEventHeaderAlignedWhenSwitchingChannelOrBlockIndexWithoutStop) {
+  using namespace lexweir::pipeline;
+
+  lexweir::core::SessionArena sa;
+  lexweir::core::ChunkArena ca;
+  SecretVault vault(sa);
+  ASSERT_TRUE(vault.register_secret("RESTORED_VAL_7788").has_value());
+
+  // Synthetic/abnormal upstream Anthropic stream that switches directly from
+  // index=0 text_delta (with held "__LEXW_SEC_" prefix) to index=1 input_json_delta
+  // (also leaving held "__LEXW_"), and then directly to index=2 input_json_delta
+  // WITHOUT emitting intermediate `event: content_block_stop` frames.
+  const std::string wire =
+      "event: content_block_delta\n"
+      "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"head __LEXW_SEC_\"}}\n\n"
+      "event: content_block_delta\n"
+      "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":\\\"__LEXW_SEC_0001_\\\",\\\"tail\\\":\\\"__LEXW_\"}}\n\n"
+      "event: content_block_delta\n"
+      "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"b\\\":1}\"}}\n\n"
+      "event: message_stop\n"
+      "data: {\"type\":\"message_stop\"}\n\n";
+
+  HoldBackRestorer restorer(vault);
+  for (std::size_t csz : {std::size_t{1}, std::size_t{3}, std::size_t{7},
+                          std::size_t{16}, std::size_t{64}}) {
+    restorer.reset();
+    const std::string out = feed_all_chunks(restorer, wire, csz, ca);
+    ASSERT_FALSE(out.empty()) << "Empty output at chunk_size=" << csz;
+
+    // Validate strict SSE event framing: every non-empty event block separated by
+    // "\n\n" MUST have exactly 1 `event:` header followed by 1 `data:` line.
+    std::size_t pos = 0;
+    std::size_t blocks_checked = 0;
+    while (pos < out.size()) {
+      const std::size_t sep = out.find("\n\n", pos);
+      const std::size_t end = (sep == std::string::npos) ? out.size() : sep;
+      const std::string_view block(out.data() + pos, end - pos);
+      pos = (sep == std::string::npos) ? out.size() : (sep + 2);
+      if (block.empty()) {
+        continue;
+      }
+      ++blocks_checked;
+      std::size_t event_lines = 0;
+      std::size_t data_lines = 0;
+      std::size_t lpos = 0;
+      while (lpos < block.size()) {
+        const std::size_t nl = block.find('\n', lpos);
+        const std::size_t lend = (nl == std::string_view::npos) ? block.size() : nl;
+        std::string_view line = block.substr(lpos, lend - lpos);
+        if (!line.empty() && line.back() == '\r') {
+          line.remove_suffix(1);
+        }
+        if (line.substr(0, 6) == "event:") {
+          ++event_lines;
+        } else if (line.substr(0, 5) == "data:") {
+          ++data_lines;
+        }
+        lpos = (nl == std::string_view::npos) ? block.size() : (nl + 1);
+      }
+      EXPECT_EQ(event_lines, 1u)
+          << "Duplicate or missing `event:` header at chunk_size=" << csz
+          << " in SSE block:\n"
+          << block;
+      EXPECT_EQ(data_lines, 1u)
+          << "Missing or merged `data:` line at chunk_size=" << csz
+          << " in SSE block:\n"
+          << block;
+    }
+    EXPECT_EQ(blocks_checked, 6u) << "Expected 5 delta frames (2 flushed + 3 live) + 1 stop";
+
+    ParsedSseStreams parsed;
+    ASSERT_TRUE(parse_sse_output(out, parsed));
+    EXPECT_EQ(parsed.anthropic_text, "head __LEXW_SEC_");
+    EXPECT_EQ(parsed.anthropic_partial_json,
+              "{\"a\":\"RESTORED_VAL_7788\",\"tail\":\"__LEXW_{\"b\":1}");
+  }
+}
+
 TEST(HoldBackRestorerTest, SteadyStateStreamingTenThousandFramesZeroGlobalHeapAllocations) {
   using namespace lexweir::pipeline;
 

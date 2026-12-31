@@ -54,6 +54,7 @@ TEST(SecretVaultTest, Stage1PrefilterSkipsCleanSourceCodeZeroCopy) {
   EXPECT_EQ(res.output.data(), kCleanCode.data());
   EXPECT_EQ(res.output.size(), kCleanCode.size());
   EXPECT_EQ(vault.slot_count(), 0u);
+  EXPECT_EQ(session_arena.spillover_count(), 0u);
 }
 
 TEST(SecretVaultTest, Stage2Re2CapturesProvidersConnUriJwtPemAndDeduplicates) {
@@ -93,6 +94,9 @@ TEST(SecretVaultTest, Stage2Re2CapturesProvidersConnUriJwtPemAndDeduplicates) {
   EXPECT_EQ(res.new_slots_created, 6u);
   EXPECT_EQ(res.replacements_made, 7u);
   EXPECT_EQ(vault.slot_count(), 6u);
+  EXPECT_EQ(session_arena.spillover_count(), 0u);
+  EXPECT_TRUE(raw_span_contains(session_arena.raw_inline_view(), openai_key));
+  EXPECT_TRUE(raw_span_contains(session_arena.raw_inline_view(), pem));
 
   // None of the plaintext secrets may survive in redacted output
   EXPECT_TRUE(res.output.find(aws_key) == std::string_view::npos);
@@ -197,6 +201,7 @@ TEST(SecretVaultTest, Stage3AllowlistAndCharsetAwareShannonEntropyBoundaries) {
 
   // Only kHexAt and kB64Above should be vaulted
   EXPECT_EQ(res.new_slots_created, 2u);
+  EXPECT_EQ(session_arena.spillover_count(), 0u);
   EXPECT_TRUE(res.allowlisted_skipped >= 3u);
   EXPECT_TRUE(res.low_entropy_skipped >= 2u);
 
@@ -239,6 +244,7 @@ TEST(SecretVaultTest, SessionArenaExclusiveStorageAndCanaryZeroLeakPhysicalWipe)
     ASSERT_EQ(vault.slot_count(), 1u);
 
     // Precondition: plaintext MUST live inside SessionArena inline buffer while active
+    EXPECT_EQ(session_arena.spillover_count(), 0u);
     ASSERT_TRUE(raw_span_contains(session_arena.raw_inline_view(), kCanarySecret))
         << "Live canary secret was not stored in SessionArena inline buffer!";
 
@@ -253,7 +259,10 @@ TEST(SecretVaultTest, SessionArenaExclusiveStorageAndCanaryZeroLeakPhysicalWipe)
     EXPECT_EQ(receipt.slots_wiped, 1u);
     EXPECT_EQ(receipt.plaintext_bytes_wiped, kCanarySecret.size());
     EXPECT_EQ(receipt.arena_inline_bytes_wiped, lexweir::core::SessionArena::kInlineBytes);
+    EXPECT_EQ(receipt.spillover_blocks_wiped, 0u);
     EXPECT_TRUE(vault.is_wiped());
+    EXPECT_EQ(vault.slot_count(), 0u);
+    EXPECT_TRUE(vault.slot_summaries().empty());
     EXPECT_FALSE(vault.lookup("__LEXW_SEC_0001_").has_value());
 
     // Postcondition: neither full secret nor post-8-byte tail may survive!
@@ -274,12 +283,14 @@ TEST(SecretVaultTest, SessionArenaExclusiveStorageAndCanaryZeroLeakPhysicalWipe)
       const VaultTextResult res = vault.vault_text(
           "token=" + std::string(kCanarySecret), chunk_arena);
       ASSERT_TRUE(res.modified);
+      EXPECT_EQ(session_arena.spillover_count(), 0u);
       ASSERT_TRUE(raw_span_contains(session_arena.raw_inline_view(), kCanarySecret));
     }
 
     EXPECT_TRUE(dtor_receipt.wiped);
     EXPECT_EQ(dtor_receipt.slots_wiped, 1u);
     EXPECT_EQ(dtor_receipt.plaintext_bytes_wiped, kCanarySecret.size());
+    EXPECT_EQ(dtor_receipt.spillover_blocks_wiped, 0u);
     EXPECT_FALSE(raw_span_contains(session_arena.raw_inline_view(), kCanarySecret))
         << "SECURITY FAILURE: Canary secret survived ~SecretVault()!";
     EXPECT_FALSE(raw_span_contains(session_arena.raw_inline_view(), kCanaryTail))
@@ -299,12 +310,18 @@ TEST(SecretVaultTest, SessionArenaExclusiveStorageAndCanaryZeroLeakPhysicalWipe)
       ASSERT_TRUE(vault.register_secret(large_secret).has_value());
     }
     ASSERT_TRUE(session_arena.spillover_count() > 0u);
+    ASSERT_EQ(vault.slot_summaries().size(), 64u);
+    EXPECT_TRUE(vault.lookup("__LEXW_SEC_0008_").has_value());
+    EXPECT_TRUE(vault.lookup("__LEXW_SEC_0009_").has_value());
+    EXPECT_TRUE(vault.lookup("__LEXW_SEC_0040_").has_value());
 
     const SecretWipeReceipt receipt = vault.wipe_session();
     EXPECT_TRUE(receipt.wiped);
     EXPECT_EQ(receipt.slots_wiped, 64u);
     EXPECT_TRUE(receipt.spillover_blocks_wiped > 0u);
     EXPECT_EQ(session_arena.spillover_count(), 0u);
+    EXPECT_EQ(vault.slot_count(), 0u);
+    EXPECT_TRUE(vault.slot_summaries().empty());
   }
 }
 

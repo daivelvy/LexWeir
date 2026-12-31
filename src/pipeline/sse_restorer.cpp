@@ -241,6 +241,8 @@ void HoldBackRestorer::reset() noexcept {
   line_len_ = 0;
   line_overflowed_ = false;
   saw_anthropic_event_line_ = false;
+  pending_anthropic_delta_event_ = false;
+  pending_anthropic_delta_event_had_cr_ = false;
   restored_placeholders_ = 0;
   for (auto& ch : channels_) {
     ch = ChannelHoldState{};
@@ -408,6 +410,20 @@ void HoldBackRestorer::flush_all_channels(ArenaJsonWriter& out) noexcept {
   flush_openai_channels(out);
 }
 
+void HoldBackRestorer::emit_pending_anthropic_delta_event(
+    ArenaJsonWriter& out) noexcept {
+  if (!pending_anthropic_delta_event_) {
+    return;
+  }
+  out.append_raw("event: content_block_delta");
+  if (pending_anthropic_delta_event_had_cr_) {
+    out.append_char('\r');
+  }
+  out.append_char('\n');
+  pending_anthropic_delta_event_ = false;
+  pending_anthropic_delta_event_had_cr_ = false;
+}
+
 void HoldBackRestorer::process_sse_line(std::string_view raw_line,
                                         bool had_cr,
                                         bool has_newline,
@@ -415,25 +431,36 @@ void HoldBackRestorer::process_sse_line(std::string_view raw_line,
                                         std::pmr::vector<char>& restored_scratch,
                                         ArenaJsonWriter& out) noexcept {
   if (raw_line.empty()) {
+    emit_pending_anthropic_delta_event(out);
     write_line_ending(had_cr, has_newline, out);
     return;
   }
 
   // Handle Anthropic `event: <name>` headers so any held bytes flush BEFORE
-  // block/message termination headers arrive on the wire.
+  // block/message termination headers arrive on the wire. Defer
+  // `event: content_block_delta` until the paired `data:` line so mid-stream
+  // channel or block-index flushes never duplicate or orphan `event:` headers.
   if (raw_line.size() >= 6 && std::memcmp(raw_line.data(), "event:", 6) == 0) {
     saw_anthropic_event_line_ = true;
     const std::string_view ev_name = trim_ws(raw_line.substr(6));
+    if (ev_name == "content_block_delta" && has_newline) {
+      emit_pending_anthropic_delta_event(out);
+      pending_anthropic_delta_event_ = true;
+      pending_anthropic_delta_event_had_cr_ = had_cr;
+      return;
+    }
     if (ev_name == "content_block_stop" || ev_name == "content_block_start" ||
         ev_name == "message_delta" || ev_name == "message_stop") {
       flush_anthropic_channels(out);
     }
+    emit_pending_anthropic_delta_event(out);
     out.append_raw(raw_line);
     write_line_ending(had_cr, has_newline, out);
     return;
   }
 
   if (raw_line.size() < 5 || std::memcmp(raw_line.data(), "data:", 5) != 0) {
+    emit_pending_anthropic_delta_event(out);
     out.append_raw(raw_line);
     write_line_ending(had_cr, has_newline, out);
     return;
@@ -442,6 +469,7 @@ void HoldBackRestorer::process_sse_line(std::string_view raw_line,
   const std::string_view data_payload = trim_ws(raw_line.substr(5));
   if (data_payload == "[DONE]") {
     flush_all_channels(out);
+    emit_pending_anthropic_delta_event(out);
     out.append_raw(raw_line);
     write_line_ending(had_cr, has_newline, out);
     return;
@@ -449,6 +477,7 @@ void HoldBackRestorer::process_sse_line(std::string_view raw_line,
 
   if (data_payload.empty() || data_payload.front() != '{' ||
       data_payload.size() > max_json_doc_bytes_ || !parser_ready_) {
+    emit_pending_anthropic_delta_event(out);
     out.append_raw(raw_line);
     write_line_ending(had_cr, has_newline, out);
     return;
@@ -463,6 +492,7 @@ void HoldBackRestorer::process_sse_line(std::string_view raw_line,
                                   /*realloc_if_needed=*/false)
           .get(root) != simdjson::SUCCESS ||
       root.type() != simdjson::dom::element_type::OBJECT) {
+    emit_pending_anthropic_delta_event(out);
     out.append_raw(raw_line);
     write_line_ending(had_cr, has_newline, out);
     return;
@@ -476,6 +506,7 @@ void HoldBackRestorer::process_sse_line(std::string_view raw_line,
     if (anth_type == "content_block_stop" || anth_type == "content_block_start" ||
         anth_type == "message_delta" || anth_type == "message_stop") {
       flush_anthropic_channels(out);
+      emit_pending_anthropic_delta_event(out);
       out.append_raw(raw_line);
       write_line_ending(had_cr, has_newline, out);
       return;
@@ -517,6 +548,8 @@ void HoldBackRestorer::process_sse_line(std::string_view raw_line,
           const std::string_view restored_sv(restored_scratch.data(),
                                              restored_scratch.size());
 
+          emit_pending_anthropic_delta_event(out);
+
           // Re-serialize preserving all sibling keys in root and delta
           out.append_raw("data: {");
           bool first_root = true;
@@ -555,6 +588,7 @@ void HoldBackRestorer::process_sse_line(std::string_view raw_line,
       }
     }
 
+    emit_pending_anthropic_delta_event(out);
     out.append_raw(raw_line);
     write_line_ending(had_cr, has_newline, out);
     return;
@@ -617,6 +651,7 @@ void HoldBackRestorer::process_sse_line(std::string_view raw_line,
     }
 
     if (!frame_has_content && !frame_has_tool_args) {
+      emit_pending_anthropic_delta_event(out);
       out.append_raw(raw_line);
       write_line_ending(had_cr, has_newline, out);
       return;
@@ -649,6 +684,7 @@ void HoldBackRestorer::process_sse_line(std::string_view raw_line,
       }
     }
 
+    emit_pending_anthropic_delta_event(out);
     out.append_raw("data: {");
     bool first_root = true;
     for (auto rf : simdjson::dom::object(root)) {
@@ -812,6 +848,7 @@ void HoldBackRestorer::process_sse_line(std::string_view raw_line,
   }
 
   // Fallback for unrecognized JSON SSE lines: pass through verbatim.
+  emit_pending_anthropic_delta_event(out);
   out.append_raw(raw_line);
   write_line_ending(had_cr, has_newline, out);
 }
@@ -854,6 +891,7 @@ TransformResult HoldBackRestorer::process_chunk(
         } else {
           // Fail-open on lines > 16KB: flush buffered prefix verbatim and stream tail.
           flush_all_channels(out);
+          emit_pending_anthropic_delta_event(out);
           out.append_raw(std::string_view(line_buf_.data(), line_len_));
           out.append_char(c);
           line_len_ = 0;
@@ -887,6 +925,7 @@ TransformResult HoldBackRestorer::finish(core::ChunkArena& chunk_arena) noexcept
   line_overflowed_ = false;
 
   flush_all_channels(out);
+  emit_pending_anthropic_delta_event(out);
   return TransformResult{out.as_byte_span(), !out.empty(), true, {}};
 }
 
