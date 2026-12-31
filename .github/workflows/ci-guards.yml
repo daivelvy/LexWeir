@@ -36,6 +36,7 @@ jobs:
             libssl-dev \
             libllhttp-dev \
             libsimdjson-dev \
+            libre2-dev \
             librocksdb-dev
 
       - name: Install guard & subsystem test dependencies (macOS)
@@ -44,7 +45,7 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: 1
           HOMEBREW_NO_INSTALL_CLEANUP: 1
         run: |
-          for pkg in llhttp simdjson openssl@3 rocksdb; do
+          for pkg in llhttp simdjson re2 openssl@3 rocksdb; do
             brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
           done
 
