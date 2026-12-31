@@ -1,6 +1,5 @@
 #pragma once
 
-#include "audit/audit_record.hpp"
 #include "core/arena.hpp"
 #include "core/lock_free_ring.hpp"
 #include "net/proxy_session.hpp"
@@ -221,6 +220,7 @@ class GatewayServer {
   std::array<std::atomic<std::uint64_t>, kOverheadSampleWindow> overhead_samples_{};
   std::atomic<std::uint64_t> overhead_sample_seq_{0};
   std::atomic<std::uint64_t> trace_seq_{0};
+  std::atomic<std::int64_t> last_trace_ts_ms_{0};
   std::atomic<bool> trace_emission_enabled_{false};
   std::unique_ptr<core::LockFreeRingBuffer<RedactedTraceEvent>> trace_queue_;
 };

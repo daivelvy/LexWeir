@@ -1433,8 +1433,19 @@ void GatewayServer::serve_client_connection(
 }
 
 void GatewayServer::emit_trace_event(RedactedTraceEvent& ev) noexcept {
+  const std::int64_t raw_now_ms = wall_now_unix_ms();
   ev.seq = trace_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
-  ev.timestamp_unix_ms = wall_now_unix_ms();
+  std::int64_t prev_ts = last_trace_ts_ms_.load(std::memory_order_relaxed);
+  std::int64_t monotonic_ts = (raw_now_ms > prev_ts) ? raw_now_ms : prev_ts;
+  while (prev_ts < monotonic_ts &&
+         !last_trace_ts_ms_.compare_exchange_weak(
+             prev_ts,
+             monotonic_ts,
+             std::memory_order_acq_rel,
+             std::memory_order_relaxed)) {
+    monotonic_ts = (raw_now_ms > prev_ts) ? raw_now_ms : prev_ts;
+  }
+  ev.timestamp_unix_ms = monotonic_ts;
 
   const std::uint64_t sample_idx =
       overhead_sample_seq_.fetch_add(1, std::memory_order_relaxed);

@@ -2210,6 +2210,46 @@ bool ControlPlaneStore::query_traffic_list(
 
   std::unique_ptr<rocksdb::Iterator> it(
       db_->NewIterator(rocksdb::ReadOptions(), cf_traffic_redacted_));
+
+  std::optional<std::string> cursor_key;
+  if (req.after_seq > 0) {
+    const std::uint64_t target_rev_seq =
+        std::numeric_limits<std::uint64_t>::max() - req.after_seq;
+    char rev_seq_buf[24]{};
+    std::snprintf(rev_seq_buf,
+                  sizeof(rev_seq_buf),
+                  "%020llu",
+                  static_cast<unsigned long long>(target_rev_seq));
+    const std::string_view target_rev_seq_sv(rev_seq_buf, 20);
+
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      const std::string_view key_sv(it->key().data(), it->key().size());
+      if (is_reverse_trace_key_format(key_sv) &&
+          key_sv.substr(21, 20) != target_rev_seq_sv) {
+        continue;
+      }
+      policy::TrafficTraceSummary candidate;
+      std::string parse_err;
+      if (!parse_traffic_trace_summary_json(
+              std::string_view(it->value().data(), it->value().size()),
+              candidate,
+              parse_err)) {
+        continue;
+      }
+      if (candidate.seq == req.after_seq) {
+        cursor_key.emplace(key_sv);
+        break;
+      }
+    }
+    if (!it->status().ok()) {
+      error_out =
+          "failed iterating cf_traffic_redacted: " + it->status().ToString();
+      resp_out.error_code = policy::ControlPlaneErrorCode::kInternalError;
+      resp_out.error_message = error_out;
+      return false;
+    }
+  }
+
   for (it->SeekToFirst(); it->Valid(); it->Next()) {
     policy::TrafficTraceSummary item;
     std::string parse_err;
@@ -2232,8 +2272,14 @@ bool ControlPlaneStore::query_traffic_list(
 
     ++resp_out.total_matched;
 
-    if (req.after_seq > 0 && item.seq >= req.after_seq) {
-      continue;
+    if (req.after_seq > 0) {
+      if (cursor_key.has_value()) {
+        if (it->key().compare(rocksdb::Slice(*cursor_key)) <= 0) {
+          continue;
+        }
+      } else if (item.seq >= req.after_seq) {
+        continue;
+      }
     }
     if (resp_out.items.size() < limit) {
       resp_out.items.push_back(std::move(item));
@@ -2251,13 +2297,7 @@ bool ControlPlaneStore::query_traffic_list(
   }
 
   if (!resp_out.items.empty()) {
-    std::uint64_t min_seq = resp_out.items.front().seq;
-    for (const auto& item : resp_out.items) {
-      if (item.seq < min_seq) {
-        min_seq = item.seq;
-      }
-    }
-    resp_out.next_after_seq = min_seq;
+    resp_out.next_after_seq = resp_out.items.back().seq;
   }
   resp_out.ok = true;
   resp_out.error_code = policy::ControlPlaneErrorCode::kOk;

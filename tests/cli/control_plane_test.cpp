@@ -1962,6 +1962,143 @@ TEST(ControlPlaneRocksDbAndIpc,
 }
 
 TEST(ControlPlaneRocksDbAndIpc,
+     QueryTrafficListCursorPaginationLosslessUnderTimestampInversion) {
+  TempDirGuard tmp("ts_inv");
+  const auto opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  // Persist out-of-order (timestamp_unix_ms, seq) pairs simulating multi-thread
+  // preemption or clock skew:
+  //   (seq=10, ts=5005) -> sorts 1st in <reverse_ts>:<reverse_seq>
+  //   (seq=11, ts=5001) -> sorts 3rd in <reverse_ts>:<reverse_seq>
+  //   (seq=12, ts=5003) -> sorts 2nd in <reverse_ts>:<reverse_seq>
+  const std::array<std::pair<std::uint64_t, std::int64_t>, 3> kTraces = {{
+      {10u, 5005LL},
+      {11u, 5001LL},
+      {12u, 5003LL},
+  }};
+  for (const auto& [seq, ts_ms] : kTraces) {
+    lexweir::policy::TrafficTraceSummary s{};
+    s.seq = seq;
+    s.timestamp_unix_ms = ts_ms;
+    s.policy_rev = 1;
+    s.agent = lexweir::policy::AgentId::kZCode;
+    s.upstream_id = "corp_zdr_a";
+    s.trust_tier = lexweir::policy::UpstreamTrustTier::kEnterpriseZdr;
+    s.http_status = 200;
+    s.gateway_overhead_us = 120;
+    ASSERT_TRUE(store.write_traffic_trace(s, err)) << err;
+  }
+
+  // 1. Direct ControlPlaneStore::query_traffic_list with limit=1 following next_after_seq
+  //    MUST return exact RocksDB scan order [10, 12, 11] with zero drops and zero duplicates.
+  {
+    std::vector<std::uint64_t> paged_seqs;
+    std::uint64_t cursor = 0;
+    for (int page = 0; page < 8; ++page) {
+      lexweir::policy::TrafficListQueryRequest qreq{};
+      qreq.limit = 1;
+      qreq.after_seq = cursor;
+      lexweir::policy::TrafficListQueryResponse qresp{};
+      ASSERT_TRUE(store.query_traffic_list(qreq, qresp, err)) << err;
+      EXPECT_TRUE(qresp.ok);
+      EXPECT_EQ(qresp.total_matched, 3u);
+      ASSERT_EQ(qresp.items.size(), 1u);
+      paged_seqs.push_back(qresp.items.front().seq);
+      EXPECT_EQ(qresp.next_after_seq, qresp.items.back().seq);
+      cursor = qresp.next_after_seq;
+      if (!qresp.has_more) {
+        break;
+      }
+    }
+    const std::vector<std::uint64_t> expected = {10u, 12u, 11u};
+    ASSERT_EQ(paged_seqs.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(paged_seqs[i], expected[i]) << "mismatch at index " << i;
+    }
+
+    // Querying past the terminal cursor (after_seq = 11) yields 0 items, has_more = false.
+    lexweir::policy::TrafficListQueryRequest tail_req{};
+    tail_req.limit = 1;
+    tail_req.after_seq = 11u;
+    lexweir::policy::TrafficListQueryResponse tail_resp{};
+    ASSERT_TRUE(store.query_traffic_list(tail_req, tail_resp, err)) << err;
+    EXPECT_TRUE(tail_resp.ok);
+    EXPECT_EQ(tail_resp.total_matched, 3u);
+    EXPECT_TRUE(tail_resp.items.empty());
+    EXPECT_FALSE(tail_resp.has_more);
+
+    // Fallback when after_seq is not present in cf_traffic_redacted (e.g. evicted by FIFO
+    // compaction or synthetic upper-bound cursor): cleanly falls back to item.seq < after_seq.
+    lexweir::policy::TrafficListQueryRequest synthetic_req{};
+    synthetic_req.limit = 10;
+    synthetic_req.after_seq = 13u;
+    lexweir::policy::TrafficListQueryResponse synthetic_resp{};
+    ASSERT_TRUE(store.query_traffic_list(synthetic_req, synthetic_resp, err)) << err;
+    ASSERT_EQ(synthetic_resp.items.size(), 3u);
+    EXPECT_EQ(synthetic_resp.items[0].seq, 10u);
+    EXPECT_EQ(synthetic_resp.items[1].seq, 12u);
+    EXPECT_EQ(synthetic_resp.items[2].seq, 11u);
+
+    lexweir::policy::TrafficListQueryRequest evicted_tail_req{};
+    evicted_tail_req.limit = 10;
+    evicted_tail_req.after_seq = 9u;
+    lexweir::policy::TrafficListQueryResponse evicted_tail_resp{};
+    ASSERT_TRUE(store.query_traffic_list(evicted_tail_req, evicted_tail_resp, err)) << err;
+    EXPECT_TRUE(evicted_tail_resp.items.empty());
+    EXPECT_FALSE(evicted_tail_resp.has_more);
+  }
+
+  // 2. End-to-end UDS IPC query_traffic_list pagination with limit=1 MUST also preserve
+  //    [10, 12, 11] losslessly across JSON serialization boundaries.
+  const std::string yaml = sample_policy_yaml(4982, 4983);
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(yaml, 1);
+  ASSERT_TRUE(parsed.ok);
+  lexweir::policy::RcuGatewayPolicyManager policy_mgr(parsed.policy);
+
+  lexweir::cli::ControlPlaneIpcServer ipc(store, policy_mgr);
+  lexweir::cli::ControlPlaneEndpointConfig ep;
+  ep.endpoint_path = (tmp.path / "ctl.sock").string();
+  ASSERT_TRUE(ipc.start(ep, err)) << err;
+
+  lexweir::cli::ControlPlaneIpcClient client(ipc.endpoint_path(), ipc.session_token());
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  std::string resp;
+
+  std::vector<std::uint64_t> ipc_seqs;
+  std::uint64_t ipc_cursor = 0;
+  for (int page = 0; page < 8; ++page) {
+    ASSERT_TRUE(client.send_json(
+        "{\"op\":\"query_traffic_list\",\"limit\":1,\"after_seq\":" +
+            std::to_string(ipc_cursor) + "}",
+        resp,
+        err)) << err;
+    ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+    EXPECT_TRUE(doc["ok"].get_bool().value());
+    EXPECT_EQ(doc["total_matched"].get_uint64().value(), 3u);
+    simdjson::dom::array arr = doc["items"].get_array().value();
+    ASSERT_EQ(arr.size(), 1u);
+    ipc_seqs.push_back(arr.at(0)["seq"].get_uint64().value());
+    const bool has_more = doc["has_more"].get_bool().value();
+    ipc_cursor = doc["next_after_seq"].get_uint64().value();
+    if (!has_more) {
+      break;
+    }
+  }
+  const std::vector<std::uint64_t> expected_ipc = {10u, 12u, 11u};
+  ASSERT_EQ(ipc_seqs.size(), expected_ipc.size());
+  for (std::size_t i = 0; i < expected_ipc.size(); ++i) {
+    EXPECT_EQ(ipc_seqs[i], expected_ipc[i]);
+  }
+
+  ipc.stop();
+}
+
+TEST(ControlPlaneRocksDbAndIpc,
      LiveGatewayToSingleWriterRocksDbAndUdsObservabilityE2E) {
   TempDirGuard tmp("live_e2e_obs");
   const auto opts = make_test_store_options(tmp.path);
