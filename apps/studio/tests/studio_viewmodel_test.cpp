@@ -1,21 +1,26 @@
 #include "mock_control_plane_client.hpp"
 #include "policy/policy_loader.hpp"
 #include "studio_controller.hpp"
+#include "studio_launch.hpp"
 #include "studio_types.hpp"
 #include "uds_control_plane_client.hpp"
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQmlError>
 #include <QQmlExtensionPlugin>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QSemaphore>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 
@@ -40,6 +45,7 @@ class StudioViewModelTest : public QObject {
   void testWriteOnlyCredentialClipboardImport();
   void testYamlQuotingAndBlankHostValidation();
   void testRealLocalUdsClientLoopbackRoundTrip();
+  void testDataSourceBadgeAndRequireLiveUdsGuard();
   void testQmlMainWindowInstantiationHeadless();
 };
 
@@ -920,6 +926,317 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
   // Partial status projection MUST fail closed instead of hydrating defaults.
   QVERIFY(!partialSnap.connected);
   QVERIFY(!partialSnap.errorMessage.isEmpty());
+}
+
+void StudioViewModelTest::testDataSourceBadgeAndRequireLiveUdsGuard() {
+  // 1. Pure launch decision matrix (anti-silent-mock guardrail)
+  {
+    const auto conflict = decidePersonalBackendLaunch(
+        /*mockFlag=*/true,
+        /*requireLiveUdsFlag=*/true,
+        QStringLiteral("/tmp/ctl.sock"),
+        /*socketExists=*/true);
+    QCOMPARE(conflict.exitCode, 2);
+    QVERIFY(!conflict.useMockPersonal);
+    QVERIFY(!conflict.errorMessage.isEmpty());
+
+    const auto missing = decidePersonalBackendLaunch(
+        /*mockFlag=*/false,
+        /*requireLiveUdsFlag=*/true,
+        QStringLiteral("/nonexistent/ctl.sock"),
+        /*socketExists=*/false);
+    QCOMPARE(missing.exitCode, 2);
+    QVERIFY(!missing.useMockPersonal);
+    QVERIFY(missing.errorMessage.contains(QStringLiteral("/nonexistent/ctl.sock")));
+
+    const auto liveRequired = decidePersonalBackendLaunch(
+        /*mockFlag=*/false,
+        /*requireLiveUdsFlag=*/true,
+        QStringLiteral("/tmp/live.sock"),
+        /*socketExists=*/true);
+    QCOMPARE(liveRequired.exitCode, 0);
+    QVERIFY(!liveRequired.useMockPersonal);
+
+    // Offline demo fallback compatibility preserved when --require-live-uds is NOT set.
+    const auto offlineDemo = decidePersonalBackendLaunch(
+        /*mockFlag=*/false,
+        /*requireLiveUdsFlag=*/false,
+        QStringLiteral("/nonexistent/ctl.sock"),
+        /*socketExists=*/false);
+    QCOMPARE(offlineDemo.exitCode, 0);
+    QVERIFY(offlineDemo.useMockPersonal);
+  }
+
+  // 2. Mock backend -> usingMockBackend() == true & TopBar renders "MOCK · DEMO"
+  {
+    auto personal = std::make_unique<MockControlPlaneClient>(StudioMode::kPersonalLocal);
+    auto enterprise =
+        std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
+    StudioController ctrl(std::move(personal), std::move(enterprise));
+    QVERIFY(ctrl.usingMockBackend());
+    QCOMPARE(ctrl.dataSourceBadgeText(), QStringLiteral("MOCK · DEMO"));
+
+    QQmlApplicationEngine engine;
+    QList<QQmlError> warnings;
+    QObject::connect(&engine, &QQmlApplicationEngine::warnings,
+                     [&](const QList<QQmlError>& w) { warnings.append(w); });
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &ctrl);
+    engine.load(QUrl(QStringLiteral("qrc:/qt/qml/LexWeir/Studio/Main.qml")));
+    QVERIFY2(warnings.isEmpty(),
+             qPrintable(warnings.isEmpty() ? QString() : warnings.first().toString()));
+    QCOMPARE(engine.rootObjects().size(), 1);
+    QObject* badgeText =
+        engine.rootObjects().first()->findChild<QObject*>(QStringLiteral("dataSourceBadgeText"));
+    QVERIFY(badgeText != nullptr);
+    QCOMPARE(badgeText->property("text").toString(), QStringLiteral("MOCK · DEMO"));
+  }
+
+  // 3. Real LocalUdsControlPlaneClient on a background thread UDS server ->
+  //    usingMockBackend() == false & TopBar renders "LIVE · UDS", plus real
+  //    lexweir-studio binary CLI exit-code 2 / 0 verification!
+  QTemporaryDir tmpDir;
+  QVERIFY(tmpDir.isValid());
+  const QString sockPath = tmpDir.filePath(QStringLiteral("ctl.sock"));
+  const QString tokPath = tmpDir.filePath(QStringLiteral("ctl.token"));
+  const QString expectedToken = QStringLiteral("fedcba9876543210fedcba9876543210");
+  {
+    QFile tf(tokPath);
+    QVERIFY(tf.open(QIODevice::WriteOnly));
+    tf.write(expectedToken.toUtf8());
+    tf.close();
+  }
+
+  class BackgroundUdsServerThread final : public QThread {
+   public:
+    BackgroundUdsServerThread(QString socketPath, QString token)
+        : socketPath_(std::move(socketPath)), token_(std::move(token)) {}
+    ~BackgroundUdsServerThread() override {
+      quit();
+      wait(5000);
+    }
+
+    bool listened{false};
+    QSemaphore ready;
+
+   protected:
+    void run() override {
+      QLocalServer server;
+      QLocalServer::removeServer(socketPath_);
+      listened = server.listen(socketPath_);
+      if (!listened) {
+        ready.release();
+        return;
+      }
+      QObject::connect(&server, &QLocalServer::newConnection, [&]() {
+        while (QLocalSocket* conn = server.nextPendingConnection()) {
+          QObject::connect(conn, &QLocalSocket::readyRead, [&, conn]() {
+            const QByteArray raw = conn->readLine().trimmed();
+            if (raw.isEmpty()) return;
+            const QJsonObject req = QJsonDocument::fromJson(raw).object();
+            QJsonObject resp;
+            resp.insert(QStringLiteral("protocol_version"), 1);
+            if (req.value(QStringLiteral("token")).toString() != token_) {
+              resp.insert(QStringLiteral("ok"), false);
+              resp.insert(QStringLiteral("error_code"), QStringLiteral("unauthorized"));
+              resp.insert(QStringLiteral("error_message"), QStringLiteral("invalid session token"));
+            } else {
+              const QString op = req.value(QStringLiteral("op")).toString();
+              resp.insert(QStringLiteral("ok"), true);
+              resp.insert(QStringLiteral("error_code"), QStringLiteral("ok"));
+              if (op == QLatin1String("status_query")) {
+                resp.insert(QStringLiteral("gateway_running"), true);
+                resp.insert(QStringLiteral("kill_switch_active"), false);
+                resp.insert(QStringLiteral("audit_only"), false);
+                resp.insert(QStringLiteral("no_cross_tier_failover"), true);
+                resp.insert(QStringLiteral("active_rev"), 9);
+                resp.insert(QStringLiteral("listen_host"), QStringLiteral("127.0.0.1"));
+                resp.insert(QStringLiteral("listen_port"), 3425);
+                resp.insert(QStringLiteral("listen_workers"), 2);
+                QJsonObject up;
+                up.insert(QStringLiteral("id"), QStringLiteral("smoke_local_ok"));
+                up.insert(QStringLiteral("host"), QStringLiteral("127.0.0.1"));
+                up.insert(QStringLiteral("port"), 18080);
+                up.insert(QStringLiteral("tls"), false);
+                up.insert(QStringLiteral("base_path_prefix"), QStringLiteral("/v1"));
+                up.insert(QStringLiteral("plugin"), QString());
+                up.insert(QStringLiteral("protocol"), QStringLiteral("openai_chat"));
+                up.insert(QStringLiteral("tool_mode"), QStringLiteral("native"));
+                up.insert(QStringLiteral("trust_tier"), QStringLiteral("local_private"));
+                up.insert(QStringLiteral("auth_mode"), QStringLiteral("none"));
+                up.insert(QStringLiteral("weight"), 100);
+                up.insert(QStringLiteral("cooldown_sec"), 30);
+                up.insert(QStringLiteral("in_cooldown"), false);
+                up.insert(QStringLiteral("cooldown_remaining_ms"), 0);
+                resp.insert(QStringLiteral("upstreams"), QJsonArray{up});
+                QJsonObject rt;
+                rt.insert(QStringLiteral("agent"), QStringLiteral("default"));
+                rt.insert(QStringLiteral("default_upstream"), QStringLiteral("smoke_local_ok"));
+                rt.insert(QStringLiteral("allowed_tiers"),
+                          QJsonArray{QStringLiteral("local_private")});
+                rt.insert(QStringLiteral("confidential_min_tier"),
+                          QStringLiteral("enterprise_zdr"));
+                resp.insert(QStringLiteral("routes"), QJsonArray{rt});
+                resp.insert(QStringLiteral("field_permissions"), QJsonArray{});
+              } else if (op == QLatin1String("list_credentials")) {
+                resp.insert(QStringLiteral("credentials"), QJsonArray{});
+              } else if (op == QLatin1String("agent_hosting_status")) {
+                resp.insert(QStringLiteral("state"), QStringLiteral("unmanaged"));
+              }
+            }
+            conn->write(QJsonDocument(resp).toJson(QJsonDocument::Compact) + '\n');
+            conn->flush();
+          });
+        }
+      });
+      ready.release();
+      exec();
+      server.close();
+      QLocalServer::removeServer(socketPath_);
+    }
+
+   private:
+    QString socketPath_;
+    QString token_;
+  };
+
+  BackgroundUdsServerThread serverThread(sockPath, expectedToken);
+  serverThread.start();
+  serverThread.ready.acquire();
+  QVERIFY(serverThread.listened);
+
+  {
+    auto personal = std::make_unique<LocalUdsControlPlaneClient>(sockPath, tokPath, 1500);
+    auto enterprise =
+        std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
+    StudioController ctrl(std::move(personal), std::move(enterprise));
+
+    QVERIFY(ctrl.connected());
+    QVERIFY(!ctrl.usingMockBackend());
+    QCOMPARE(ctrl.dataSourceBadgeText(), QStringLiteral("LIVE · UDS"));
+
+    QQmlApplicationEngine engine;
+    QList<QQmlError> warnings;
+    QObject::connect(&engine, &QQmlApplicationEngine::warnings,
+                     [&](const QList<QQmlError>& w) { warnings.append(w); });
+    engine.rootContext()->setContextProperty(QStringLiteral("studio"), &ctrl);
+    engine.load(QUrl(QStringLiteral("qrc:/qt/qml/LexWeir/Studio/Main.qml")));
+    QVERIFY2(warnings.isEmpty(),
+             qPrintable(warnings.isEmpty() ? QString() : warnings.first().toString()));
+    QCOMPARE(engine.rootObjects().size(), 1);
+    QObject* badgeText =
+        engine.rootObjects().first()->findChild<QObject*>(QStringLiteral("dataSourceBadgeText"));
+    QVERIFY(badgeText != nullptr);
+    QCOMPARE(badgeText->property("text").toString(), QStringLiteral("LIVE · UDS"));
+
+    // Switching to Enterprise (MVP 1.0 mock) updates badge honestly to MOCK · DEMO,
+    // and returning to Personal restores LIVE · UDS.
+    ctrl.switchMode(QStringLiteral("enterprise"));
+    QVERIFY(ctrl.usingMockBackend());
+    QCOMPARE(badgeText->property("text").toString(), QStringLiteral("MOCK · DEMO"));
+
+    ctrl.switchMode(QStringLiteral("personal"));
+    QVERIFY(!ctrl.usingMockBackend());
+    QCOMPARE(badgeText->property("text").toString(), QStringLiteral("LIVE · UDS"));
+  }
+
+  // 4. Real lexweir-studio executable CLI fail-closed guardrails (exit 2 vs exit 0)
+  const QString studioBin =
+      QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("lexweir-studio"));
+  QVERIFY2(QFileInfo::exists(studioBin), qPrintable(studioBin));
+
+  auto runStudioCli = [&](const QStringList& args,
+                          const QMap<QString, QString>& extraEnv,
+                          int& exitCodeOut,
+                          QString& stdoutOut,
+                          QString& stderrOut) {
+    QProcess proc;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+    env.insert(QStringLiteral("QT_QUICK_BACKEND"), QStringLiteral("software"));
+    env.remove(QStringLiteral("LEXWEIR_CONTROL_SOCK"));
+    env.remove(QStringLiteral("LEXWEIR_CONTROL_TOKEN_FILE"));
+    env.remove(QStringLiteral("LEXWEIR_CONTROL_TOKEN"));
+    for (auto it = extraEnv.cbegin(); it != extraEnv.cend(); ++it) {
+      env.insert(it.key(), it.value());
+    }
+    proc.setProcessEnvironment(env);
+    proc.start(studioBin, args);
+    QVERIFY(proc.waitForStarted(5000));
+    const bool finished = proc.waitForFinished(10000);
+    if (!finished) {
+      proc.kill();
+      proc.waitForFinished(2000);
+    }
+    QVERIFY2(finished, "lexweir-studio process timed out");
+    QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
+    exitCodeOut = proc.exitCode();
+    stdoutOut = QString::fromUtf8(proc.readAllStandardOutput());
+    stderrOut = QString::fromUtf8(proc.readAllStandardError());
+  };
+
+  int rc = -1;
+  QString outStr;
+  QString errStr;
+
+  // 4a. --mock + --require-live-uds -> immediate exit 2
+  runStudioCli({QStringLiteral("--mock"), QStringLiteral("--require-live-uds")},
+               {},
+               rc,
+               outStr,
+               errStr);
+  QCOMPARE(rc, 2);
+  QVERIFY(errStr.contains(QStringLiteral("--require-live-uds")));
+
+  // 4b. Missing socket + --require-live-uds -> immediate exit 2
+  const QString missingSock = tmpDir.filePath(QStringLiteral("does-not-exist.sock"));
+  runStudioCli({QStringLiteral("--socket"), missingSock, QStringLiteral("--require-live-uds")},
+               {},
+               rc,
+               outStr,
+               errStr);
+  QCOMPARE(rc, 2);
+  QVERIFY(errStr.contains(missingSock));
+
+  // 4c. Existing dead file + --require-live-uds -> first UDS handshake fails -> exit 2
+  const QString deadSock = tmpDir.filePath(QStringLiteral("dead.sock"));
+  {
+    QFile df(deadSock);
+    QVERIFY(df.open(QIODevice::WriteOnly));
+    df.write("not-a-listening-socket");
+    df.close();
+  }
+  runStudioCli({QStringLiteral("--socket"), deadSock, QStringLiteral("--require-live-uds")},
+               {},
+               rc,
+               outStr,
+               errStr);
+  QCOMPARE(rc, 2);
+  QVERIFY(errStr.contains(QStringLiteral("--require-live-uds")));
+
+  // 4d. Live UDS server with wrong token -> unauthorized handshake fails -> exit 2
+  runStudioCli({QStringLiteral("--socket"), sockPath, QStringLiteral("--require-live-uds")},
+               {{QStringLiteral("LEXWEIR_CONTROL_TOKEN"), QStringLiteral("wrong-token")}},
+               rc,
+               outStr,
+               errStr);
+  QCOMPARE(rc, 2);
+  QVERIFY(errStr.contains(QStringLiteral("invalid session token")));
+
+  // 4e. Live UDS server with valid ctl.token -> --require-live-uds --exit-after-load exits 0
+  runStudioCli({QStringLiteral("--socket"),
+                sockPath,
+                QStringLiteral("--require-live-uds"),
+                QStringLiteral("--exit-after-load")},
+               {},
+               rc,
+               outStr,
+               errStr);
+  QCOMPARE(rc, 0);
+  QVERIFY2(outStr.contains(QStringLiteral("STUDIO_LIVE_CHECK_OK=1")), qPrintable(outStr));
+  QVERIFY2(outStr.contains(QStringLiteral("DATA_SOURCE=LIVE · UDS")), qPrintable(outStr));
+
+  serverThread.quit();
+  serverThread.wait(5000);
 }
 
 void StudioViewModelTest::testQmlMainWindowInstantiationHeadless() {

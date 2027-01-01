@@ -15,6 +15,7 @@ class MockControlPlaneClient final : public ControlPlaneClient {
   explicit MockControlPlaneClient(StudioMode mode = StudioMode::kPersonalLocal);
 
   [[nodiscard]] StudioMode mode() const noexcept override { return mode_; }
+  [[nodiscard]] bool isMockBackend() const noexcept override { return true; }
   [[nodiscard]] QString transportDescription() const override;
 
   [[nodiscard]] ControlPlaneSnapshot fetchSnapshot() override;

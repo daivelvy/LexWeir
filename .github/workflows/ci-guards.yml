@@ -63,6 +63,7 @@ jobs:
           bash scripts/agent/merge_pr_test.sh
           bash scripts/agent/run_worker_queue_test.sh
           bash scripts/agent/merge_train_test.sh
+          bash scripts/agent/smoke_playground_test.sh
 
       - name: Verify CMake LEXWEIR_GUARDS_ONLY Target Graph & Full CTest Suite
         run: |
@@ -87,6 +88,15 @@ jobs:
             exit 1
           fi
           ctest --test-dir build-control-plane --output-on-failure
+
+      - name: Run Live Headless Control-Plane Smoke Playground (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/agent/smoke_playground.sh \
+            --headless-check \
+            --skip-studio-launch \
+            --lexweird-bin build-control-plane/lexweird \
+            --lexweir-bin build-control-plane/lexweir
 
   studio:
     name: Studio Qt 6 QML (${{ matrix.os }})

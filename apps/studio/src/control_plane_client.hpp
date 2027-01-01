@@ -15,6 +15,7 @@ class ControlPlaneClient {
   virtual ~ControlPlaneClient() = default;
 
   [[nodiscard]] virtual StudioMode mode() const noexcept = 0;
+  [[nodiscard]] virtual bool isMockBackend() const noexcept = 0;
   [[nodiscard]] virtual QString transportDescription() const = 0;
 
   [[nodiscard]] virtual ControlPlaneSnapshot fetchSnapshot() = 0;

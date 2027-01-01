@@ -216,6 +216,38 @@ Rectangle {
             }
         }
 
+        // Real-time Data Source Badge: LIVE · UDS vs MOCK · DEMO
+        Rectangle {
+            id: dataSourceBadge
+            objectName: "dataSourceBadge"
+            radius: 12
+            implicitHeight: 26
+            implicitWidth: dataSourceRow.implicitWidth + 16
+            color: (studio && !studio.usingMockBackend) ? Theme.greenSoft : Theme.amberSoft
+            border.color: (studio && !studio.usingMockBackend) ? Theme.greenBorder : Theme.amberBorder
+
+            RowLayout {
+                id: dataSourceRow
+                anchors.centerIn: parent
+                spacing: 6
+
+                Rectangle {
+                    width: 7
+                    height: 7
+                    radius: 3.5
+                    color: (studio && !studio.usingMockBackend) ? Theme.green : Theme.amber
+                }
+
+                Text {
+                    objectName: "dataSourceBadgeText"
+                    text: studio ? studio.dataSourceBadgeText : "MOCK · DEMO"
+                    color: (studio && !studio.usingMockBackend) ? Theme.green : Theme.amber
+                    font.pixelSize: 11
+                    font.weight: Font.Bold
+                }
+            }
+        }
+
         // Kill Switch Emergency Button
         Button {
             text: (studio && studio.killSwitchActive) ? "⏻ 已断流 (点击恢复)" : "⏻ Kill Switch"

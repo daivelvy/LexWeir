@@ -19,6 +19,8 @@ class StudioController : public QObject {
   Q_OBJECT
 
   Q_PROPERTY(bool enterpriseMode READ enterpriseMode NOTIFY stateChanged)
+  Q_PROPERTY(bool usingMockBackend READ usingMockBackend NOTIFY stateChanged)
+  Q_PROPERTY(QString dataSourceBadgeText READ dataSourceBadgeText NOTIFY stateChanged)
   Q_PROPERTY(QString modeLabel READ modeLabel NOTIFY stateChanged)
   Q_PROPERTY(QString activePage READ activePage NOTIFY stateChanged)
   Q_PROPERTY(bool connected READ connected NOTIFY stateChanged)
@@ -81,6 +83,14 @@ class StudioController : public QObject {
   // Property getters
   [[nodiscard]] bool enterpriseMode() const noexcept {
     return mode_ == StudioMode::kEnterpriseManaged;
+  }
+  [[nodiscard]] bool usingMockBackend() const noexcept {
+    const ControlPlaneClient* client = activeClient();
+    return (client == nullptr) || client->isMockBackend();
+  }
+  [[nodiscard]] QString dataSourceBadgeText() const {
+    return usingMockBackend() ? QStringLiteral("MOCK · DEMO")
+                              : QStringLiteral("LIVE · UDS");
   }
   [[nodiscard]] QString modeLabel() const { return modeLabel_; }
   [[nodiscard]] QString activePage() const { return activePage_; }

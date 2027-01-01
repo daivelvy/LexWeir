@@ -2,7 +2,7 @@
 
 - **Owning Source Paths**:
   - [`apps/studio/CMakeLists.txt`](../../apps/studio/CMakeLists.txt)
-  - [`apps/studio/src/main.cpp`](../../apps/studio/src/main.cpp)
+  - [`apps/studio/src/main.cpp`](../../apps/studio/src/main.cpp), [`apps/studio/src/studio_launch.hpp`](../../apps/studio/src/studio_launch.hpp)
   - [`apps/studio/src/studio_types.hpp`](../../apps/studio/src/studio_types.hpp), [`apps/studio/src/studio_types.cpp`](../../apps/studio/src/studio_types.cpp)
   - [`apps/studio/src/control_plane_client.hpp`](../../apps/studio/src/control_plane_client.hpp)
   - [`apps/studio/src/mock_control_plane_client.hpp`](../../apps/studio/src/mock_control_plane_client.hpp), [`apps/studio/src/mock_control_plane_client.cpp`](../../apps/studio/src/mock_control_plane_client.cpp)
@@ -25,7 +25,8 @@
 All Studio state queries, draft validations, atomic `SIGHUP` publishes, Kill Switch toggles, probes, write-only credential updates, and reversible Agent hosting actions flow exclusively through `ControlPlaneClient`:
 
 - **`Personal · Local` (`LocalUdsControlPlaneClient` / `MockControlPlaneClient`)**:
-  - Connects via `QLocalSocket` to local `lexweird` Unix Domain Socket (default `~/.lexweir/ctl.sock`, authenticated with `0600` `ctl.token`; falls back to `MockControlPlaneClient` when `--mock` is passed or the local socket does not exist).
+  - Connects via `QLocalSocket` to local `lexweird` Unix Domain Socket (default `~/.lexweir/ctl.sock`, authenticated with `0600` `ctl.token`; falls back to `MockControlPlaneClient` when `--mock` is passed or the local socket does not exist unless `--require-live-uds` is set).
+  - **Anti-Silent-Mock Launch Guardrail (`--require-live-uds`)**: Mutually exclusive with `--mock`. When `--require-live-uds` is passed, `decidePersonalBackendLaunch()` and `main.cpp` strictly forbid constructing `MockControlPlaneClient` for `Personal · Local`: flag conflict (`--mock --require-live-uds`), missing socket path, or initial `fetchSnapshot()` UDS handshake/auth failure all fail closed immediately with exit code `2` and zero GUI window launch. `--exit-after-load` additionally verifies initial snapshot + zero-warning `Main.qml` instantiation, emits `STUDIO_LIVE_CHECK_OK=1` + `DATA_SOURCE=...`, and exits `0` for deterministic offscreen CI/smoke checks.
   - Hydrates complete non-secret policy configuration (`listen_workers`, full `upstreams[]` fields, and active `routes[]`) from `status_query` for lossless single-field edit -> full-YAML publish round-trips; fails closed if a partial projection omits `host` or `routes[]`.
   - Scrubs outbound request buffers immediately after socket write.
   - All policy fields are `editable` (except Tier 3 `web_session_sidecar` `auth_mode`, which remains coerced/locked to `replace`).
@@ -40,6 +41,7 @@ All Studio state queries, draft validations, atomic `SIGHUP` publishes, Kill Swi
 - **Top Status Bar (`TopBar.qml`)**:
   - Gateway live status indicator (`Running · <host>:<port> · rev #<N>`, `Killed (Fail-Closed · 503)`, or `Disconnected · rev #<N>`).
   - `Personal · Local` / `Enterprise · Managed` mode switcher.
+  - Real-time data source badge (`dataSourceBadge` / `dataSourceBadgeText`) driven by `StudioController::usingMockBackend` (`ControlPlaneClient::isMockBackend()`): renders green `LIVE · UDS` when attached to `LocalUdsControlPlaneClient` (`usingMockBackend == false`) and prominent amber `MOCK · DEMO` when backed by `MockControlPlaneClient` (`usingMockBackend == true`, including offline fallback or MVP 1.0 Enterprise mock mode).
   - Unsaved draft pill (`未发布草稿 (N)` with `放弃` and `校验并应用 (SIGHUP)`).
   - Emergency `Kill Switch` toggle (displays full-width fail-closed `503 gateway_killed` banner when active).
 - **Fail-Closed Validation & Disconnect Preservation**:
