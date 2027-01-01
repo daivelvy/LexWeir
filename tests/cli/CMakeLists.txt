@@ -33,6 +33,40 @@ add_test(
   COMMAND lexweir_wrap_command_test
 )
 
+if(OpenSSL_FOUND AND TARGET lexweir_audit_chain)
+  add_library(lexweir_audit_writer STATIC
+    "${CMAKE_SOURCE_DIR}/src/cli/audit_writer.cpp"
+  )
+  target_include_directories(lexweir_audit_writer PUBLIC
+    "${CMAKE_SOURCE_DIR}/src"
+  )
+  target_link_libraries(lexweir_audit_writer PUBLIC
+    lexweir_audit_chain
+    lexweir_policy_router
+    OpenSSL::Crypto
+    Threads::Threads
+    lexweir_build_flags
+  )
+
+  add_executable(lexweir_audit_cli_test
+    audit_cli_test.cpp
+  )
+  target_include_directories(lexweir_audit_cli_test PRIVATE
+    "${CMAKE_SOURCE_DIR}/src"
+    "${CMAKE_SOURCE_DIR}/tests/guards"
+  )
+  target_link_libraries(lexweir_audit_cli_test PRIVATE
+    lexweir_audit_writer
+    OpenSSL::Crypto
+    lexweir_build_flags
+  )
+
+  add_test(
+    NAME lexweir.cli.audit_writer_and_verify
+    COMMAND lexweir_audit_cli_test
+  )
+endif()
+
 # Build managed plugin lifecycle library, test suite & production `lexweir` binary
 # whenever OpenSSL + llhttp + simdjson are present!
 if(OpenSSL_FOUND AND llhttp_FOUND AND simdjson_FOUND AND TARGET lexweir_gateway_server)
@@ -75,6 +109,7 @@ if(OpenSSL_FOUND AND llhttp_FOUND AND simdjson_FOUND AND TARGET lexweir_gateway_
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
   target_link_libraries(lexweir PRIVATE
+    lexweir_audit_writer
     lexweir_plugin_manager
     lexweir_gateway_server
     lexweir_cli_wrap
@@ -130,6 +165,7 @@ if(OpenSSL_FOUND AND llhttp_FOUND AND simdjson_FOUND AND TARGET lexweir_gateway_
       "${CMAKE_SOURCE_DIR}/src"
     )
     target_link_libraries(lexweir_control_plane PUBLIC
+      lexweir_audit_writer
       lexweir_plugin_manager
       lexweir_gateway_server
       lexweir_policy_router

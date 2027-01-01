@@ -2046,13 +2046,30 @@ bool ControlPlaneStore::delete_agent_backup(policy::AgentId agent,
 bool ControlPlaneStore::put_audit_meta_entry(std::string_view key,
                                              std::string_view json_meta,
                                              std::string& error_out) {
+  // Defense-in-depth: never allow raw PEM private keys or multi-line bodies in cf_audit_meta.
+  if (json_meta.find("-----BEGIN ") != std::string_view::npos &&
+      json_meta.find("PRIVATE KEY-----") != std::string_view::npos) {
+    error_out = "cf_audit_meta rejects unredacted private key plaintext";
+    return false;
+  }
+  if (json_meta.find('\n') != std::string_view::npos ||
+      json_meta.find('\r') != std::string_view::npos) {
+    error_out = "cf_audit_meta rejects multi-line payloads";
+    return false;
+  }
   std::lock_guard<std::mutex> lock(mu_);
   if (db_ == nullptr) {
     error_out = "ControlPlaneStore is not open";
     return false;
   }
+  rocksdb::WriteOptions wo;
+  if (key.size() >= audit::kAuditMetaChainKeyPrefix.size() &&
+      key.substr(0, audit::kAuditMetaChainKeyPrefix.size()) ==
+          audit::kAuditMetaChainKeyPrefix) {
+    wo.sync = true;
+  }
   const rocksdb::Status st = db_->Put(
-      rocksdb::WriteOptions(),
+      wo,
       cf_audit_meta_,
       rocksdb::Slice(key.data(), key.size()),
       rocksdb::Slice(json_meta.data(), json_meta.size()));
@@ -2081,6 +2098,130 @@ bool ControlPlaneStore::get_audit_meta_entry(std::string_view key,
   }
   if (!st.ok()) {
     error_out = "failed reading cf_audit_meta: " + st.ToString();
+    return false;
+  }
+  return true;
+}
+
+bool ControlPlaneStore::put_audit_chain_entry(const audit::AuditChainEntry& entry,
+                                              std::string& error_out) {
+  if (!audit::validate_audit_chain_entry_metadata(entry, error_out)) {
+    return false;
+  }
+  if (!audit::is_lowercase_hex_64(entry.prev_hmac_hex) ||
+      !audit::is_lowercase_hex_64(entry.entry_hmac_hex)) {
+    error_out = "audit chain entry must carry valid 64-hex prev_hmac_hex and entry_hmac_hex";
+    return false;
+  }
+  const std::string key = audit::format_audit_chain_seq_key(entry.chain_seq);
+  const std::string canonical_json = audit::serialize_audit_chain_entry_jsonl(entry);
+  return put_audit_meta_entry(key, canonical_json, error_out);
+}
+
+bool ControlPlaneStore::get_audit_chain_entry(std::uint64_t chain_seq,
+                                              std::string& canonical_json_out,
+                                              std::string& error_out) const {
+  if (chain_seq == 0) {
+    error_out = "chain_seq must be >= 1";
+    return false;
+  }
+  const std::string key = audit::format_audit_chain_seq_key(chain_seq);
+  return get_audit_meta_entry(key, canonical_json_out, error_out);
+}
+
+bool ControlPlaneStore::list_audit_chain_entries(std::uint64_t start_seq,
+                                                 std::size_t max_entries,
+                                                 std::vector<std::string>& entries_out,
+                                                 std::string& error_out) const {
+  entries_out.clear();
+  std::lock_guard<std::mutex> lock(mu_);
+  if (db_ == nullptr) {
+    error_out = "ControlPlaneStore is not open";
+    return false;
+  }
+  const std::string seek_key =
+      audit::format_audit_chain_seq_key(start_seq == 0 ? 1 : start_seq);
+  std::unique_ptr<rocksdb::Iterator> it(
+      db_->NewIterator(rocksdb::ReadOptions(), cf_audit_meta_));
+  for (it->Seek(rocksdb::Slice(seek_key.data(), seek_key.size()));
+       it->Valid();
+       it->Next()) {
+    const std::string_view k(it->key().data(), it->key().size());
+    std::uint64_t seq = 0;
+    if (!audit::parse_audit_chain_seq_key(k, seq)) {
+      if (k.size() < audit::kAuditMetaChainKeyPrefix.size() ||
+          k.substr(0, audit::kAuditMetaChainKeyPrefix.size()) !=
+              audit::kAuditMetaChainKeyPrefix) {
+        break;
+      }
+      continue;
+    }
+    entries_out.emplace_back(it->value().data(), it->value().size());
+    if (max_entries > 0 && entries_out.size() >= max_entries) {
+      break;
+    }
+  }
+  if (!it->status().ok()) {
+    error_out = "failed iterating cf_audit_meta chain entries: " + it->status().ToString();
+    entries_out.clear();
+    return false;
+  }
+  return true;
+}
+
+bool ControlPlaneStore::load_latest_audit_chain_tip(std::uint64_t& last_seq_out,
+                                                    std::string& last_hmac_hex_out,
+                                                    bool& found_out,
+                                                    std::string& error_out) const {
+  last_seq_out = 0;
+  last_hmac_hex_out.clear();
+  found_out = false;
+  std::lock_guard<std::mutex> lock(mu_);
+  if (db_ == nullptr) {
+    error_out = "ControlPlaneStore is not open";
+    return false;
+  }
+  // ASCII '9' (0x39) < ':' (0x3A), so seeking for prev of "chain::" lands directly
+  // on the highest numeric "chain:<20-digit-seq>" key if any exists.
+  const std::string upper_bound =
+      std::string(audit::kAuditMetaChainKeyPrefix) + ":";
+  std::unique_ptr<rocksdb::Iterator> it(
+      db_->NewIterator(rocksdb::ReadOptions(), cf_audit_meta_));
+  it->SeekForPrev(rocksdb::Slice(upper_bound.data(), upper_bound.size()));
+  while (it->Valid()) {
+    const std::string_view k(it->key().data(), it->key().size());
+    if (k.size() < audit::kAuditMetaChainKeyPrefix.size() ||
+        k.substr(0, audit::kAuditMetaChainKeyPrefix.size()) !=
+            audit::kAuditMetaChainKeyPrefix) {
+      break;
+    }
+    std::uint64_t seq = 0;
+    if (audit::parse_audit_chain_seq_key(k, seq)) {
+      audit::AuditChainEntry parsed;
+      audit::AuditVerifyFailure fail_code = audit::AuditVerifyFailure::kOk;
+      std::string parse_err;
+      if (!audit::parse_audit_chain_entry_jsonl(
+              std::string_view(it->value().data(), it->value().size()),
+              parsed,
+              fail_code,
+              parse_err)) {
+        error_out = "corrupt audit chain tip in cf_audit_meta at " +
+                    std::string(k) + ": " + parse_err;
+        return false;
+      }
+      if (parsed.chain_seq != seq) {
+        error_out = "mismatched chain_seq in cf_audit_meta key '" + std::string(k) + "'";
+        return false;
+      }
+      last_seq_out = parsed.chain_seq;
+      last_hmac_hex_out = parsed.entry_hmac_hex;
+      found_out = true;
+      return true;
+    }
+    it->Prev();
+  }
+  if (!it->status().ok()) {
+    error_out = "failed reading latest cf_audit_meta tip: " + it->status().ToString();
     return false;
   }
   return true;

@@ -21,7 +21,7 @@
 | ColumnFamily | Purpose | Retention / Compaction Policy |
 | :--- | :--- | :--- |
 | `cf_config` | Active compiled `policy.yaml` snapshot & `rev`, AES-256-GCM encrypted credentials (`cred:<id>`), and reversible Agent hosting backups (`agent_backup:<agent>`) | Sync writes, durable across restarts |
-| `cf_audit_meta` | Structured metadata-only audit decisions written in the same RocksDB `WriteBatch` as `cf_traffic_redacted` (key `<reverse_ts_unix_ms>:<reverse_seq_u64>`, zero source code or secret plaintext) | Sync-free single-writer batch durability |
+| `cf_audit_meta` | Structured metadata-only audit decisions written in the same RocksDB `WriteBatch` as `cf_traffic_redacted` (`<reverse_ts_unix_ms>:<reverse_seq_u64>`) and HMAC-SHA256 hash-chained audit metadata index (`chain:<20-digit-zero-padded-seq>`); rejects unredacted PEM private keys and multi-line payloads (see [`compliance-routing-and-audit.md`](compliance-routing-and-audit.md)) | Sync writes on `chain:` keys (ordered sequence scan & tip recovery across restarts); sync-free single-writer batch durability for traffic-linked audit metadata |
 | `cf_traffic_redacted` | Redacted-only `TrafficTraceSummary` records keyed by 20-digit zero-padded `<reverse_ts_unix_ms>:<reverse_seq_u64>` (newest-first scans); `validate_redacted_traffic_payload` fails closed on PEM private keys, `sk-`/`sk-ant-`/`ghp_`/`AKIA`/`AIza`/`Bearer`/cookie secrets, forbidden raw-body JSON keys, or raw source code | `kCompactionStyleFIFO` with configurable `max_table_files_size` cap (default 64 MiB) |
 | `cf_cache` | Ephemeral metadata cache (reserved for MVP 1.1) | 8-byte `expire_at_unix_ms` envelope enforced on read and dropped during compaction by `CacheTtlCompactionFilter` |
 

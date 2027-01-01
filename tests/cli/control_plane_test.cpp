@@ -1,4 +1,6 @@
+#include "audit/audit_chain.hpp"
 #include "cli/agent_hosting.hpp"
+#include "cli/audit_writer.hpp"
 #include "cli/control_plane_ipc.hpp"
 #include "cli/control_plane_store.hpp"
 #include "guard_test_harness.hpp"
@@ -2321,6 +2323,111 @@ TEST(ControlPlaneRocksDbAndIpc,
     EXPECT_TRUE(raw.find("SECRET_FORMULA_CANARY") == std::string::npos)
         << "Leaked confidential source in RocksDB file: " << entry.path().string();
   }
+}
+
+TEST(ControlPlaneRocksDbAndIpc, AuditWriterIndexesCfAuditMetaConsistentlyAndVerifiesWithL2) {
+  TempDirGuard tmp("audit_cf");
+  const auto store_opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(store_opts, err)) << err;
+
+  // Defense-in-depth: cf_audit_meta rejects raw PEM private keys and multiline payloads.
+  EXPECT_FALSE(store.put_audit_meta_entry(
+      "chain:00000000000000000001",
+      "{\"leak\":\"-----BEGIN RSA PRIVATE KEY-----abc\"}",
+      err));
+  EXPECT_FALSE(store.put_audit_meta_entry(
+      "chain:00000000000000000001",
+      "{\"line1\":1}\n{\"line2\":2}",
+      err));
+
+  const fs::path audit_jsonl = tmp.path / "audit.jsonl";
+  std::array<std::uint8_t, 32> audit_key{};
+  for (std::size_t i = 0; i < audit_key.size(); ++i) {
+    audit_key[i] = static_cast<std::uint8_t>(0x60u + i);
+  }
+
+  {
+    lexweir::cli::AuditLogWriterOptions wopts;
+    wopts.audit_jsonl_path = audit_jsonl.string();
+    wopts.key_mode = lexweir::cli::AuditKeyMode::kInMemoryForTest;
+    wopts.test_audit_key = audit_key;
+    wopts.index_sink = [&](std::string_view key,
+                           std::string_view canonical_json,
+                           std::string& sink_err) {
+      return store.put_audit_meta_entry(key, canonical_json, sink_err);
+    };
+
+    lexweir::cli::AuditLogWriter writer;
+    ASSERT_TRUE(writer.start(wopts, err)) << err;
+
+    for (std::uint64_t i = 1; i <= 15; ++i) {
+      lexweir::audit::AuditDecisionRecord rec{};
+      rec.timestamp_unix_ms = 1767300000000ULL + i * 25ULL;
+      rec.gateway_overhead_us = 110 + i;
+      rec.policy_rev = 9;
+      rec.secrets_vaulted_count = static_cast<std::uint32_t>(i % 2);
+      rec.tokens_saved_estimate = static_cast<std::uint32_t>(i * 15);
+      rec.http_status = 200;
+      rec.routed_tier = static_cast<std::uint8_t>(i % 4);
+      lexweir::audit::copy_audit_fixed_string(rec.agent, "zcode");
+      lexweir::audit::copy_audit_fixed_string(rec.decision, "allow");
+      lexweir::audit::copy_audit_fixed_string(rec.upstream_id, "corp_zdr");
+      lexweir::audit::copy_audit_fixed_string(
+          rec.request_sha256_hex,
+          lexweir::audit::sha256_hex("cp-audit-" + std::to_string(i)));
+      ASSERT_TRUE(writer.enqueue(rec));
+    }
+
+    ASSERT_TRUE(writer.flush());
+    EXPECT_EQ(writer.written_count(), 15u);
+    EXPECT_EQ(writer.index_error_count(), 0u);
+    EXPECT_EQ(writer.last_chain_seq(), 15u);
+    writer.stop();
+  }
+
+  // Verify RocksDB cf_audit_meta matches audit.jsonl byte-for-byte and passes L2 verify_audit_chain.
+  std::vector<std::string> db_entries;
+  ASSERT_TRUE(store.list_audit_chain_entries(1, 100, db_entries, err)) << err;
+  ASSERT_EQ(db_entries.size(), 15u);
+
+  const std::string file_bytes = read_file_bytes(audit_jsonl);
+  std::string rebuilt_from_db;
+  for (const auto& line : db_entries) {
+    rebuilt_from_db.append(line);
+    rebuilt_from_db.push_back('\n');
+  }
+  EXPECT_EQ(rebuilt_from_db, file_bytes);
+
+  const auto l2_db_res = lexweir::audit::verify_audit_chain_entries(db_entries, audit_key);
+  ASSERT_TRUE(l2_db_res.chain_intact) << l2_db_res.failure_reason;
+  EXPECT_EQ(l2_db_res.verified_records, 15u);
+  EXPECT_EQ(l2_db_res.first_chain_seq, 1u);
+  EXPECT_EQ(l2_db_res.last_chain_seq, 15u);
+
+  // Verify direct lookup by 20-digit zero-padded key and tip recovery across restart.
+  std::string entry7;
+  ASSERT_TRUE(store.get_audit_meta_entry("chain:00000000000000000007", entry7, err)) << err;
+  EXPECT_EQ(entry7, db_entries[6]);
+
+  store.close();
+
+  lexweir::cli::ControlPlaneStore reopened;
+  ASSERT_TRUE(reopened.open(store_opts, err)) << err;
+  std::uint64_t tip_seq = 0;
+  std::string tip_hmac;
+  bool tip_found = false;
+  ASSERT_TRUE(reopened.load_latest_audit_chain_tip(tip_seq, tip_hmac, tip_found, err)) << err;
+  EXPECT_TRUE(tip_found);
+  EXPECT_EQ(tip_seq, 15u);
+  EXPECT_EQ(tip_hmac, l2_db_res.last_entry_hmac_hex);
+
+  std::string entry15_via_api;
+  ASSERT_TRUE(reopened.get_audit_chain_entry(15, entry15_via_api, err)) << err;
+  EXPECT_EQ(entry15_via_api, db_entries[14]);
+  reopened.close();
 }
 
 int main(int argc, char** argv) {

@@ -1,3 +1,4 @@
+#include "cli/audit_writer.hpp"
 #include "cli/plugin_manager.hpp"
 #include "cli/wrap_command.hpp"
 #if defined(LEXWEIR_ENABLE_CONTROL_PLANE)
@@ -99,6 +100,13 @@ int main(int argc, char** argv) {
   // ---------------------------------------------------------------------------
   if (argc >= 2 && std::string_view(argv[1]) == "plugin") {
     return lexweir::cli::run_plugin_cli_command(argc, argv);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mode 0.5: `lexweir audit-verify <audit.jsonl> [--key-file <path>] [--keychain] [--json]`
+  // ---------------------------------------------------------------------------
+  if (argc >= 2 && std::string_view(argv[1]) == "audit-verify") {
+    return lexweir::cli::run_audit_verify_cli_command(argc, argv);
   }
 
   // ---------------------------------------------------------------------------
@@ -529,6 +537,7 @@ int main(int argc, char** argv) {
       "  lexweir plugin install gemini-web [--proxy <proxy_url> | --clear-proxy] [--from-file <tar.gz|bin>]\n"
       "  lexweir plugin login   gemini-web [--clipboard | --cookie-file <file>] [--authuser 0..9] [--proxy <proxy_url> | --clear-proxy]\n"
       "  lexweir plugin status  [gemini-web]\n"
+      "  lexweir audit-verify <audit.jsonl> [--key-file <path>] [--keychain] [--json]\n"
       "  lexweir serve [-c <policy.yaml>] [--port 3425] [--sidecar 127.0.0.1:4982] [--audit-only] [--control-plane]\n"
       "  lexweir wrap  [-c <policy.yaml>] [--sidecar 127.0.0.1:4982] [--audit-only] -- <agent-cmd> [args...]\n"
       "  lexweir --version");
