@@ -3,11 +3,12 @@ set -euo pipefail
 
 # Nightly read-only PR preparation & deterministic guard verification.
 # Usage:
-#   bash scripts/agent/review_prep.sh [--pr <num>] [--force] [--skip-pending-ci] [--out-dir <dir>] [--min-tests <n>]
+#   bash scripts/agent/review_prep.sh [--pr <num>] [--force] [--skip-pending-ci] [--no-auto-rerun] [--out-dir <dir>] [--min-tests <n>]
 
 TARGET_PR=""
 FORCE=0
 SKIP_PENDING_CI=0
+NO_AUTO_RERUN=0
 OUT_DIR="/tmp/lexweir-review-reports"
 MIN_TESTS=12
 
@@ -25,6 +26,10 @@ while [[ $# -gt 0 ]]; do
       SKIP_PENDING_CI=1
       shift
       ;;
+    --no-auto-rerun)
+      NO_AUTO_RERUN=1
+      shift
+      ;;
     --out-dir)
       OUT_DIR="${2:-}"
       shift 2
@@ -34,7 +39,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--pr <num>] [--force] [--skip-pending-ci] [--out-dir <dir>] [--min-tests <n>]"
+      echo "Usage: $0 [--pr <num>] [--force] [--skip-pending-ci] [--no-auto-rerun] [--out-dir <dir>] [--min-tests <n>]"
       exit 0
       ;;
     *)
@@ -68,6 +73,9 @@ mkdir -p "$OUT_DIR"
 
 ACTIVE_WT=""
 PENDING_META_JSON="${OUT_DIR}/.pending-meta-$$.json"
+GH_ERR_FILE="$(mktemp /tmp/lexweir-review-prep-gh.err.XXXXXX)"
+RERUN_COMMENT_FILE=""
+
 cleanup_wt() {
   if [[ -n "$ACTIVE_WT" && -d "$ACTIVE_WT" ]]; then
     git -C "$REPO_ROOT" worktree remove --force "$ACTIVE_WT" >/dev/null 2>&1 || rm -rf "$ACTIVE_WT"
@@ -76,39 +84,95 @@ cleanup_wt() {
 }
 cleanup_all() {
   cleanup_wt
-  rm -f "$PENDING_META_JSON"
+  rm -f "$PENDING_META_JSON" "$GH_ERR_FILE" 2>/dev/null || true
+  if [[ -n "$RERUN_COMMENT_FILE" ]]; then
+    rm -f "$RERUN_COMMENT_FILE" 2>/dev/null || true
+  fi
 }
 trap cleanup_all EXIT
 
+# Strictly isolate gh stderr into $GH_ERR_FILE (never merge 2>&1 into JSON stdout).
+GH_LAST_OUT=""
+run_gh_json() {
+  : >"$GH_ERR_FILE"
+  if ! GH_LAST_OUT="$(gh "$@" </dev/null 2>"$GH_ERR_FILE")"; then
+    local gh_err=""
+    gh_err="$(cat "$GH_ERR_FILE" 2>/dev/null || true)"
+    echo "ERROR: gh $* failed (fail-closed): ${gh_err:-$GH_LAST_OUT}" >&2
+    return 3
+  fi
+  return 0
+}
+
 GH_PR_FIELDS="number,title,isDraft,headRefOid,headRefName,baseRefName,comments,files,mergeable,mergeStateStatus,statusCheckRollup"
 if [[ -n "$TARGET_PR" ]]; then
-  PRS_JSON="$(gh pr view "$TARGET_PR" --json "$GH_PR_FIELDS" | python3 -c 'import json,sys; print(json.dumps([json.load(sys.stdin)]))')"
+  run_gh_json pr view "$TARGET_PR" --json "$GH_PR_FIELDS" || exit $?
+  PRS_JSON="$(GH_VIEW_RAW="$GH_LAST_OUT" python3 - <<'PY'
+import json, os, sys
+try:
+    obj = json.loads(os.environ["GH_VIEW_RAW"])
+except Exception as exc:
+    print(f"ERROR: Invalid JSON from gh pr view (fail-closed): {exc}", file=sys.stderr)
+    sys.exit(3)
+if not isinstance(obj, dict):
+    print("ERROR: Expected JSON object from gh pr view (fail-closed).", file=sys.stderr)
+    sys.exit(3)
+print(json.dumps([obj]))
+PY
+  )"
 else
-  PRS_JSON="$(gh pr list --state open --limit 50 --json "$GH_PR_FIELDS")"
+  run_gh_json pr list --state open --limit 50 --json "$GH_PR_FIELDS" || exit $?
+  PRS_JSON="$GH_LAST_OUT"
 fi
 
-PENDING_LIST="$(PRS_JSON="$PRS_JSON" python3 - "$FORCE" "$SKIP_PENDING_CI" "$PENDING_META_JSON" <<'PY'
-import json, os, sys
+PENDING_LIST="$(PRS_JSON="$PRS_JSON" python3 - "$FORCE" "$SKIP_PENDING_CI" "$NO_AUTO_RERUN" "$PENDING_META_JSON" <<'PY'
+import json, os, re, sys
 
 force = sys.argv[1] == "1"
 skip_pending_ci = sys.argv[2] == "1"
-pending_meta_path = sys.argv[3]
-prs = json.loads(os.environ["PRS_JSON"])
+no_auto_rerun = sys.argv[3] == "1"
+pending_meta_path = sys.argv[4]
+
+try:
+    prs = json.loads(os.environ["PRS_JSON"])
+except Exception as exc:
+    print(f"ERROR: Invalid JSON from gh pr list (fail-closed): {exc}", file=sys.stderr)
+    sys.exit(3)
+
+if not isinstance(prs, list):
+    print("ERROR: Expected JSON list of PRs (fail-closed).", file=sys.stderr)
+    sys.exit(3)
+
 sep = "\x1f"
 meta_by_pr = {}
+run_id_re = re.compile(r"/actions/runs/(\d+)")
 
 
-def summarize_ci(rollup):
+def summarize_ci(rollup, comments, sha):
     items = rollup if isinstance(rollup, list) else []
     if not items:
-        return "none", "no checks", False
+        return "none", "no checks", []
 
     passed = 0
     failed = 0
     pending = 0
+    cancelled = 0
+    cancelled_run_ids = []
+    seen_run_ids = set()
+    pending_run_ids = set()
+
     for item in items:
         if not isinstance(item, dict):
             continue
+        run_id = None
+        for url_key in ("detailsUrl", "url", "targetUrl"):
+            raw_url = item.get(url_key) or ""
+            if isinstance(raw_url, str):
+                m = run_id_re.search(raw_url)
+                if m:
+                    run_id = m.group(1)
+                    break
+
         if "status" in item or "conclusion" in item:
             status = (item.get("status") or "").upper()
             conclusion = (item.get("conclusion") or "").upper()
@@ -116,8 +180,15 @@ def summarize_ci(rollup):
                 status != "COMPLETED" and not conclusion
             ):
                 pending += 1
+                if run_id:
+                    pending_run_ids.add(run_id)
             elif conclusion in ("SUCCESS", "NEUTRAL", "SKIPPED"):
                 passed += 1
+            elif conclusion in ("CANCELLED", "TIMED_OUT"):
+                cancelled += 1
+                if run_id and run_id not in seen_run_ids:
+                    seen_run_ids.add(run_id)
+                    cancelled_run_ids.append(run_id)
             else:
                 failed += 1
         else:
@@ -129,8 +200,24 @@ def summarize_ci(rollup):
             else:
                 failed += 1
 
+    already_rerun = False
+    if sha:
+        rerun_marker_re = re.compile(rf"<!--\s*lexweir-ci-auto-rerun:\s*{re.escape(sha)}\s*-->")
+        already_rerun = any(
+            isinstance(c, dict) and rerun_marker_re.search(c.get("body") or "")
+            for c in (comments or [])
+        )
+
+    eligible_run_ids = [rid for rid in cancelled_run_ids if rid not in pending_run_ids]
+    rerun_candidates = []
     if failed > 0:
         ci_status = "fail"
+    elif cancelled > 0:
+        if not no_auto_rerun and not already_rerun and eligible_run_ids:
+            ci_status = "auto-rerun-candidate"
+            rerun_candidates = eligible_run_ids
+        else:
+            ci_status = "fail"
     elif pending > 0:
         ci_status = "pending"
     elif passed > 0:
@@ -138,8 +225,11 @@ def summarize_ci(rollup):
     else:
         ci_status = "none"
 
-    summary = f"pass={passed}, fail={failed}, pending={pending}"
-    return ci_status, summary, pending > 0
+    if cancelled > 0:
+        summary = f"pass={passed}, fail={failed}, pending={pending}, cancelled={cancelled}"
+    else:
+        summary = f"pass={passed}, fail={failed}, pending={pending}"
+    return ci_status, summary, rerun_candidates
 
 
 for pr in sorted(prs, key=lambda x: int(x["number"])):
@@ -150,21 +240,26 @@ for pr in sorted(prs, key=lambda x: int(x["number"])):
     base_ref = (pr.get("baseRefName") or "main").strip() or "main"
     marker = f"<!-- lexweir-nightly-review: {sha} -->"
     comments = pr.get("comments") or []
-    already = any(marker in (c.get("body") or "") for c in comments)
+    already = any(isinstance(c, dict) and marker in (c.get("body") or "") for c in comments)
     if already and not force:
         continue
 
-    ci_status, ci_summary, _ = summarize_ci(pr.get("statusCheckRollup"))
+    ci_status, ci_summary, rerun_candidates = summarize_ci(
+        pr.get("statusCheckRollup"),
+        comments,
+        sha,
+    )
     if skip_pending_ci and ci_status == "pending":
         continue
 
-    files = [f.get("path", "") for f in (pr.get("files") or []) if f.get("path")]
+    files = [f.get("path", "") for f in (pr.get("files") or []) if isinstance(f, dict) and f.get("path")]
     meta_by_pr[str(num)] = {
         "files": files,
         "github_mergeable": pr.get("mergeable") or "UNKNOWN",
         "github_merge_state": pr.get("mergeStateStatus") or "UNKNOWN",
         "ci_status": ci_status,
         "ci_summary": ci_summary,
+        "rerun_candidates": rerun_candidates,
     }
     title = (
         (pr.get("title") or "")
@@ -173,7 +268,8 @@ for pr in sorted(prs, key=lambda x: int(x["number"])):
         .replace("\r", " ")
         .replace("\n", " ")
     )
-    print(f"{num}{sep}{sha}{sep}{base_ref}{sep}{ci_status}{sep}{title}")
+    rerun_csv = ",".join(rerun_candidates) if rerun_candidates else "none"
+    print(f"{num}{sep}{sha}{sep}{base_ref}{sep}{ci_status}{sep}{rerun_csv}{sep}{title}")
 
 with open(pending_meta_path, "w", encoding="utf-8") as f:
     json.dump(meta_by_pr, f, ensure_ascii=False)
@@ -187,7 +283,7 @@ if [[ -z "$PENDING_LIST" ]]; then
 fi
 
 COUNT=0
-while IFS=$'\x1f' read -r -u 3 PR_NUM HEAD_SHA BASE_REF CI_STATUS PR_TITLE; do
+while IFS=$'\x1f' read -r -u 3 PR_NUM HEAD_SHA BASE_REF CI_STATUS RERUN_IDS_CSV PR_TITLE; do
   [[ -z "$PR_NUM" ]] && continue
   COUNT=$((COUNT + 1))
 
@@ -200,6 +296,9 @@ while IFS=$'\x1f' read -r -u 3 PR_NUM HEAD_SHA BASE_REF CI_STATUS PR_TITLE; do
   WORKTREE_ADD_FAILED=0
   SHA_MISMATCH=0
   MERGE_CONFLICT=0
+  CONFLICT_FILES_RAW=""
+  CI_AUTO_RERUN_TRIGGERED=0
+  TRIGGERED_RUN_IDS_CSV="none"
   ABLATION_RC=0
   CTEST_RC=0
   WT_MOUNTED=0
@@ -278,6 +377,7 @@ while IFS=$'\x1f' read -r -u 3 PR_NUM HEAD_SHA BASE_REF CI_STATUS PR_TITLE; do
           set -e
 
           if [[ "$MERGE_RC" -ne 0 ]]; then
+            CONFLICT_FILES_RAW="$(git -C "$WT_DIR" -c core.quotepath=false diff --name-only --diff-filter=U </dev/null 2>/dev/null || true)"
             git -C "$WT_DIR" merge --abort </dev/null >/dev/null 2>&1 || true
             MERGE_CONFLICT=1
             ABLATION_RC=96
@@ -321,10 +421,75 @@ while IFS=$'\x1f' read -r -u 3 PR_NUM HEAD_SHA BASE_REF CI_STATUS PR_TITLE; do
     fi
   fi
 
+  # Single-shot idempotent CI auto-rerun for zero-code-failure CANCELLED / TIMED_OUT runs.
+  if [[ "$CI_STATUS" == "auto-rerun-candidate" ]]; then
+    if [[ "$BASE_FETCH_FAILED" -eq 1 || "$SHA_MISMATCH" -eq 1 || "$RERUN_IDS_CSV" == "none" || -z "$RERUN_IDS_CSV" ]]; then
+      CI_STATUS="fail"
+    else
+      SUCCEEDED_CSV=""
+      FAILED_CSV=""
+      IFS=',' read -r -a RERUN_ID_ARR <<< "$RERUN_IDS_CSV"
+      for rid in "${RERUN_ID_ARR[@]}"; do
+        [[ -z "$rid" ]] && continue
+        : >"$GH_ERR_FILE"
+        if gh run rerun "$rid" --failed </dev/null >/dev/null 2>"$GH_ERR_FILE"; then
+          if [[ -n "$SUCCEEDED_CSV" ]]; then
+            SUCCEEDED_CSV="${SUCCEEDED_CSV},${rid}"
+          else
+            SUCCEEDED_CSV="${rid}"
+          fi
+        else
+          GH_ERR="$(cat "$GH_ERR_FILE" 2>/dev/null || true)"
+          echo "WARNING: Failed to auto-rerun cancelled CI run ${rid} for PR #${PR_NUM} (fail-closed): ${GH_ERR}" >&2
+          if [[ -n "$FAILED_CSV" ]]; then
+            FAILED_CSV="${FAILED_CSV},${rid}"
+          else
+            FAILED_CSV="${rid}"
+          fi
+        fi
+      done
+
+      if [[ -n "$SUCCEEDED_CSV" ]]; then
+        RERUN_COMMENT_FILE="$(mktemp /tmp/lexweir-review-prep-rerun.XXXXXX.md)"
+        {
+          echo "<!-- lexweir-ci-auto-rerun: ${HEAD_SHA} -->"
+          echo ""
+          echo "### 🔁 CI 偶发取消/超时单次自动重跑"
+          echo ""
+          echo "检测到提交 \`${HEAD_SHA}\` 的远端 CI 检查存在零代码失败的 \`CANCELLED\` / \`TIMED_OUT\` 记录，已自动触发 **1 次**失败任务重跑（\`gh run rerun <run_id> --failed\`）："
+          echo ""
+          echo "- 已触发重跑 Run IDs: \`${SUCCEEDED_CSV}\`"
+          if [[ -n "$FAILED_CSV" ]]; then
+            echo "- 触发失败 Run IDs（按 fail-closed 维持失败态）: \`${FAILED_CSV}\`"
+          fi
+          echo ""
+          echo "本轮跳过最终风险打标并等待重跑完成；若同一提交 \`${HEAD_SHA}\` 重跑后仍出现 \`CANCELLED\` / \`TIMED_OUT\`，将不再二次重跑并直接判定为 \`ci_status: \"fail\"\`。"
+        } >"$RERUN_COMMENT_FILE"
+        : >"$GH_ERR_FILE"
+        if gh pr comment "$PR_NUM" --body-file "$RERUN_COMMENT_FILE" </dev/null >/dev/null 2>"$GH_ERR_FILE"; then
+          CI_AUTO_RERUN_TRIGGERED=1
+          TRIGGERED_RUN_IDS_CSV="$SUCCEEDED_CSV"
+          if [[ -z "$FAILED_CSV" ]]; then
+            CI_STATUS="auto-rerun"
+          else
+            CI_STATUS="fail"
+          fi
+        else
+          GH_ERR="$(cat "$GH_ERR_FILE" 2>/dev/null || true)"
+          echo "WARNING: Failed to write lexweir-ci-auto-rerun marker comment for PR #${PR_NUM} (fail-closed): ${GH_ERR}" >&2
+          CI_STATUS="fail"
+        fi
+        rm -f "$RERUN_COMMENT_FILE"
+      else
+        CI_STATUS="fail"
+      fi
+    fi
+  fi
+
   # Evaluate Stop-Line path + patch rules from trusted REPO_ROOT stop_lines.json
   # while WT_DIR is still mounted so patch_rules can inspect exact base...HEAD_SHA diff.
-  STOP_HITS_DISPLAY="$(python3 - "$STOP_LINES_FILE" "$PENDING_META_JSON" "$WT_DIR" "$WT_MOUNTED" "$BASE_REF" "$PR_NUM" "$HEAD_SHA" "$PR_TITLE" "$BASE_FETCH_FAILED" "$WORKTREE_ADD_FAILED" "$MERGE_CONFLICT" "$SHA_MISMATCH" "$ABLATION_RC" "$CTEST_RC" "$CTEST_DISCOVERED" "$MIN_TESTS" "$ABLATION_LOG" "$CTEST_LOG" "$SUMMARY_JSON" </dev/null <<'PY'
-import json, re, subprocess, sys
+  STOP_HITS_DISPLAY="$(CONFLICT_FILES_RAW="$CONFLICT_FILES_RAW" python3 - "$STOP_LINES_FILE" "$PENDING_META_JSON" "$WT_DIR" "$WT_MOUNTED" "$BASE_REF" "$PR_NUM" "$HEAD_SHA" "$PR_TITLE" "$BASE_FETCH_FAILED" "$WORKTREE_ADD_FAILED" "$MERGE_CONFLICT" "$SHA_MISMATCH" "$CI_STATUS" "$CI_AUTO_RERUN_TRIGGERED" "$TRIGGERED_RUN_IDS_CSV" "$ABLATION_RC" "$CTEST_RC" "$CTEST_DISCOVERED" "$MIN_TESTS" "$ABLATION_LOG" "$CTEST_LOG" "$SUMMARY_JSON" </dev/null <<'PY'
+import json, os, re, subprocess, sys
 
 (
     stop_lines_file,
@@ -339,6 +504,9 @@ import json, re, subprocess, sys
     worktree_add_failed_str,
     merge_conflict_str,
     sha_mismatch_str,
+    final_ci_status,
+    ci_auto_rerun_str,
+    triggered_run_ids_csv,
     abl_rc,
     ctest_rc,
     ctest_discovered,
@@ -353,6 +521,20 @@ base_fetch_failed = base_fetch_failed_str == "1"
 worktree_add_failed = worktree_add_failed_str == "1"
 merge_conflict = merge_conflict_str == "1"
 sha_mismatch = sha_mismatch_str == "1"
+ci_auto_rerun_triggered = ci_auto_rerun_str == "1"
+
+conflict_files = sorted(
+    {
+        line.strip()
+        for line in os.environ.get("CONFLICT_FILES_RAW", "").splitlines()
+        if line.strip()
+    }
+)
+rerun_run_ids = (
+    [rid.strip() for rid in triggered_run_ids_csv.split(",") if rid.strip()]
+    if triggered_run_ids_csv and triggered_run_ids_csv != "none"
+    else []
+)
 
 with open(stop_lines_file, encoding="utf-8") as f:
     cfg = json.load(f)
@@ -404,8 +586,13 @@ for path in pr_files:
             hits.append(path)
             reasons.append({"file": path, "reason": f"{reason} (base ref or diff unavailable, fail-closed)"})
             break
+        diff_lines = diff_proc.stdout.splitlines()
+        if any(l.startswith("Binary files ") or l.startswith("GIT binary patch") for l in diff_lines):
+            hits.append(path)
+            reasons.append({"file": path, "reason": f"{reason} (binary diff uninspectable, fail-closed)"})
+            break
         hit_patch = False
-        for line in diff_proc.stdout.splitlines():
+        for line in diff_lines:
             if line.startswith("+++") or line.startswith("---"):
                 continue
             if not (line.startswith("+") or line.startswith("-")):
@@ -418,6 +605,10 @@ for path in pr_files:
             reasons.append({"file": path, "reason": reason})
             break
 
+ci_summary = pr_meta.get("ci_summary", "no checks")
+if ci_auto_rerun_triggered and rerun_run_ids:
+    ci_summary = f"{ci_summary} (auto-rerun: {','.join(rerun_run_ids)})"
+
 summary = {
     "pr": int(num),
     "head_sha": sha,
@@ -425,11 +616,14 @@ summary = {
     "base_fetch_failed": base_fetch_failed,
     "worktree_add_failed": worktree_add_failed,
     "merge_conflict": merge_conflict,
+    "conflict_files": conflict_files,
     "sha_mismatch": sha_mismatch,
     "github_mergeable": pr_meta.get("github_mergeable", "UNKNOWN"),
     "github_merge_state": pr_meta.get("github_merge_state", "UNKNOWN"),
-    "ci_status": pr_meta.get("ci_status", "none"),
-    "ci_summary": pr_meta.get("ci_summary", "no checks"),
+    "ci_status": final_ci_status,
+    "ci_summary": ci_summary,
+    "ci_auto_rerun_triggered": ci_auto_rerun_triggered,
+    "ci_auto_rerun_run_ids": rerun_run_ids,
     "stop_line_hits": hits,
     "stop_line_reasons": reasons,
     "ablation_exit_code": int(abl_rc),

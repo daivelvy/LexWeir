@@ -10,8 +10,8 @@
       "reason": "根构建配置或编译器/Sanitizer 标志变更 (CMakeLists.txt)"
     },
     {
-      "pattern": "^(?!tests/[^/]+/CMakeLists\\.txt$).*(^|/)CMakeLists\\.txt$",
-      "reason": "非测试层 CMakeLists.txt 变更"
+      "pattern": "^(?!(?:tests/[^/]+|apps/studio)/CMakeLists\\.txt$).*(^|/)CMakeLists\\.txt$",
+      "reason": "非测试层/Studio CMakeLists.txt 变更"
     },
     {
       "pattern": "^\\.github/workflows/",
@@ -47,6 +47,11 @@
       "file_pattern": "^tests/[^/]+/CMakeLists\\.txt$",
       "changed_line_pattern": "(target_compile_options|add_compile_options|target_link_options|add_link_options|target_compile_definitions|add_definitions|add_compile_definitions|CMAKE_CXX_FLAGS|CMAKE_C_FLAGS|CMAKE_EXE_LINKER_FLAGS|CMAKE_SHARED_LINKER_FLAGS|CMAKE_MODULE_LINKER_FLAGS|CMAKE_STATIC_LINKER_FLAGS|COMPILE_OPTIONS|LINK_OPTIONS|COMPILE_FLAGS|LINK_FLAGS|COMPILE_DEFINITIONS|-fsanitize|-fno-sanitize|-Wno-|-Werror|(?:^|[\\s\"'(;])-O(?:[0-3sfgz]|fast)(?:$|[\\s\"')=;])|(?:^|[\\s\"'(;])-w(?:$|[\\s\"');])|find_package|find_library|find_path|pkg_check_modules|FetchContent_Declare|ExternalProject_Add)",
       "reason": "测试层 CMakeLists.txt 修改了编译/链接/Sanitizer 标志、宏定义或外部依赖探测"
+    },
+    {
+      "file_pattern": "^apps/studio/CMakeLists\\.txt$",
+      "changed_line_pattern": "(target_compile_options|add_compile_options|target_link_options|add_link_options|target_compile_definitions|add_definitions|add_compile_definitions|CMAKE_CXX_FLAGS|CMAKE_C_FLAGS|CMAKE_EXE_LINKER_FLAGS|CMAKE_SHARED_LINKER_FLAGS|CMAKE_MODULE_LINKER_FLAGS|CMAKE_STATIC_LINKER_FLAGS|COMPILE_OPTIONS|LINK_OPTIONS|COMPILE_FLAGS|LINK_FLAGS|COMPILE_DEFINITIONS|-fsanitize|-fno-sanitize|-Wno-|-Werror|(?:^|[\\s\"'(;])-O(?:[0-3sfgz]|fast)(?:$|[\\s\"')=;])|(?:^|[\\s\"'(;])-w(?:$|[\\s\"');])|find_package|find_library|find_path|pkg_check_modules|FetchContent_Declare|ExternalProject_Add|Charts|DataVisualization|Quick3D|WebEngine|WebView|Sql|rocksdb|RocksDB|mongocxx|bsoncxx)",
+      "reason": "Studio CMakeLists.txt 修改了编译/链接/Sanitizer 标志、宏定义、外部依赖探测，或引入商业/GPL Qt 与直连数据库模块"
     }
   ]
 }
