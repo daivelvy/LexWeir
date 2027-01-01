@@ -1,0 +1,123 @@
+name: Nightly Sanitizers (ASan/UBSan & TSan)
+
+on:
+  schedule:
+    # 每日 UTC 19:00（北京时间 03:00）执行重型内存/未定义行为/数据竞争巡检
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  asan-ubsan:
+    name: ASan + UBSan (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libssl-dev \
+            libllhttp-dev \
+            libsimdjson-dev \
+            libre2-dev \
+            librocksdb-dev
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          for pkg in llhttp simdjson re2 openssl@3 rocksdb; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+
+      - name: Configure & Build with ASan + UBSan + Control Plane
+        run: |
+          cmake -S . -B build-asan \
+            -DLEXWEIR_GUARDS_ONLY=ON \
+            -DLEXWEIR_ENABLE_CONTROL_PLANE=ON \
+            -DLEXWEIR_ENABLE_ASAN_UBSAN=ON
+          cmake --build build-asan --parallel
+
+      - name: Run Full CTest Suite under ASan + UBSan (Floor >= 14)
+        env:
+          ASAN_OPTIONS: halt_on_error=1:abort_on_error=1:detect_stack_use_after_return=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          TEST_COUNT="$(ctest --test-dir build-asan -N | awk '/Total Tests:/ {print $3}' | tail -n 1)"
+          echo "Discovered ASan+UBSan CTest suites: ${TEST_COUNT:-0}"
+          if [[ -z "${TEST_COUNT}" || "${TEST_COUNT}" -lt 14 ]]; then
+            echo "ERROR: Expected at least 14 CTest suites under ASan+UBSan with LEXWEIR_ENABLE_CONTROL_PLANE=ON, got '${TEST_COUNT:-0}'." >&2
+            exit 1
+          fi
+          ctest --test-dir build-asan --output-on-failure
+
+      - name: Run Headless Smoke Playground under ASan + UBSan
+        env:
+          ASAN_OPTIONS: halt_on_error=1:abort_on_error=1:detect_stack_use_after_return=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          bash scripts/agent/smoke_playground.sh \
+            --headless-check \
+            --skip-studio-launch \
+            --lexweird-bin build-asan/lexweird \
+            --lexweir-bin build-asan/lexweir
+
+  tsan:
+    name: TSan Concurrent Control-Plane & Gateway (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libssl-dev \
+            libllhttp-dev \
+            libsimdjson-dev \
+            libre2-dev \
+            librocksdb-dev
+
+      - name: Configure & Build with TSan + Control Plane
+        run: |
+          cmake -S . -B build-tsan \
+            -DLEXWEIR_GUARDS_ONLY=ON \
+            -DLEXWEIR_ENABLE_CONTROL_PLANE=ON \
+            -DLEXWEIR_ENABLE_TSAN=ON
+          cmake --build build-tsan --parallel
+
+      - name: Run Concurrent & Control-Plane CTest Suites under TSan (Floor >= 6)
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          TSAN_REGEX='lexweir\.(policy\.(sighup_rcu_hot_reload|control_plane_protocol)|net\.(streaming_proxy_core|gateway_zcode_gemini_web_e2e)|cli\.(audit_writer_and_verify|plugin_gemini_web_lifecycle|control_plane_rocksdb_uds_hosting))'
+          TSAN_COUNT="$(ctest --test-dir build-tsan -R "${TSAN_REGEX}" -N | awk '/Total Tests:/ {print $3}' | tail -n 1)"
+          echo "Discovered TSan concurrent CTest suites: ${TSAN_COUNT:-0}"
+          if [[ -z "${TSAN_COUNT}" || "${TSAN_COUNT}" -lt 6 ]]; then
+            echo "ERROR: Expected at least 6 concurrent/control-plane CTest suites under TSan, got '${TSAN_COUNT:-0}'." >&2
+            exit 1
+          fi
+          ctest --test-dir build-tsan -R "${TSAN_REGEX}" --output-on-failure

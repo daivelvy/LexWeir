@@ -64,6 +64,8 @@ jobs:
           bash scripts/agent/run_worker_queue_test.sh
           bash scripts/agent/merge_train_test.sh
           bash scripts/agent/smoke_playground_test.sh
+          bash scripts/agent/daily_digest_test.sh
+          bash scripts/agent/revert_pr_test.sh
 
       - name: Verify CMake LEXWEIR_GUARDS_ONLY Target Graph & Full CTest Suite
         run: |
