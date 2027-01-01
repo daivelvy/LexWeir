@@ -51,6 +51,10 @@ class ControlPlaneClient {
 
   [[nodiscard]] virtual HostingActionOutcome restoreAgentHosting(
       const QString& agentId) = 0;
+
+  // Op 7 (kQueryTrafficList): Redacted per-request traffic summaries (zero plaintext).
+  [[nodiscard]] virtual TrafficQueryOutcome queryTrafficList(
+      const TrafficQueryParams& params) = 0;
 };
 
 }  // namespace lexweir::studio

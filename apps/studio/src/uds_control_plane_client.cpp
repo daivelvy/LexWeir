@@ -258,6 +258,20 @@ ControlPlaneSnapshot LocalUdsControlPlaneClient::fetchSnapshot() {
   snap.listenPort = resp.value(QStringLiteral("listen_port"), 3425).toInt();
   snap.listenWorkers =
       std::clamp(resp.value(QStringLiteral("listen_workers"), 2).toInt(), 1, 256);
+  snap.supportedCapabilitiesMask =
+      resp.value(QStringLiteral("supported_capabilities_mask"),
+                 static_cast<qulonglong>(lexweir::policy::kAllMvp11CapabilitiesMask))
+          .toULongLong();
+  snap.gatewayOverheadP99Us =
+      resp.value(QStringLiteral("gateway_overhead_p99_us"), 0).toULongLong();
+  snap.droppedTraceCount =
+      resp.value(QStringLiteral("dropped_trace_count"), 0).toULongLong();
+  snap.totalRequests =
+      resp.value(QStringLiteral("total_requests"), 0).toULongLong();
+  snap.policyBlockedRequests =
+      resp.value(QStringLiteral("policy_blocked_requests"), 0).toULongLong();
+  snap.policyAuditedRequests =
+      resp.value(QStringLiteral("policy_audited_requests"), 0).toULongLong();
 
   // Map field permissions from live status_query.
   const QVariantList perms = resp.value(QStringLiteral("field_permissions")).toList();
@@ -630,6 +644,139 @@ HostingActionOutcome LocalUdsControlPlaneClient::restoreAgentHosting(
   out.ok = true;
   out.attachMode = QStringLiteral("wrap");
   out.targetPath = resp.value(QStringLiteral("target_path")).toString();
+  return out;
+}
+
+TrafficQueryOutcome LocalUdsControlPlaneClient::queryTrafficList(
+    const TrafficQueryParams& params) {
+  QVariantMap req;
+  req.insert(QStringLiteral("op"), QStringLiteral("query_traffic_list"));
+  if (!params.agentFilter.trimmed().isEmpty() &&
+      params.agentFilter.trimmed().toLower() != QLatin1String("all")) {
+    req.insert(QStringLiteral("agent_filter"), params.agentFilter.trimmed().toLower());
+  }
+  const QString statusFilter = params.statusFilter.trimmed().toLower();
+  if (!statusFilter.isEmpty()) {
+    req.insert(QStringLiteral("status_filter"), statusFilter);
+  }
+  req.insert(QStringLiteral("hide_synthetic"), params.hideSynthetic);
+  if (params.afterSeq > 0) {
+    req.insert(QStringLiteral("after_seq"), static_cast<qulonglong>(params.afterSeq));
+  }
+  req.insert(QStringLiteral("limit"),
+             std::clamp(params.limit > 0 ? params.limit : 100, 1, 500));
+  if (params.slowThresholdMs > 0) {
+    req.insert(QStringLiteral("slow_threshold_ms"),
+               static_cast<qulonglong>(params.slowThresholdMs));
+  }
+
+  TrafficQueryOutcome out;
+  QVariantMap resp;
+  bool transportErr = false;
+  QString err;
+  if (!sendRequest(req, resp, transportErr, err)) {
+    out.ok = false;
+    out.transportError = transportErr;
+    out.errorCode = QStringLiteral("disconnected");
+    out.errorMessage = err;
+    return out;
+  }
+
+  if (!resp.value(QStringLiteral("ok")).toBool()) {
+    out.ok = false;
+    out.errorCode = resp.value(QStringLiteral("error_code")).toString();
+    out.errorMessage = resp.value(QStringLiteral("error_message")).toString();
+    return out;
+  }
+
+  out.ok = true;
+  out.errorCode = QStringLiteral("ok");
+  out.activeRev = resp.value(QStringLiteral("active_rev")).toULongLong();
+  out.totalMatched = resp.value(QStringLiteral("total_matched")).toULongLong();
+  out.nextAfterSeq = resp.value(QStringLiteral("next_after_seq")).toULongLong();
+  out.hasMore = resp.value(QStringLiteral("has_more")).toBool();
+  out.droppedTraceCount =
+      resp.value(QStringLiteral("dropped_trace_count")).toULongLong();
+
+  const QVariantList items = resp.value(QStringLiteral("items")).toList();
+  out.items.reserve(static_cast<std::size_t>(items.size()));
+  for (const QVariant& itemVar : items) {
+    const QVariantMap m = itemVar.toMap();
+    const quint64 seq = m.value(QStringLiteral("seq")).toULongLong();
+    if (seq == 0) {
+      continue;
+    }
+    TrafficTraceItem t;
+    t.seq = seq;
+    t.timestampUnixMs = m.value(QStringLiteral("timestamp_unix_ms")).toLongLong();
+    t.policyRev = m.value(QStringLiteral("policy_rev")).toULongLong();
+    t.allowed = m.value(QStringLiteral("allowed"), true).toBool();
+    t.rejectHttpStatus = m.value(QStringLiteral("reject_http_status")).toInt();
+    t.rejectCode = m.value(QStringLiteral("reject_code")).toString();
+    t.auditLoggedConfidential =
+        m.value(QStringLiteral("audit_logged_confidential")).toBool();
+    const QString rawAgent = m.value(QStringLiteral("agent")).toString();
+    t.agent = (rawAgent == QLatin1String("openai_generic") || rawAgent.isEmpty())
+                  ? QStringLiteral("default")
+                  : rawAgent;
+    t.sessionId = m.value(QStringLiteral("session_id")).toString();
+    if (t.sessionId.isEmpty()) {
+      t.sessionId = synthesizeTrafficSessionId(t.agent, t.policyRev, t.timestampUnixMs);
+    }
+    t.ingressProto =
+        m.value(QStringLiteral("ingress_proto"), QStringLiteral("openai_chat")).toString();
+    t.egressProto =
+        m.value(QStringLiteral("egress_proto"), QStringLiteral("openai_chat")).toString();
+    t.toolMode =
+        m.value(QStringLiteral("tool_mode"), QStringLiteral("native")).toString();
+    t.effectiveAuthMode =
+        m.value(QStringLiteral("effective_auth_mode"), QStringLiteral("replace")).toString();
+    t.stripClientCredentials =
+        m.value(QStringLiteral("strip_client_credentials")).toBool();
+    t.strippedSubpath = m.value(QStringLiteral("stripped_subpath")).toString();
+    t.forwardedTarget = m.value(QStringLiteral("forwarded_target")).toString();
+    t.upstreamId = m.value(QStringLiteral("upstream_id")).toString();
+    t.trustTier =
+        m.value(QStringLiteral("trust_tier"), QStringLiteral("personal_paid")).toString();
+    t.failedOver = m.value(QStringLiteral("failed_over")).toBool();
+    t.sameTierFailover = m.value(QStringLiteral("same_tier_failover")).toBool();
+    t.failoverFromUpstream =
+        m.value(QStringLiteral("failover_from_upstream")).toString();
+    t.blockedCrossTier = m.value(QStringLiteral("blocked_cross_tier")).toBool();
+    t.httpStatus = m.value(QStringLiteral("http_status")).toInt();
+    t.modelIn = m.value(QStringLiteral("model_in")).toString();
+    t.modelOut = m.value(QStringLiteral("model_out")).toString();
+    t.effortIn = m.value(QStringLiteral("effort_in")).toString();
+    t.effortOut = m.value(QStringLiteral("effort_out")).toString();
+    const QVariantList hdrs = m.value(QStringLiteral("stripped_headers")).toList();
+    for (const QVariant& hv : hdrs) {
+      const QString h = hv.toString().trimmed();
+      // Guardrail: accept header names only (reject any accidental ':' value payload).
+      if (!h.isEmpty() && !h.contains(QLatin1Char(':'))) {
+        t.strippedHeaders.append(h);
+      }
+    }
+    t.confidentialRuleKind =
+        m.value(QStringLiteral("confidential_rule_kind"), QStringLiteral("none"))
+            .toString();
+    t.syntheticSelfTest = m.value(QStringLiteral("synthetic_self_test")).toBool();
+    t.gatewayOverheadUs =
+        m.value(QStringLiteral("gateway_overhead_us")).toULongLong();
+    t.ttftMs = m.value(QStringLiteral("ttft_ms")).toULongLong();
+    t.totalMs = m.value(QStringLiteral("total_ms")).toULongLong();
+    t.promptTokens = m.value(QStringLiteral("prompt_tokens")).toULongLong();
+    t.completionTokens = m.value(QStringLiteral("completion_tokens")).toULongLong();
+    t.reasoningTokens = m.value(QStringLiteral("reasoning_tokens")).toULongLong();
+    t.cacheReadTokens = m.value(QStringLiteral("cache_read_tokens")).toULongLong();
+    t.totalTokens = m.value(QStringLiteral("total_tokens")).toULongLong();
+    t.systemBytes = m.value(QStringLiteral("system_bytes")).toULongLong();
+    t.toolsBytes = m.value(QStringLiteral("tools_bytes")).toULongLong();
+    t.historyBytes = m.value(QStringLiteral("history_bytes")).toULongLong();
+    t.currentTurnBytes = m.value(QStringLiteral("current_turn_bytes")).toULongLong();
+    t.shimmedToolCalls = m.value(QStringLiteral("shimmed_tool_calls")).toUInt();
+    out.items.push_back(std::move(t));
+  }
+
   return out;
 }
 

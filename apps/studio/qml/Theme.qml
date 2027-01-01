@@ -2,7 +2,7 @@ pragma Singleton
 import QtQuick
 
 QtObject {
-    // Palette aligned with /tmp/lexweir-studio-prototype.html (Magpie dark card style)
+    // Palette aligned with LexWeir Studio MVP 1.1 prototype baseline (Magpie dark card style)
     readonly property color bgApp: "#0f1117"
     readonly property color bgSidebar: "#141720"
     readonly property color bgSurface: "#1a1e2a"
@@ -40,6 +40,12 @@ QtObject {
     readonly property color orangeSoft: "#26fb923c"
     readonly property color orangeBorder: "#66fb923c"
 
+    readonly property color purple: "#c084fc"
+    readonly property color purpleSoft: "#26c084fc"
+    readonly property color purpleBorder: "#59c084fc"
+
+    readonly property color slate: "#64748b"
+
     readonly property color red: "#f87171"
     readonly property color redSoft: "#26f87171"
     readonly property color redBorder: "#66f87171"
@@ -57,20 +63,20 @@ QtObject {
         if (tierId === "local_private") return greenSoft
         if (tierId === "enterprise_zdr") return blueSoft
         if (tierId === "personal_paid") return amberSoft
-        return orangeSoft
+        return purpleSoft
     }
 
     function tierFg(tierId) {
         if (tierId === "local_private") return green
         if (tierId === "enterprise_zdr") return blue
         if (tierId === "personal_paid") return amber
-        return orange
+        return purple
     }
 
     function tierBorder(tierId) {
         if (tierId === "local_private") return greenBorder
         if (tierId === "enterprise_zdr") return blueBorder
         if (tierId === "personal_paid") return amberBorder
-        return orangeBorder
+        return purpleBorder
     }
 }

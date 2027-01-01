@@ -1,6 +1,9 @@
 #include "mock_control_plane_client.hpp"
 
 #include <QCryptographicHash>
+#include <QDateTime>
+
+#include <algorithm>
 
 namespace lexweir::studio {
 namespace {
@@ -29,7 +32,8 @@ namespace {
 MockControlPlaneClient::MockControlPlaneClient(StudioMode mode)
     : mode_(mode),
       upstreams_(defaultDemoUpstreams()),
-      agents_(defaultDemoAgents()) {
+      agents_(defaultDemoAgents()),
+      trafficTraces_(defaultDemoTrafficTraces()) {
   for (const auto& u : upstreams_) {
     credentialMasks_.insert(u.id, u.credMask);
   }
@@ -49,6 +53,11 @@ std::vector<FieldPermissionInfo> MockControlPlaneClient::buildFieldPermissions()
         {QStringLiteral("no_cross_tier_failover"),
          FieldPermissionLevel::kEditable,
          QStringLiteral("boolean (recommended true)"),
+         {},
+         {}},
+        {QStringLiteral("audit_only"),
+         FieldPermissionLevel::kEditable,
+         QStringLiteral("boolean (temporary trial window)"),
          {},
          {}},
         {QStringLiteral("upstreams[].trust_tier"),
@@ -82,6 +91,11 @@ std::vector<FieldPermissionInfo> MockControlPlaneClient::buildFieldPermissions()
        QStringLiteral("true (enforced)"),
        QStringLiteral("corp-sec-v4"),
        QStringLiteral("由企业策略 [corp-sec-v4] 强制锁定，仅管理员可修改")},
+      {QStringLiteral("audit_only"),
+       FieldPermissionLevel::kLocked,
+       QStringLiteral("false (fail-closed enforced)"),
+       QStringLiteral("corp-sec-v4"),
+       QStringLiteral("由企业策略 [corp-sec-v4] 强制锁定 audit_only=false，禁止越权关闭阻断")},
       {QStringLiteral("upstreams[enterpriseOwned].*"),
        FieldPermissionLevel::kLocked,
        QStringLiteral("read-only corporate upstream"),
@@ -157,6 +171,22 @@ ControlPlaneSnapshot MockControlPlaneClient::fetchSnapshot() {
 
   snap.connected = true;
   snap.gatewayRunning = true;
+  snap.supportedCapabilitiesMask = lexweir::policy::kAllMvp11CapabilitiesMask;
+  snap.gatewayOverheadP99Us = gatewayOverheadP99Us_;
+  snap.droppedTraceCount = droppedTraceCount_;
+  snap.totalRequests = static_cast<quint64>(trafficTraces_.size());
+  quint64 blockedCnt = 0;
+  quint64 auditedCnt = 0;
+  for (const auto& t : trafficTraces_) {
+    if (!t.allowed) {
+      ++blockedCnt;
+    }
+    if (t.auditLoggedConfidential) {
+      ++auditedCnt;
+    }
+  }
+  snap.policyBlockedRequests = blockedCnt;
+  snap.policyAuditedRequests = auditedCnt;
   snap.upstreams = upstreams_;
   for (auto& u : snap.upstreams) {
     if (credentialMasks_.contains(u.id)) {
@@ -242,6 +272,16 @@ PublishOutcome MockControlPlaneClient::publishPolicy(const QString& yamlText,
 
   ++publishCalls_;
   lastPublishedYaml_ = yamlText;
+  if (yamlText.contains(QStringLiteral("audit_only: true"))) {
+    auditOnly_ = true;
+  } else if (yamlText.contains(QStringLiteral("audit_only: false"))) {
+    auditOnly_ = false;
+  }
+  if (yamlText.contains(QStringLiteral("no_cross_tier_failover: true"))) {
+    noCrossTierFailover_ = true;
+  } else if (yamlText.contains(QStringLiteral("no_cross_tier_failover: false"))) {
+    noCrossTierFailover_ = false;
+  }
   ++activeRev_;
   out.ok = true;
   out.errorCode = QStringLiteral("ok");
@@ -452,6 +492,163 @@ HostingActionOutcome MockControlPlaneClient::restoreAgentHosting(
   out.ok = false;
   out.errorMessage = QStringLiteral("未知 Agent: %1").arg(agentId);
   return out;
+}
+
+TrafficQueryOutcome MockControlPlaneClient::queryTrafficList(
+    const TrafficQueryParams& params) {
+  TrafficQueryOutcome out;
+  out.activeRev = activeRev_;
+  out.droppedTraceCount = droppedTraceCount_;
+
+  if (disconnected_) {
+    out.ok = false;
+    out.transportError = true;
+    out.errorCode = QStringLiteral("disconnected");
+    out.errorMessage = disconnectReason_;
+    return out;
+  }
+
+  const int limit = std::clamp(params.limit > 0 ? params.limit : 50, 1, 500);
+  // Keep newest-first order by seq descending.
+  std::vector<TrafficTraceItem> sorted = trafficTraces_;
+  std::sort(sorted.begin(), sorted.end(), [](const TrafficTraceItem& a, const TrafficTraceItem& b) {
+    return a.seq > b.seq;
+  });
+
+  for (const auto& item : sorted) {
+    if (!trafficTraceMatchesFilter(item, params)) {
+      continue;
+    }
+    ++out.totalMatched;
+    if (params.afterSeq > 0 && item.seq >= params.afterSeq) {
+      continue;
+    }
+    if (static_cast<int>(out.items.size()) < limit) {
+      out.items.push_back(item);
+    } else {
+      out.hasMore = true;
+    }
+  }
+  if (!out.items.empty()) {
+    out.nextAfterSeq = out.items.back().seq;
+  }
+  out.ok = true;
+  out.errorCode = QStringLiteral("ok");
+  return out;
+}
+
+void MockControlPlaneClient::setTrafficTraces(std::vector<TrafficTraceItem> traces) {
+  trafficTraces_ = std::move(traces);
+  quint64 maxSeq = 0;
+  for (const auto& t : trafficTraces_) {
+    maxSeq = std::max(maxSeq, t.seq);
+  }
+  if (maxSeq >= nextTrafficSeq_) {
+    nextTrafficSeq_ = maxSeq + 1;
+  }
+}
+
+void MockControlPlaneClient::pushTrafficTrace(TrafficTraceItem trace) {
+  if (trace.seq == 0) {
+    trace.seq = nextTrafficSeq_++;
+  } else if (trace.seq >= nextTrafficSeq_) {
+    nextTrafficSeq_ = trace.seq + 1;
+  }
+  trafficTraces_.insert(trafficTraces_.begin(), std::move(trace));
+}
+
+TrafficTraceItem MockControlPlaneClient::appendSimulatedTrace() {
+  const quint64 seq = nextTrafficSeq_++;
+  const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+  TrafficTraceItem item;
+  item.seq = seq;
+  item.timestampUnixMs = nowMs;
+  item.policyRev = activeRev_;
+
+  if (killSwitchActive_) {
+    item.allowed = false;
+    item.rejectHttpStatus = 503;
+    item.rejectCode = QStringLiteral("gateway_killed");
+    item.agent = QStringLiteral("claude");
+    item.member = QStringLiteral("alex.chen");
+    item.sessionId = QStringLiteral("sess_claude_01");
+    item.ingressProto = QStringLiteral("anthropic_messages");
+    item.egressProto = QStringLiteral("anthropic_messages");
+    item.toolMode = QStringLiteral("native");
+    item.effectiveAuthMode = QStringLiteral("replace");
+    item.forwardedTarget = QStringLiteral("/agent/claude/v1/messages");
+    item.upstreamId = QStringLiteral("-");
+    item.trustTier = QStringLiteral("enterprise_zdr");
+    item.httpStatus = 503;
+    item.modelIn = QStringLiteral("claude-3-7-sonnet");
+    item.modelOut = QStringLiteral("-");
+    item.effortIn = QStringLiteral("high");
+    item.effortOut = QStringLiteral("-");
+    item.gatewayOverheadUs = 19;
+  } else if ((seq % 2ULL) == 1ULL) {
+    item.allowed = auditOnly_;
+    item.rejectHttpStatus = auditOnly_ ? 0 : 400;
+    item.rejectCode =
+        auditOnly_ ? QString() : QStringLiteral("confidential_blocked_cross_tier");
+    item.auditLoggedConfidential = auditOnly_;
+    item.agent = QStringLiteral("claude");
+    item.member = QStringLiteral("sarah.wu");
+    item.sessionId = QStringLiteral("sess_claude_05");
+    item.ingressProto = QStringLiteral("anthropic_messages");
+    item.egressProto = QStringLiteral("anthropic_messages");
+    item.toolMode = QStringLiteral("native");
+    item.effectiveAuthMode = QStringLiteral("replace");
+    item.stripClientCredentials = true;
+    item.forwardedTarget = QStringLiteral("/agent/claude/v1/messages");
+    item.upstreamId = QStringLiteral("personal_claude_max");
+    item.trustTier = QStringLiteral("personal_paid");
+    item.blockedCrossTier = !auditOnly_;
+    item.httpStatus = auditOnly_ ? 200 : 400;
+    item.modelIn = QStringLiteral("claude-3-7-sonnet");
+    item.modelOut = QStringLiteral("claude-3-7-sonnet");
+    item.effortIn = QStringLiteral("high");
+    item.effortOut = QStringLiteral("high");
+    item.strippedHeaders = {QStringLiteral("x-api-key")};
+    item.confidentialRuleKind = QStringLiteral("pem_private_key");
+    item.gatewayOverheadUs = 128;
+    item.ttftMs = auditOnly_ ? 1120 : 0;
+    item.totalMs = auditOnly_ ? 2650 : 0;
+    item.promptTokens = auditOnly_ ? 16200 : 0;
+    item.completionTokens = auditOnly_ ? 840 : 0;
+    item.totalTokens = item.promptTokens + item.completionTokens;
+  } else {
+    item.allowed = true;
+    item.agent = QStringLiteral("zcode");
+    item.member = QStringLiteral("lin.wang");
+    item.sessionId = QStringLiteral("sess_zcode_02");
+    item.ingressProto = QStringLiteral("openai_chat");
+    item.egressProto = QStringLiteral("openai_chat");
+    item.toolMode = QStringLiteral("xml_shim");
+    item.effectiveAuthMode = QStringLiteral("replace");
+    item.stripClientCredentials = true;
+    item.forwardedTarget = QStringLiteral("/agent/zcode/v1/chat/completions");
+    item.upstreamId = QStringLiteral("local_gemini_web");
+    item.trustTier = QStringLiteral("web_session_sidecar");
+    item.failedOver = true;
+    item.sameTierFailover = true;
+    item.failoverFromUpstream = QStringLiteral("external_web2api_high");
+    item.httpStatus = 200;
+    item.modelIn = QStringLiteral("gpt-4o");
+    item.modelOut = QStringLiteral("gemini-3.1-pro@think=high");
+    item.effortIn = QStringLiteral("xhigh");
+    item.effortOut = QStringLiteral("high");
+    item.strippedHeaders = {QStringLiteral("Authorization")};
+    item.secretsVaulted = 2;
+    item.gatewayOverheadUs = 152;
+    item.ttftMs = 1050;
+    item.totalMs = 2480;
+    item.promptTokens = 13400;
+    item.completionTokens = 920;
+    item.totalTokens = 14320;
+  }
+
+  trafficTraces_.insert(trafficTraces_.begin(), item);
+  return item;
 }
 
 void MockControlPlaneClient::setDisconnected(bool disconnected, QString reason) {

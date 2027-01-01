@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 project(lexweir_studio
   VERSION 0.1.0
-  DESCRIPTION "LexWeir Studio — Standalone Qt 6 QML Cross-Platform Control Plane Desktop UI (MVP 1.0)"
+  DESCRIPTION "LexWeir Studio — Standalone Qt 6 QML Cross-Platform Control Plane Desktop UI (MVP 1.1)"
   LANGUAGES CXX
 )
 
@@ -16,12 +16,14 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(LEXWEIR_STUDIO_BUILD_TESTS "Build QtTest ViewModel and IPC unit tests" ON)
 
 # LGPLv3 Qt 6 dynamic-linked modules ONLY (strictly zero commercial / GPL-only modules).
+# Qt6::Widgets is used solely for native QApplication / QSystemTrayIcon / QMenu support.
 find_package(Qt6 6.4 REQUIRED COMPONENTS
   Core
   Gui
   Quick
   QuickControls2
   Network
+  Widgets
 )
 
 if(LEXWEIR_STUDIO_BUILD_TESTS)
@@ -36,8 +38,12 @@ add_library(lexweir_studio_core STATIC
   src/mock_control_plane_client.cpp
   src/uds_control_plane_client.hpp
   src/uds_control_plane_client.cpp
+  src/traffic_viewmodel.hpp
+  src/traffic_viewmodel.cpp
   src/studio_controller.hpp
   src/studio_controller.cpp
+  src/studio_tray_controller.hpp
+  src/studio_tray_controller.cpp
 )
 
 target_include_directories(lexweir_studio_core PUBLIC
@@ -50,6 +56,7 @@ target_link_libraries(lexweir_studio_core PUBLIC
   Qt6::Core
   Qt6::Gui
   Qt6::Network
+  Qt6::Widgets
 )
 
 if(MSVC)
@@ -68,6 +75,9 @@ set(STUDIO_QML_FILES
   qml/Main.qml
   qml/TopBar.qml
   qml/Sidebar.qml
+  qml/TrafficPage.qml
+  qml/TrafficDrawer.qml
+  qml/TrayPulsePopover.qml
   qml/PoolsPage.qml
   qml/UpstreamDrawer.qml
   qml/AgentsPage.qml
@@ -111,6 +121,7 @@ target_link_libraries(lexweir-studio PRIVATE
   Qt6::Quick
   Qt6::QuickControls2
   Qt6::Network
+  Qt6::Widgets
 )
 
 if(LEXWEIR_STUDIO_BUILD_TESTS)
@@ -131,6 +142,7 @@ if(LEXWEIR_STUDIO_BUILD_TESTS)
     Qt6::Quick
     Qt6::QuickControls2
     Qt6::Network
+    Qt6::Widgets
     Qt6::Test
   )
 
