@@ -157,6 +157,117 @@ routes:
   EXPECT_TRUE(probe_resp.reachable);
 }
 
+TEST(ControlPlaneProtocolTest,
+     LocksMvp11ObservabilityOpsCapabilitiesConservedMathAndRuleKinds) {
+  using namespace lexweir::policy;
+
+  // Backward-compatible protocol v1 + new Ops 7 & 8
+  EXPECT_EQ(kControlPlaneProtocolVersion, 1u);
+  EXPECT_EQ(static_cast<std::uint8_t>(ControlPlaneOp::kQueryTrafficList), 7u);
+  EXPECT_EQ(static_cast<std::uint8_t>(ControlPlaneOp::kQueryCostAndQuotaMetrics), 8u);
+  EXPECT_EQ(control_plane_op_label(ControlPlaneOp::kQueryTrafficList),
+            "query_traffic_list");
+  EXPECT_EQ(control_plane_op_label(ControlPlaneOp::kQueryCostAndQuotaMetrics),
+            "query_cost_and_quota_metrics");
+  EXPECT_EQ(control_plane_error_label(ControlPlaneErrorCode::kRedactionViolation),
+            "redaction_violation");
+
+  // Capability bitmask negotiation
+  EXPECT_TRUE((kAllMvp11CapabilitiesMask & kCapabilityCoreControlPlane) != 0u);
+  EXPECT_TRUE((kAllMvp11CapabilitiesMask & kCapabilityTrafficListQuery) != 0u);
+  EXPECT_TRUE((kAllMvp11CapabilitiesMask & kCapabilityCostAndQuotaMetrics) != 0u);
+  EXPECT_TRUE((kAllMvp11CapabilitiesMask & kCapabilityRedactedTrafficPipeline) != 0u);
+  EXPECT_TRUE((kAllMvp11CapabilitiesMask & kCapabilitySyntheticSelfTestFilter) != 0u);
+
+  // Filter / window / group labels
+  EXPECT_EQ(traffic_status_filter_label(TrafficStatusFilter::kBlocked), "blocked");
+  EXPECT_EQ(traffic_status_filter_label(TrafficStatusFilter::kFailover429), "failover_429");
+  EXPECT_EQ(traffic_status_filter_label(TrafficStatusFilter::kConfidential), "confidential");
+  EXPECT_EQ(traffic_status_filter_label(TrafficStatusFilter::kSlow), "slow");
+  EXPECT_EQ(metrics_time_window_label(MetricsTimeWindow::kLast24Hours), "24h");
+  EXPECT_EQ(metrics_time_window_label(MetricsTimeWindow::kLast7Days), "7d");
+  EXPECT_EQ(metrics_time_window_label(MetricsTimeWindow::kLast30Days), "30d");
+  EXPECT_EQ(metrics_group_by_label(MetricsGroupBy::kTier), "tier");
+  EXPECT_EQ(metrics_group_by_label(MetricsGroupBy::kAgent), "agent");
+  EXPECT_EQ(metrics_group_by_label(MetricsGroupBy::kUpstream), "upstream");
+
+  // Confidential rule classification
+  EXPECT_EQ(detect_confidential_rule_kind("-----BEGIN RSA PRIVATE KEY-----\nMIIE"),
+            ConfidentialRuleKind::kPemPrivateKey);
+  EXPECT_EQ(detect_confidential_rule_kind("read .env.prod please"),
+            ConfidentialRuleKind::kEnvProd);
+  EXPECT_EQ(detect_confidential_rule_kind("edit src/combat/formulas/dmg.cpp"),
+            ConfidentialRuleKind::kProtectedPath);
+  EXPECT_EQ(detect_confidential_rule_kind("// @confidential\nint secret = 1;"),
+            ConfidentialRuleKind::kConfidentialCommentTag);
+  EXPECT_EQ(detect_confidential_rule_kind("Mentioning `@confidential` in markdown prose"),
+            ConfidentialRuleKind::kNone);
+
+  // Exact 100.00% (10000 bps) conservation on non-terminating thirds (1:1:1:0)
+  PromptCompositionBreakdown thirds{};
+  thirds.system_bytes = 100;
+  thirds.tools_bytes = 100;
+  thirds.history_bytes = 100;
+  thirds.current_turn_bytes = 0;
+  const auto alloc = distribute_conserved_u64<4>({100, 100, 100, 0}, 1000);
+  EXPECT_EQ(alloc[0] + alloc[1] + alloc[2] + alloc[3], 1000u);
+  thirds.system_tokens = alloc[0];
+  thirds.tools_tokens = alloc[1];
+  thirds.history_tokens = alloc[2];
+  thirds.current_turn_tokens = alloc[3];
+  finalize_prompt_composition_breakdown(thirds);
+  EXPECT_EQ(thirds.system_pct_bps + thirds.tools_pct_bps +
+                thirds.history_pct_bps + thirds.current_turn_pct_bps,
+            10000u);
+  EXPECT_EQ(thirds.current_turn_pct_bps, 0u);
+
+  // Arbitrary prime weights conservation (7:11:13:19)
+  const auto prime_bps = compute_conserved_ratio_bps<4>({7, 11, 13, 19});
+  EXPECT_EQ(prime_bps[0] + prime_bps[1] + prime_bps[2] + prime_bps[3], 10000u);
+
+  // Zero-input conservation returns all zeros
+  PromptCompositionBreakdown empty{};
+  finalize_prompt_composition_breakdown(empty);
+  EXPECT_EQ(empty.system_pct_bps + empty.tools_pct_bps +
+                empty.history_pct_bps + empty.current_turn_pct_bps,
+            0u);
+
+  // FailoverSelectionResult records failover_from_upstream_id & same_tier_failover
+  static constexpr std::string_view kFailoverYaml = R"(
+no_cross_tier_failover: true
+upstreams:
+  - id: corp_zdr_a
+    host: zdr-a.internal
+    port: 443
+    tls: true
+    protocol: openai_chat
+    trust_tier: enterprise_zdr
+    weight: 2
+    cooldown_sec: 60
+  - id: corp_zdr_b
+    host: zdr-b.internal
+    port: 443
+    tls: true
+    protocol: openai_chat
+    trust_tier: enterprise_zdr
+    weight: 2
+    cooldown_sec: 60
+routes:
+  - agent: zcode
+    default_upstream: corp_zdr_a
+)";
+  const auto loaded = parse_gateway_policy_yaml(kFailoverYaml, 1);
+  ASSERT_TRUE(loaded.ok) << loaded.error_message;
+  const UpstreamCooldownView cd[1] = {{"corp_zdr_a", 5000}};
+  const auto sel = loaded.policy->select_upstream_with_failover(
+      AgentId::kZCode, "{\"messages\":[]}", cd, /*now_ms=*/1000, /*rr_hint=*/0);
+  ASSERT_TRUE(sel.selected != nullptr);
+  EXPECT_EQ(sel.selected->id, "corp_zdr_b");
+  EXPECT_TRUE(sel.failed_over);
+  EXPECT_TRUE(sel.same_tier_failover);
+  EXPECT_EQ(sel.failover_from_upstream_id, "corp_zdr_a");
+}
+
 int main() {
   return lexweir::guards::harness::run_all_tests();
 }

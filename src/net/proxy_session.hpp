@@ -6,6 +6,7 @@
 #include "pipeline/pipeline_hook.hpp"
 #include "pipeline/pipeline_types.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -18,11 +19,22 @@ struct ProxyTransactionStats {
   std::uint32_t retry_after_sec{0};
   bool has_retry_after{false};
   std::uint64_t ttft_us{0};
+  std::uint64_t upstream_wait_us{0};
   std::size_t downstream_body_bytes{0};
   std::size_t downstream_chunks_flushed{0};
   bool reused_upstream_connection{false};
   bool returned_upstream_to_pool{false};
   bool fail_closed_502_emitted{false};
+  // Zero-heap upstream usage counters sniffed from SSE / non-streaming JSON responses.
+  std::uint64_t prompt_tokens{0};
+  std::uint64_t completion_tokens{0};
+  std::uint64_t reasoning_tokens{0};
+  std::uint64_t cache_read_tokens{0};
+  std::uint64_t total_tokens{0};
+  // Rewritten upstream model / reasoning_effort when request hook modified body.
+  bool request_body_modified{false};
+  std::array<char, 96> rewritten_model{};
+  std::array<char, 24> rewritten_effort{};
 };
 
 // Formats a protocol-compatible 502 Bad Gateway JSON HTTP/1.1 response when an

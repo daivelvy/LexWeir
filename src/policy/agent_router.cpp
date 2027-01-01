@@ -199,19 +199,24 @@ bool is_loopback_request_allowed(
   return saw_host;
 }
 
-bool payload_contains_confidential_marker(std::string_view request_body) noexcept {
-  static constexpr std::array<std::string_view, 6> kZeroToleranceMarkers = {
-      ".env.prod",
+ConfidentialRuleKind detect_confidential_rule_kind(
+    std::string_view request_body) noexcept {
+  static constexpr std::array<std::string_view, 4> kPemMarkers = {
       "-----BEGIN PRIVATE KEY-----",
       "-----BEGIN RSA PRIVATE KEY-----",
       "-----BEGIN EC PRIVATE KEY-----",
       "-----BEGIN OPENSSH PRIVATE KEY-----",
-      "src/combat/formulas/",
   };
-  for (std::string_view marker : kZeroToleranceMarkers) {
+  for (std::string_view marker : kPemMarkers) {
     if (request_body.find(marker) != std::string_view::npos) {
-      return true;
+      return ConfidentialRuleKind::kPemPrivateKey;
     }
+  }
+  if (request_body.find(".env.prod") != std::string_view::npos) {
+    return ConfidentialRuleKind::kEnvProd;
+  }
+  if (request_body.find("src/combat/formulas/") != std::string_view::npos) {
+    return ConfidentialRuleKind::kProtectedPath;
   }
 
   auto skip_hws_backward = [](std::string_view s, std::size_t idx) noexcept -> std::size_t {
@@ -255,10 +260,10 @@ bool payload_contains_confidential_marker(std::string_view request_body) noexcep
         (p >= 1 && request_body[p - 1] == '#') ||
         (p >= 2 && request_body.substr(p - 2, 2) == "--") ||
         (p >= 4 && request_body.substr(p - 4, 4) == "<!--")) {
-      return true;
+      return ConfidentialRuleKind::kConfidentialCommentTag;
     }
     if (is_line_start(request_body, p)) {
-      return true;
+      return ConfidentialRuleKind::kConfidentialCommentTag;
     }
     if (p >= 1 && request_body[p - 1] == '*') {
       std::size_t q = p;
@@ -266,15 +271,19 @@ bool payload_contains_confidential_marker(std::string_view request_body) noexcep
         --q;
       }
       if (q >= 1 && request_body[q - 1] == '/') {
-        return true;
+        return ConfidentialRuleKind::kConfidentialCommentTag;
       }
       q = skip_hws_backward(request_body, q);
       if (is_line_start(request_body, q)) {
-        return true;
+        return ConfidentialRuleKind::kConfidentialCommentTag;
       }
     }
   }
-  return false;
+  return ConfidentialRuleKind::kNone;
+}
+
+bool payload_contains_confidential_marker(std::string_view request_body) noexcept {
+  return detect_confidential_rule_kind(request_body) != ConfidentialRuleKind::kNone;
 }
 
 bool should_strip_downstream_auth_header(
@@ -381,12 +390,16 @@ RouteDecision evaluate_agent_route(
     return out;
   }
 
+  // Classify confidential payload rule once so redacted traffic traces accurately
+  // record rule kind across allowed (Tier 0/1), audited, and fail_closed decisions.
+  out.confidential_rule_kind = detect_confidential_rule_kind(request_body);
+
   // Hard security fence: comment-scoped @confidential, .env.prod, or private key
   // payloads must stay at or above confidential_min_tier (default: Tier 1 enterprise_zdr)
   // and must NEVER downgrade to lower-trust tiers (Tier 2/3) unless audit_only is enabled.
   if (!trust_tier_meets_min(target_upstream.trust_tier,
                             trust_constraints.confidential_min_tier) &&
-      payload_contains_confidential_marker(request_body)) {
+      out.confidential_rule_kind != ConfidentialRuleKind::kNone) {
     if (audit_only) {
       out.audit_logged_confidential = true;
     } else {

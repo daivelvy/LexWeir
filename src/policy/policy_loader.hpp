@@ -35,8 +35,11 @@ struct UpstreamCooldownView {
 struct FailoverSelectionResult {
   const UpstreamEndpointPolicy* selected{nullptr};
   bool failed_over{false};
+  bool same_tier_failover{false};
+  std::string_view failover_from_upstream_id{};
   bool blocked_cross_tier{false};
   bool confidential_payload{false};
+  ConfidentialRuleKind confidential_rule_kind{ConfidentialRuleKind::kNone};
   bool audit_logged_confidential{false};
   std::uint16_t reject_http_status{0};
   std::string_view reject_code{};

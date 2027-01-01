@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.hpp"
+#include "core/lock_free_ring.hpp"
 #include "net/proxy_session.hpp"
 #include "net/upstream_pool.hpp"
 #include "policy/policy_loader.hpp"
@@ -8,12 +9,83 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 namespace lexweir::net {
+
+inline constexpr std::uint8_t kStrippedHeaderAuthorization = 1u << 0;
+inline constexpr std::uint8_t kStrippedHeaderXApiKey = 1u << 1;
+inline constexpr std::uint8_t kStrippedHeaderXGoogApiKey = 1u << 2;
+inline constexpr std::uint8_t kStrippedHeaderAnthropicBeta = 1u << 3;
+inline constexpr std::uint8_t kStrippedHeaderAnthropicVersion = 1u << 4;
+
+// Fixed-size, trivially copyable redacted traffic event assembled on L3 hot path
+// with zero heap allocations and pushed asynchronously to L4 via lock-free ring.
+// NEVER stores raw source code, prompt text, API keys, cookies, or PEM private keys.
+struct RedactedTraceEvent {
+  std::uint64_t seq{0};
+  std::int64_t timestamp_unix_ms{0};
+  std::uint64_t policy_rev{0};
+
+  // Full RouteDecision observability fields
+  bool allowed{true};
+  std::uint16_t reject_http_status{0};
+  std::array<char, 64> reject_code{};
+  bool audit_logged_confidential{false};
+  policy::AgentId agent{policy::AgentId::kUnknown};
+  policy::WireProto ingress_proto{policy::WireProto::kOpenAiChat};
+  policy::WireProto egress_proto{policy::WireProto::kOpenAiChat};
+  policy::UpstreamToolMode tool_mode{policy::UpstreamToolMode::kNative};
+  policy::UpstreamAuthMode effective_auth_mode{policy::UpstreamAuthMode::kPassthrough};
+  bool strip_client_credentials{false};
+  std::array<char, 128> stripped_subpath{};
+  std::array<char, 128> forwarded_target{};
+
+  // Upstream, trust tier & 429 failover fields
+  std::array<char, 64> upstream_id{};
+  policy::UpstreamTrustTier trust_tier{policy::UpstreamTrustTier::kPersonalPaid};
+  bool failed_over{false};
+  bool same_tier_failover{false};
+  std::array<char, 64> failover_from_upstream{};
+  bool blocked_cross_tier{false};
+  std::uint16_t http_status{0};
+
+  // Model & reasoning effort mapping
+  std::array<char, 96> model_in{};
+  std::array<char, 96> model_out{};
+  std::array<char, 24> effort_in{};
+  std::array<char, 24> effort_out{};
+
+  // Stripped auth header bitmask (names only), confidential rule & synthetic flag
+  std::uint8_t stripped_headers_mask{0};
+  policy::ConfidentialRuleKind confidential_rule_kind{
+      policy::ConfidentialRuleKind::kNone};
+  bool synthetic_self_test{false};
+
+  // Timing & overhead telemetry
+  std::uint64_t gateway_overhead_us{0};
+  std::uint64_t ttft_ms{0};
+  std::uint64_t total_ms{0};
+
+  // SSE / non-streaming usage counters
+  std::uint64_t prompt_tokens{0};
+  std::uint64_t completion_tokens{0};
+  std::uint64_t reasoning_tokens{0};
+  std::uint64_t cache_read_tokens{0};
+  std::uint64_t total_tokens{0};
+
+  // Request structural block byte counts
+  std::uint64_t system_bytes{0};
+  std::uint64_t tools_bytes{0};
+  std::uint64_t history_bytes{0};
+  std::uint64_t current_turn_bytes{0};
+
+  std::uint32_t shimmed_tool_calls{0};
+};
 
 struct GatewayMetricsSnapshot {
   std::uint64_t total_requests{0};
@@ -26,6 +98,8 @@ struct GatewayMetricsSnapshot {
   std::uint64_t upstream_502_errors{0};
   std::uint64_t total_ttft_us{0};
   std::uint64_t total_streamed_bytes{0};
+  std::uint64_t gateway_overhead_p99_us{0};
+  std::uint64_t dropped_trace_count{0};
 };
 
 // Shared-Nothing Multi-Agent Local Streaming Gateway Server (L3).
@@ -38,7 +112,8 @@ class GatewayServer {
   explicit GatewayServer(policy::RcuGatewayPolicyManager& policy_mgr,
                          UpstreamPool::DialCallback custom_dialer = {},
                          int io_timeout_ms = 180000,
-                         int keepalive_idle_timeout_ms = 15000);
+                         int keepalive_idle_timeout_ms = 15000,
+                         std::size_t trace_queue_capacity = 1024);
 
   GatewayServer(const GatewayServer&) = delete;
   GatewayServer& operator=(const GatewayServer&) = delete;
@@ -87,8 +162,22 @@ class GatewayServer {
 
   [[nodiscard]] GatewayMetricsSnapshot metrics_snapshot() const noexcept;
 
+  // Lock-free redacted trace queue controls (L3 -> L4 asynchronous delivery).
+  // Enabled by L4 control plane when attached; overflow drops non-critically
+  // without ever blocking L3 request forwarding.
+  void set_trace_emission_enabled(bool enabled) noexcept {
+    trace_emission_enabled_.store(enabled, std::memory_order_release);
+  }
+  [[nodiscard]] bool is_trace_emission_enabled() const noexcept {
+    return trace_emission_enabled_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool pop_trace_event(RedactedTraceEvent& out) noexcept;
+  [[nodiscard]] std::uint64_t dropped_trace_count() const noexcept;
+  [[nodiscard]] std::uint64_t gateway_overhead_p99_us() const noexcept;
+
  private:
   static constexpr std::size_t kMaxCooldownSlots = 64;
+  static constexpr std::size_t kOverheadSampleWindow = 512;
 
   struct AtomicCooldownSlot {
     std::atomic<std::uint64_t> id_hash{0};
@@ -96,6 +185,7 @@ class GatewayServer {
   };
 
   void worker_accept_loop() noexcept;
+  void emit_trace_event(RedactedTraceEvent& ev) noexcept;
 
   policy::RcuGatewayPolicyManager& policy_mgr_;
   UpstreamPool::DialCallback custom_dialer_;
@@ -126,6 +216,13 @@ class GatewayServer {
   std::atomic<std::uint64_t> upstream_502_errors_{0};
   std::atomic<std::uint64_t> total_ttft_us_{0};
   std::atomic<std::uint64_t> total_streamed_bytes_{0};
+
+  std::array<std::atomic<std::uint64_t>, kOverheadSampleWindow> overhead_samples_{};
+  std::atomic<std::uint64_t> overhead_sample_seq_{0};
+  std::atomic<std::uint64_t> trace_seq_{0};
+  std::atomic<std::int64_t> last_trace_ts_ms_{0};
+  std::atomic<bool> trace_emission_enabled_{false};
+  std::unique_ptr<core::LockFreeRingBuffer<RedactedTraceEvent>> trace_queue_;
 };
 
 }  // namespace lexweir::net

@@ -1502,6 +1502,299 @@ routes:
   EXPECT_EQ(dialed_ports.size(), 2u);
 }
 
+TEST(GatewayE2ETest,
+     RedactedTraceCollectionCapturesRouteModelUsageBreakdownAndSubMsOverhead) {
+  using namespace lexweir::net;
+  using namespace lexweir::policy;
+
+  static constexpr std::string_view kTracePolicyYaml = R"(
+listen:
+  host: 127.0.0.1
+  port: 3425
+  workers: 1
+no_cross_tier_failover: true
+upstreams:
+  - id: sidecar_think
+    host: 127.0.0.1
+    port: 9301
+    tls: false
+    base_path_prefix: /v1
+    protocol: openai_chat
+    tool_mode: native
+    trust_tier: web_session_sidecar
+    auth_mode: replace
+routes:
+  - agent: zcode
+    default_upstream: sidecar_think
+    override_model: gemini-2.5-pro
+    reasoning_model_suffix: "@think=high"
+    reasoning_effort_max: high
+)";
+
+  const auto loaded = parse_gateway_policy_yaml(kTracePolicyYaml, 3);
+  ASSERT_TRUE(loaded.ok) << loaded.error_message;
+  RcuGatewayPolicyManager policy_mgr(loaded.policy);
+  GatewayServer gateway(policy_mgr);
+  gateway.set_trace_emission_enabled(true);
+
+  // 1. Proxied ZCode request with model+effort rewrite, stripped auth, delayed SSE with usage,
+  //    and sensitive query param redaction.
+  {
+    int up_pair[2]{-1, -1};
+    int cli_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, up_pair), 0);
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, cli_pair), 0);
+
+    std::thread upstream([&]() {
+      configure_stream_fd_nonblocking_nosigpipe(up_pair[1]);
+      HttpRequestParser rp;
+      std::array<std::byte, 4096> buf{};
+      while (!rp.message_complete()) {
+        const auto rd = read_some_raw_fd(up_pair[1], buf, 5000);
+        if (rd.status != StreamIoStatus::kOk) {
+          break;
+        }
+        (void)rp.feed(std::span<const std::byte>(buf.data(), rd.bytes_transferred));
+      }
+      // Simulate upstream model thinking TTFT delay (45ms) so we can verify
+      // gateway_overhead_us excludes upstream wait!
+      std::this_thread::sleep_for(std::chrono::milliseconds(45));
+      const std::string sse1 =
+          "data: {\"id\":\"cmpl_1\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"usage\":null}\n\n";
+      const std::string sse2 =
+          "data: {\"id\":\"cmpl_1\",\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":300,\"total_tokens\":1500,\"prompt_tokens_details\":{\"cached_tokens\":200},\"completion_tokens_details\":{\"reasoning_tokens\":80}}}\n\ndata: [DONE]\n\n";
+      const std::string head =
+          "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+          "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+      (void)send_all(up_pair[1], head);
+      (void)send_all(up_pair[1], chunk_frame(sse1));
+      // Split usage chunk in the middle of "usage" to verify split-safe zero-heap sniffer!
+      (void)send_all(up_pair[1], chunk_frame(sse2.substr(0, 41)));
+      (void)send_all(up_pair[1], chunk_frame(sse2.substr(41)));
+      (void)send_all(up_pair[1], "0\r\n\r\n");
+      ::close(up_pair[1]);
+    });
+
+    const std::string req_body =
+        R"({"model":"gpt-4o","reasoning_effort":"xhigh","stream":true,"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],"messages":[{"role":"system","content":"You are a coding assistant."},{"role":"user","content":"First turn question"},{"role":"assistant","content":"First turn answer"},{"role":"user","content":"Current turn prompt"}]})";
+
+    std::uint16_t status = 0;
+    std::string resp_body;
+    std::thread client([&]() {
+      const std::string raw_req =
+          "POST /agent/zcode/v1/chat/completions?alt=sse&key=AIzaSySecretCanary12345678 HTTP/1.1\r\n"
+          "Host: 127.0.0.1:3425\r\n"
+          "Authorization: Bearer sk-ant-client-secret-999999\r\n"
+          "x-api-key: sk-live-extra-secret-888888\r\n"
+          "Content-Type: application/json\r\n"
+          "Connection: close\r\n"
+          "Content-Length: " +
+          std::to_string(req_body.size()) + "\r\n\r\n" + req_body;
+      (void)send_all(cli_pair[0], raw_req);
+      resp_body = read_full_http_response_body(cli_pair[0], &status);
+      ::close(cli_pair[0]);
+    });
+
+    UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return up_pair[0]; });
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(cli_pair[1], pool, sa, ca);
+    ::close(cli_pair[1]);
+    client.join();
+    upstream.join();
+    EXPECT_EQ(status, 200);
+  }
+
+  RedactedTraceEvent ev1{};
+  ASSERT_TRUE(gateway.pop_trace_event(ev1));
+  EXPECT_EQ(ev1.seq, 1u);
+  EXPECT_EQ(ev1.policy_rev, 3u);
+  EXPECT_TRUE(ev1.allowed);
+  EXPECT_EQ(ev1.agent, AgentId::kZCode);
+  EXPECT_EQ(ev1.ingress_proto, WireProto::kOpenAiChat);
+  EXPECT_EQ(ev1.egress_proto, WireProto::kOpenAiChat);
+  EXPECT_EQ(ev1.trust_tier, UpstreamTrustTier::kWebSessionSidecar);
+  EXPECT_EQ(ev1.effective_auth_mode, UpstreamAuthMode::kReplace);
+  EXPECT_TRUE(ev1.strip_client_credentials);
+  EXPECT_TRUE((ev1.stripped_headers_mask & kStrippedHeaderAuthorization) != 0u);
+  EXPECT_TRUE((ev1.stripped_headers_mask & kStrippedHeaderXApiKey) != 0u);
+  EXPECT_EQ(std::string(ev1.upstream_id.data()), "sidecar_think");
+  EXPECT_EQ(std::string(ev1.model_in.data()), "gpt-4o");
+  EXPECT_EQ(std::string(ev1.model_out.data()), "gemini-2.5-pro@think=high");
+  EXPECT_EQ(std::string(ev1.effort_in.data()), "xhigh");
+  EXPECT_EQ(std::string(ev1.effort_out.data()), "high");
+  EXPECT_FALSE(ev1.synthetic_self_test);
+  EXPECT_EQ(ev1.confidential_rule_kind, ConfidentialRuleKind::kNone);
+  EXPECT_EQ(ev1.prompt_tokens, 1200u);
+  EXPECT_EQ(ev1.completion_tokens, 300u);
+  EXPECT_EQ(ev1.reasoning_tokens, 80u);
+  EXPECT_EQ(ev1.cache_read_tokens, 200u);
+  EXPECT_EQ(ev1.total_tokens, 1500u);
+  EXPECT_TRUE(ev1.system_bytes > 0u);
+  EXPECT_TRUE(ev1.tools_bytes > 0u);
+  EXPECT_TRUE(ev1.history_bytes > 0u);
+  EXPECT_TRUE(ev1.current_turn_bytes > 0u);
+  EXPECT_TRUE(ev1.ttft_ms >= 35u) << "ttft_ms=" << ev1.ttft_ms;
+  EXPECT_TRUE(ev1.total_ms >= 35u) << "total_ms=" << ev1.total_ms;
+  // Gateway overhead MUST exclude the 45ms upstream sleep!
+  EXPECT_TRUE(ev1.gateway_overhead_us < 35000u)
+      << "gateway_overhead_us should exclude 45ms upstream sleep, got "
+      << ev1.gateway_overhead_us;
+  const std::string fwd(ev1.forwarded_target.data());
+  EXPECT_TRUE(fwd.find("alt=sse") != std::string::npos) << fwd;
+  EXPECT_TRUE(fwd.find("key=[REDACTED]") != std::string::npos) << fwd;
+  EXPECT_TRUE(fwd.find("AIzaSySecretCanary") == std::string::npos) << fwd;
+
+  // 2. Confidential blocked synthetic self-test request -> fail_closed trace captured.
+  {
+    int cli_pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, cli_pair), 0);
+    const std::string conf_body =
+        R"({"model":"gpt-4o","messages":[{"role":"user","content":"// @confidential\nsecret_formula();"}]})";
+    std::uint16_t status = 0;
+    std::thread client([&]() {
+      const std::string raw_req =
+          "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+          "Host: 127.0.0.1:3425\r\n"
+          "X-LexWeir-Synthetic: true\r\n"
+          "Content-Type: application/json\r\n"
+          "Connection: close\r\n"
+          "Content-Length: " +
+          std::to_string(conf_body.size()) + "\r\n\r\n" + conf_body;
+      (void)send_all(cli_pair[0], raw_req);
+      (void)read_full_http_response_body(cli_pair[0], &status);
+      ::close(cli_pair[0]);
+    });
+    UpstreamPool pool([](const UpstreamTargetSpec&, int) { return -1; });
+    lexweir::core::SessionArena sa;
+    lexweir::core::ChunkArena ca;
+    gateway.serve_client_connection(cli_pair[1], pool, sa, ca);
+    ::close(cli_pair[1]);
+    client.join();
+    EXPECT_EQ(status, 400);
+  }
+
+  RedactedTraceEvent ev2{};
+  ASSERT_TRUE(gateway.pop_trace_event(ev2));
+  EXPECT_EQ(ev2.seq, 2u);
+  EXPECT_FALSE(ev2.allowed);
+  EXPECT_EQ(ev2.reject_http_status, 400u);
+  EXPECT_EQ(std::string(ev2.reject_code.data()), "confidential_blocked_on_web_sidecar");
+  EXPECT_EQ(ev2.confidential_rule_kind, ConfidentialRuleKind::kConfidentialCommentTag);
+  EXPECT_TRUE(ev2.synthetic_self_test);
+}
+
+TEST(GatewayE2ETest,
+     LockFreeTraceQueueOverflowNeverBlocksForwardingAndCountsDrops) {
+  using namespace lexweir::net;
+  using namespace lexweir::policy;
+
+  static constexpr std::string_view kYaml = R"(
+listen:
+  host: 127.0.0.1
+  port: 3425
+  workers: 1
+upstreams:
+  - id: fast_local
+    host: 127.0.0.1
+    port: 9302
+    tls: false
+    protocol: openai_chat
+    trust_tier: local_private
+    auth_mode: none
+routes:
+  - agent: zcode
+    default_upstream: fast_local
+)";
+  const auto loaded = parse_gateway_policy_yaml(kYaml, 1);
+  ASSERT_TRUE(loaded.ok);
+  RcuGatewayPolicyManager policy_mgr(loaded.policy);
+
+  // Small 4-slot lock-free ring with NO consumer draining -> forces overflow under concurrency!
+  GatewayServer gateway(policy_mgr, {}, 5000, 5000, /*trace_queue_capacity=*/4);
+  gateway.set_trace_emission_enabled(true);
+
+  constexpr int kThreads = 4;
+  constexpr int kReqsPerThread = 8;
+  constexpr int kTotalReqs = kThreads * kReqsPerThread;
+  std::atomic<int> ok_count{0};
+
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&]() {
+      lexweir::core::SessionArena sa;
+      lexweir::core::ChunkArena ca;
+      for (int i = 0; i < kReqsPerThread; ++i) {
+        int up_pair[2]{-1, -1};
+        int cli_pair[2]{-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, up_pair) != 0 ||
+            ::socketpair(AF_UNIX, SOCK_STREAM, 0, cli_pair) != 0) {
+          return;
+        }
+        std::thread upstream([fd = up_pair[1]]() {
+          configure_stream_fd_nonblocking_nosigpipe(fd);
+          HttpRequestParser rp;
+          std::array<std::byte, 2048> buf{};
+          while (!rp.message_complete()) {
+            const auto rd = read_some_raw_fd(fd, buf, 5000);
+            if (rd.status != StreamIoStatus::kOk) {
+              break;
+            }
+            (void)rp.feed(std::span<const std::byte>(buf.data(), rd.bytes_transferred));
+          }
+          static constexpr std::string_view kBody =
+              R"({"id":"ok","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})";
+          const std::string resp =
+              "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+              "Content-Length: " +
+              std::to_string(kBody.size()) + "\r\n\r\n" + std::string(kBody);
+          (void)send_all(fd, resp);
+          ::close(fd);
+        });
+        std::uint16_t status = 0;
+        std::thread client([fd = cli_pair[0], &status]() {
+          static constexpr std::string_view kReqBody =
+              R"({"model":"local-coder","messages":[{"role":"user","content":"ping"}]})";
+          const std::string req =
+              "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:3425\r\n"
+              "Content-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+              std::to_string(kReqBody.size()) + "\r\n\r\n" + std::string(kReqBody);
+          (void)send_all(fd, req);
+          (void)read_full_http_response_body(fd, &status);
+          ::close(fd);
+        });
+        UpstreamPool pool([fd = up_pair[0]](const UpstreamTargetSpec&, int) { return fd; });
+        gateway.serve_client_connection(cli_pair[1], pool, sa, ca);
+        ::close(cli_pair[1]);
+        client.join();
+        upstream.join();
+        if (status == 200) {
+          ok_count.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+
+  // Every single request must succeed with 0 blocking, while dropped_trace_count == 32 - 4 = 28!
+  EXPECT_EQ(ok_count.load(), kTotalReqs);
+  EXPECT_EQ(gateway.dropped_trace_count(), static_cast<std::uint64_t>(kTotalReqs - 4));
+  EXPECT_EQ(gateway.metrics_snapshot().dropped_trace_count,
+            static_cast<std::uint64_t>(kTotalReqs - 4));
+
+  int popped = 0;
+  RedactedTraceEvent ev{};
+  while (gateway.pop_trace_event(ev)) {
+    ++popped;
+    EXPECT_EQ(ev.http_status, 200u);
+    EXPECT_EQ(ev.total_tokens, 15u);
+  }
+  EXPECT_EQ(popped, 4);
+}
+
 int main() {
   return lexweir::guards::harness::run_all_tests();
 }

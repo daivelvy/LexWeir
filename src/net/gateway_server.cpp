@@ -5,6 +5,7 @@
 
 #include <openssl/rand.h>
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
@@ -18,10 +19,480 @@
 #include <poll.h>
 #include <random>
 #include <sys/socket.h>
+#include <type_traits>
 #include <unistd.h>
 
 namespace lexweir::net {
 namespace {
+
+static_assert(std::is_trivially_copyable_v<RedactedTraceEvent>,
+              "RedactedTraceEvent must remain fixed-size and trivially copyable");
+
+[[nodiscard]] constexpr bool is_json_ws_ch(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+[[nodiscard]] char ascii_lower_ch(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+[[nodiscard]] bool ascii_ieq(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (ascii_lower_ch(a[i]) != ascii_lower_ch(b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool ascii_icontains(std::string_view hay,
+                                   std::string_view needle) noexcept {
+  if (needle.empty()) {
+    return true;
+  }
+  if (hay.size() < needle.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+    if (ascii_ieq(hay.substr(i, needle.size()), needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template <std::size_t N>
+void copy_fixed_sv(std::array<char, N>& dst, std::string_view src) noexcept {
+  dst.fill('\0');
+  const std::size_t n = std::min(src.size(), N - 1);
+  if (n > 0) {
+    std::memcpy(dst.data(), src.data(), n);
+  }
+}
+
+[[nodiscard]] bool is_sensitive_query_key(std::string_view key) noexcept {
+  static constexpr std::array<std::string_view, 8> kSensitiveKeys = {
+      "key", "token", "secret", "auth", "sig", "cookie", "pass", "pwd",
+  };
+  for (std::string_view pat : kSensitiveKeys) {
+    if (ascii_icontains(key, pat)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template <std::size_t N>
+void copy_sanitized_target(std::array<char, N>& dst,
+                           std::string_view raw_target) noexcept {
+  dst.fill('\0');
+  const std::size_t qpos = raw_target.find('?');
+  if (qpos == std::string_view::npos) {
+    copy_fixed_sv(dst, raw_target);
+    return;
+  }
+  std::size_t out_len = 0;
+  auto append_sv = [&](std::string_view s) noexcept {
+    const std::size_t avail = (out_len < N - 1) ? ((N - 1) - out_len) : 0;
+    const std::size_t take = std::min(avail, s.size());
+    if (take > 0) {
+      std::memcpy(dst.data() + out_len, s.data(), take);
+      out_len += take;
+    }
+  };
+
+  append_sv(raw_target.substr(0, qpos + 1));
+  std::string_view query = raw_target.substr(qpos + 1);
+  bool first = true;
+  while (!query.empty()) {
+    const std::size_t amp = query.find('&');
+    const std::string_view param =
+        (amp == std::string_view::npos) ? query : query.substr(0, amp);
+    if (!first) {
+      append_sv("&");
+    }
+    first = false;
+    const std::size_t eq = param.find('=');
+    if (eq == std::string_view::npos) {
+      append_sv(param);
+    } else {
+      const std::string_view k = param.substr(0, eq);
+      append_sv(k);
+      append_sv("=");
+      if (is_sensitive_query_key(k)) {
+        append_sv("[REDACTED]");
+      } else {
+        append_sv(param.substr(eq + 1));
+      }
+    }
+    if (amp == std::string_view::npos) {
+      break;
+    }
+    query.remove_prefix(amp + 1);
+  }
+}
+
+[[nodiscard]] std::uint8_t stripped_header_bit(std::string_view name) noexcept {
+  if (ascii_ieq(name, "authorization")) {
+    return kStrippedHeaderAuthorization;
+  }
+  if (ascii_ieq(name, "x-api-key")) {
+    return kStrippedHeaderXApiKey;
+  }
+  if (ascii_ieq(name, "x-goog-api-key")) {
+    return kStrippedHeaderXGoogApiKey;
+  }
+  if (ascii_ieq(name, "anthropic-beta")) {
+    return kStrippedHeaderAnthropicBeta;
+  }
+  if (ascii_ieq(name, "anthropic-version")) {
+    return kStrippedHeaderAnthropicVersion;
+  }
+  return 0u;
+}
+
+[[nodiscard]] bool is_synthetic_self_test_request(
+    std::span<const policy::IncomingHeaderView> headers) noexcept {
+  for (const auto& h : headers) {
+    if (ascii_ieq(h.name, "x-lexweir-synthetic") ||
+        ascii_ieq(h.name, "x-lexweir-self-test")) {
+      std::string_view v = h.value;
+      while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) {
+        v.remove_prefix(1);
+      }
+      while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) {
+        v.remove_suffix(1);
+      }
+      if (v == "1" || ascii_ieq(v, "true") || ascii_ieq(v, "yes")) {
+        return true;
+      }
+    } else if (ascii_ieq(h.name, "user-agent")) {
+      if (ascii_icontains(h.value, "lexweir-self-test") ||
+          ascii_icontains(h.value, "lexweir-synthetic") ||
+          ascii_icontains(h.value, "lexweird-probe")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void skip_json_ws_local(std::string_view sv, std::size_t& pos) noexcept {
+  while (pos < sv.size() && is_json_ws_ch(sv[pos])) {
+    ++pos;
+  }
+}
+
+[[nodiscard]] bool read_json_str_local(std::string_view sv,
+                                       std::size_t& pos,
+                                       std::string_view& out) noexcept {
+  if (pos >= sv.size() || sv[pos] != '"') {
+    return false;
+  }
+  const std::size_t start = pos + 1;
+  ++pos;
+  while (pos < sv.size()) {
+    const char c = sv[pos++];
+    if (c == '\\') {
+      if (pos >= sv.size()) {
+        return false;
+      }
+      ++pos;
+    } else if (c == '"') {
+      out = sv.substr(start, (pos - 1) - start);
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool skip_json_val_local(std::string_view sv,
+                                       std::size_t& pos) noexcept {
+  skip_json_ws_local(sv, pos);
+  if (pos >= sv.size()) {
+    return false;
+  }
+  const char c0 = sv[pos];
+  if (c0 == '"') {
+    std::string_view unused;
+    return read_json_str_local(sv, pos, unused);
+  }
+  if (c0 == '{' || c0 == '[') {
+    std::size_t depth = 0;
+    bool in_str = false;
+    while (pos < sv.size()) {
+      const char c = sv[pos++];
+      if (in_str) {
+        if (c == '\\') {
+          if (pos >= sv.size()) {
+            return false;
+          }
+          ++pos;
+        } else if (c == '"') {
+          in_str = false;
+        }
+        continue;
+      }
+      if (c == '"') {
+        in_str = true;
+      } else if (c == '{' || c == '[') {
+        ++depth;
+      } else if (c == '}' || c == ']') {
+        if (depth == 0) {
+          return false;
+        }
+        --depth;
+        if (depth == 0) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  while (pos < sv.size()) {
+    const char c = sv[pos];
+    if (is_json_ws_ch(c) || c == ',' || c == '}' || c == ']') {
+      return true;
+    }
+    ++pos;
+  }
+  return true;
+}
+
+[[nodiscard]] std::string_view extract_object_role_zero_heap(
+    std::string_view obj) noexcept {
+  std::size_t pos = 0;
+  skip_json_ws_local(obj, pos);
+  if (pos >= obj.size() || obj[pos] != '{') {
+    return {};
+  }
+  ++pos;
+  while (pos < obj.size()) {
+    skip_json_ws_local(obj, pos);
+    if (pos >= obj.size() || obj[pos] == '}') {
+      break;
+    }
+    std::string_view k;
+    if (!read_json_str_local(obj, pos, k)) {
+      break;
+    }
+    skip_json_ws_local(obj, pos);
+    if (pos >= obj.size() || obj[pos] != ':') {
+      break;
+    }
+    ++pos;
+    skip_json_ws_local(obj, pos);
+    if (k == "role" && pos < obj.size() && obj[pos] == '"') {
+      std::string_view role;
+      if (read_json_str_local(obj, pos, role)) {
+        return role;
+      }
+      return {};
+    }
+    if (!skip_json_val_local(obj, pos)) {
+      break;
+    }
+    skip_json_ws_local(obj, pos);
+    if (pos < obj.size() && obj[pos] == ',') {
+      ++pos;
+    }
+  }
+  return {};
+}
+
+struct RequestBodyShapeMeta {
+  std::array<char, 96> model{};
+  std::array<char, 24> effort{};
+  std::uint64_t system_bytes{0};
+  std::uint64_t tools_bytes{0};
+  std::uint64_t history_bytes{0};
+  std::uint64_t current_turn_bytes{0};
+};
+
+// Pure zero-heap O(N) inspector extracting model, reasoning effort, and
+// structural block byte counts (system/tools/history/current_turn) without
+// retaining any prompt text or source code.
+[[nodiscard]] RequestBodyShapeMeta inspect_request_body_zero_heap(
+    std::string_view body) noexcept {
+  RequestBodyShapeMeta meta{};
+  if (body.empty()) {
+    return meta;
+  }
+
+  std::size_t pos = 0;
+  skip_json_ws_local(body, pos);
+  if (pos >= body.size() || body[pos] != '{') {
+    return meta;
+  }
+  ++pos;
+
+  auto scan_message_array = [&](std::string_view arr_sv) noexcept {
+    std::size_t ap = 0;
+    skip_json_ws_local(arr_sv, ap);
+    if (ap >= arr_sv.size() || arr_sv[ap] != '[') {
+      return;
+    }
+    ++ap;
+    std::uint64_t non_system_total = 0;
+    std::uint64_t last_non_system_bytes = 0;
+    while (ap < arr_sv.size()) {
+      skip_json_ws_local(arr_sv, ap);
+      if (ap >= arr_sv.size() || arr_sv[ap] == ']') {
+        break;
+      }
+      const std::size_t elem_start = ap;
+      if (!skip_json_val_local(arr_sv, ap)) {
+        break;
+      }
+      const std::size_t elem_len = ap - elem_start;
+      const std::string_view elem_sv = arr_sv.substr(elem_start, elem_len);
+      const std::string_view role = extract_object_role_zero_heap(elem_sv);
+      if (role == "system" || role == "developer") {
+        meta.system_bytes += elem_len;
+      } else {
+        non_system_total += elem_len;
+        last_non_system_bytes = elem_len;
+      }
+      skip_json_ws_local(arr_sv, ap);
+      if (ap < arr_sv.size() && arr_sv[ap] == ',') {
+        ++ap;
+      }
+    }
+    if (non_system_total >= last_non_system_bytes) {
+      meta.history_bytes += (non_system_total - last_non_system_bytes);
+      meta.current_turn_bytes += last_non_system_bytes;
+    }
+  };
+
+  while (pos < body.size()) {
+    skip_json_ws_local(body, pos);
+    if (pos >= body.size() || body[pos] == '}') {
+      break;
+    }
+    std::string_view key;
+    if (!read_json_str_local(body, pos, key)) {
+      break;
+    }
+    skip_json_ws_local(body, pos);
+    if (pos >= body.size() || body[pos] != ':') {
+      break;
+    }
+    ++pos;
+    skip_json_ws_local(body, pos);
+    const std::size_t val_start = pos;
+    if (!skip_json_val_local(body, pos)) {
+      break;
+    }
+    const std::string_view val_sv = body.substr(val_start, pos - val_start);
+
+    if (key == "model" && val_sv.size() >= 2 && val_sv.front() == '"') {
+      std::size_t sp = 0;
+      std::string_view mv;
+      if (read_json_str_local(val_sv, sp, mv)) {
+        copy_fixed_sv(meta.model, mv);
+      }
+    } else if (key == "reasoning_effort" && val_sv.size() >= 2 &&
+               val_sv.front() == '"') {
+      std::size_t sp = 0;
+      std::string_view ev;
+      if (read_json_str_local(val_sv, sp, ev)) {
+        copy_fixed_sv(meta.effort, ev);
+      }
+    } else if (key == "reasoning" && !val_sv.empty() && val_sv.front() == '{') {
+      std::size_t sp = 1;
+      while (sp < val_sv.size()) {
+        skip_json_ws_local(val_sv, sp);
+        if (sp >= val_sv.size() || val_sv[sp] == '}') {
+          break;
+        }
+        std::string_view rk;
+        if (!read_json_str_local(val_sv, sp, rk)) {
+          break;
+        }
+        skip_json_ws_local(val_sv, sp);
+        if (sp >= val_sv.size() || val_sv[sp] != ':') {
+          break;
+        }
+        ++sp;
+        skip_json_ws_local(val_sv, sp);
+        if (rk == "effort" && sp < val_sv.size() && val_sv[sp] == '"') {
+          std::string_view ev;
+          if (read_json_str_local(val_sv, sp, ev)) {
+            copy_fixed_sv(meta.effort, ev);
+          }
+        } else if (!skip_json_val_local(val_sv, sp)) {
+          break;
+        }
+        skip_json_ws_local(val_sv, sp);
+        if (sp < val_sv.size() && val_sv[sp] == ',') {
+          ++sp;
+        }
+      }
+    } else if (key == "thinking" && !val_sv.empty() && val_sv.front() == '{' &&
+               meta.effort[0] == '\0') {
+      std::size_t sp = 1;
+      while (sp < val_sv.size()) {
+        skip_json_ws_local(val_sv, sp);
+        if (sp >= val_sv.size() || val_sv[sp] == '}') {
+          break;
+        }
+        std::string_view tk;
+        if (!read_json_str_local(val_sv, sp, tk)) {
+          break;
+        }
+        skip_json_ws_local(val_sv, sp);
+        if (sp >= val_sv.size() || val_sv[sp] != ':') {
+          break;
+        }
+        ++sp;
+        skip_json_ws_local(val_sv, sp);
+        if (tk == "type" && sp < val_sv.size() && val_sv[sp] == '"') {
+          std::string_view tv;
+          if (read_json_str_local(val_sv, sp, tv) && !tv.empty() &&
+              tv != "disabled") {
+            copy_fixed_sv(meta.effort, tv);
+          }
+        } else if (!skip_json_val_local(val_sv, sp)) {
+          break;
+        }
+        skip_json_ws_local(val_sv, sp);
+        if (sp < val_sv.size() && val_sv[sp] == ',') {
+          ++sp;
+        }
+      }
+    } else if (key == "system" || key == "instructions" ||
+               key == "systemInstruction" || key == "system_instruction") {
+      meta.system_bytes += val_sv.size();
+    } else if (key == "tools" || key == "functions") {
+      meta.tools_bytes += val_sv.size();
+    } else if (key == "messages" || key == "contents") {
+      if (!val_sv.empty() && val_sv.front() == '[') {
+        scan_message_array(val_sv);
+      }
+    } else if (key == "input") {
+      if (!val_sv.empty() && val_sv.front() == '[') {
+        scan_message_array(val_sv);
+      } else if (!val_sv.empty() && val_sv.front() == '"') {
+        meta.current_turn_bytes += val_sv.size();
+      }
+    }
+
+    skip_json_ws_local(body, pos);
+    if (pos < body.size() && body[pos] == ',') {
+      ++pos;
+    }
+  }
+  return meta;
+}
+
+[[nodiscard]] std::int64_t wall_now_unix_ms() noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
 
 [[nodiscard]] pipeline::IngressProto to_ingress_proto(policy::WireProto wp) noexcept {
   switch (wp) {
@@ -249,13 +720,16 @@ void write_http_json_response(int fd,
 GatewayServer::GatewayServer(policy::RcuGatewayPolicyManager& policy_mgr,
                              UpstreamPool::DialCallback custom_dialer,
                              int io_timeout_ms,
-                             int keepalive_idle_timeout_ms)
+                             int keepalive_idle_timeout_ms,
+                             std::size_t trace_queue_capacity)
     : policy_mgr_(policy_mgr),
       custom_dialer_(std::move(custom_dialer)),
       io_timeout_ms_(io_timeout_ms),
       keepalive_idle_timeout_ms_(keepalive_idle_timeout_ms > 0
                                      ? keepalive_idle_timeout_ms
-                                     : io_timeout_ms) {
+                                     : io_timeout_ms),
+      trace_queue_(std::make_unique<core::LockFreeRingBuffer<RedactedTraceEvent>>(
+          trace_queue_capacity > 0 ? trace_queue_capacity : 1024)) {
   init_process_nonce_key(nonce_k0_, nonce_k1_);
 }
 
@@ -503,6 +977,7 @@ void GatewayServer::serve_client_connection(
     }
 
     ParsedHttpRequest req = req_parser.request();
+    const auto t_req_start = std::chrono::steady_clock::now();
     const auto policy_snap = policy_mgr_.active();
     if (!policy_snap) {
       write_http_json_response(
@@ -552,12 +1027,35 @@ void GatewayServer::serve_client_connection(
           ",\"xml_shimmed_tool_calls\":" + std::to_string(m.xml_shimmed_tool_calls) +
           ",\"policy_audited_requests\":" + std::to_string(m.policy_audited_requests) +
           ",\"kill_switch_rejected_requests\":" +
-          std::to_string(m.kill_switch_rejected_requests) + "}";
+          std::to_string(m.kill_switch_rejected_requests) +
+          ",\"gateway_overhead_p99_us\":" + std::to_string(m.gateway_overhead_p99_us) +
+          ",\"dropped_trace_count\":" + std::to_string(m.dropped_trace_count) + "}";
       write_http_json_response(client_fd, 200, "OK", body, io_timeout_ms_);
       return;
     }
 
     total_requests_.fetch_add(1, std::memory_order_relaxed);
+
+    const bool synthetic_flag = is_synthetic_self_test_request(hdr_views);
+    const RequestBodyShapeMeta body_meta =
+        (req.method == "POST" && !req.body.empty())
+            ? inspect_request_body_zero_heap(req.body)
+            : RequestBodyShapeMeta{};
+
+    auto make_base_trace = [&]() noexcept -> RedactedTraceEvent {
+      RedactedTraceEvent ev{};
+      ev.policy_rev = policy_snap->rev();
+      ev.synthetic_self_test = synthetic_flag;
+      ev.model_in = body_meta.model;
+      ev.model_out = body_meta.model;
+      ev.effort_in = body_meta.effort;
+      ev.effort_out = body_meta.effort;
+      ev.system_bytes = body_meta.system_bytes;
+      ev.tools_bytes = body_meta.tools_bytes;
+      ev.history_bytes = body_meta.history_bytes;
+      ev.current_turn_bytes = body_meta.current_turn_bytes;
+      return ev;
+    };
 
     // Lock-free atomic emergency Kill Switch: fail_closed 503 gateway_killed
     // immediately with zero upstream dials.
@@ -577,6 +1075,24 @@ void GatewayServer::serve_client_connection(
                     "{\"error\":{\"message\":\"lexweir fail_closed: gateway_killed\",\"type\":\"gateway_killed\"}}");
       write_http_json_response(
           client_fd, 503, "Service Unavailable", err_json, io_timeout_ms_);
+
+      RedactedTraceEvent ev = make_base_trace();
+      ev.allowed = false;
+      ev.reject_http_status = 503;
+      ev.http_status = 503;
+      copy_fixed_sv(ev.reject_code, "gateway_killed");
+      ev.agent = killed_agent;
+      ev.ingress_proto = is_anthropic ? policy::WireProto::kAnthropicMessages
+                                      : policy::WireProto::kOpenAiChat;
+      ev.egress_proto = ev.ingress_proto;
+      copy_sanitized_target(ev.stripped_subpath, req.target);
+      const auto elapsed_us = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - t_req_start)
+              .count());
+      ev.gateway_overhead_us = elapsed_us;
+      ev.total_ms = elapsed_us / 1000ULL;
+      emit_trace_event(ev);
       return;
     }
 
@@ -626,6 +1142,35 @@ void GatewayServer::serve_client_connection(
       }
       write_http_json_response(
           client_fd, code, http_status_phrase(code), err_json, io_timeout_ms_);
+
+      RedactedTraceEvent ev = make_base_trace();
+      ev.allowed = false;
+      ev.reject_http_status = code;
+      ev.http_status = code;
+      copy_fixed_sv(ev.reject_code, reject_code);
+      ev.agent = prelim_agent;
+      ev.ingress_proto = is_anthropic ? policy::WireProto::kAnthropicMessages
+                                      : policy::WireProto::kOpenAiChat;
+      ev.egress_proto = ev.ingress_proto;
+      ev.blocked_cross_tier = sel.blocked_cross_tier;
+      ev.confidential_rule_kind = sel.confidential_rule_kind;
+      if (const auto* primary_up =
+              policy_snap->resolve_upstream_for_agent(prelim_agent);
+          primary_up != nullptr) {
+        copy_fixed_sv(ev.upstream_id, primary_up->id);
+        ev.trust_tier = primary_up->trust_tier;
+        ev.egress_proto = primary_up->protocol;
+        ev.tool_mode = primary_up->tool_mode;
+        ev.effective_auth_mode = primary_up->auth_mode;
+      }
+      copy_sanitized_target(ev.stripped_subpath, req.target);
+      const auto elapsed_us = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - t_req_start)
+              .count());
+      ev.gateway_overhead_us = elapsed_us;
+      ev.total_ms = elapsed_us / 1000ULL;
+      emit_trace_event(ev);
       return;
     }
 
@@ -684,39 +1229,60 @@ void GatewayServer::serve_client_connection(
             "\",\"type\":\"policy_blocked\"}}";
       }
       write_http_json_response(client_fd, code, phrase, err_json, io_timeout_ms_);
+
+      RedactedTraceEvent ev = make_base_trace();
+      ev.allowed = false;
+      ev.reject_http_status = code;
+      ev.http_status = code;
+      copy_fixed_sv(ev.reject_code, route_dec.reject_code);
+      ev.audit_logged_confidential = route_dec.audit_logged_confidential;
+      ev.agent = route_dec.agent;
+      ev.ingress_proto = route_dec.ingress_proto;
+      ev.egress_proto = route_dec.egress_proto;
+      ev.tool_mode = route_dec.tool_mode;
+      ev.effective_auth_mode = route_dec.effective_auth_mode;
+      ev.strip_client_credentials = route_dec.strip_client_credentials;
+      copy_sanitized_target(ev.stripped_subpath, route_dec.stripped_subpath);
+      copy_sanitized_target(ev.forwarded_target, route_dec.forwarded_target);
+      copy_fixed_sv(ev.upstream_id, target_up->id);
+      ev.trust_tier = target_up->trust_tier;
+      ev.failed_over = sel.failed_over;
+      ev.same_tier_failover = sel.same_tier_failover;
+      copy_fixed_sv(ev.failover_from_upstream, sel.failover_from_upstream_id);
+      ev.blocked_cross_tier = sel.blocked_cross_tier;
+      ev.confidential_rule_kind = route_dec.confidential_rule_kind;
+      const auto elapsed_us = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - t_req_start)
+              .count());
+      ev.gateway_overhead_us = elapsed_us;
+      ev.total_ms = elapsed_us / 1000ULL;
+      emit_trace_event(ev);
       return;
     }
 
+    std::uint8_t stripped_mask = 0u;
     if (route_dec.strip_client_credentials) {
       std::vector<HttpHeader> filtered;
       filtered.reserve(req.headers.size() + 1);
       for (auto& h : req.headers) {
         if (!policy::should_strip_downstream_auth_header(h.name, route_dec)) {
           filtered.push_back(std::move(h));
+        } else {
+          stripped_mask |= stripped_header_bit(h.name);
         }
       }
       req.headers = std::move(filtered);
     }
 
     if (!target_up->upstream_bearer_token.empty()) {
-      auto ascii_iequals = [](std::string_view a, std::string_view b) noexcept {
-        if (a.size() != b.size()) {
-          return false;
-        }
-        for (std::size_t i = 0; i < a.size(); ++i) {
-          if (std::tolower(static_cast<unsigned char>(a[i])) !=
-              std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-          }
-        }
-        return true;
-      };
-
       std::vector<HttpHeader> filtered;
       filtered.reserve(req.headers.size() + 1);
       for (auto& h : req.headers) {
-        if (!ascii_iequals(h.name, "authorization")) {
+        if (!ascii_ieq(h.name, "authorization")) {
           filtered.push_back(std::move(h));
+        } else {
+          stripped_mask |= kStrippedHeaderAuthorization;
         }
       }
       filtered.push_back(
@@ -802,12 +1368,60 @@ void GatewayServer::serve_client_connection(
     if (tx.fail_closed_502_emitted) {
       upstream_502_errors_.fetch_add(1, std::memory_order_relaxed);
     }
+    std::uint32_t shimmed_cnt = 0;
     if (tx.ok && shim_hook.has_value() && shim_hook->shimmed_tool_call_count() > 0) {
-      shimmed_tool_calls_.fetch_add(
-          shim_hook->shimmed_tool_call_count(), std::memory_order_relaxed);
+      shimmed_cnt = shim_hook->shimmed_tool_call_count();
+      shimmed_tool_calls_.fetch_add(shimmed_cnt, std::memory_order_relaxed);
     }
     total_ttft_us_.fetch_add(tx.ttft_us, std::memory_order_relaxed);
     total_streamed_bytes_.fetch_add(tx.downstream_body_bytes, std::memory_order_relaxed);
+
+    {
+      RedactedTraceEvent ev = make_base_trace();
+      ev.allowed = true;
+      ev.reject_http_status = 0;
+      ev.audit_logged_confidential = route_dec.audit_logged_confidential;
+      ev.agent = route_dec.agent;
+      ev.ingress_proto = route_dec.ingress_proto;
+      ev.egress_proto = route_dec.egress_proto;
+      ev.tool_mode = route_dec.tool_mode;
+      ev.effective_auth_mode = route_dec.effective_auth_mode;
+      ev.strip_client_credentials = route_dec.strip_client_credentials;
+      copy_sanitized_target(ev.stripped_subpath, route_dec.stripped_subpath);
+      copy_sanitized_target(ev.forwarded_target, route_dec.forwarded_target);
+      copy_fixed_sv(ev.upstream_id, target_up->id);
+      ev.trust_tier = target_up->trust_tier;
+      ev.failed_over = sel.failed_over;
+      ev.same_tier_failover = sel.same_tier_failover;
+      copy_fixed_sv(ev.failover_from_upstream, sel.failover_from_upstream_id);
+      ev.blocked_cross_tier = sel.blocked_cross_tier;
+      ev.http_status = tx.status_code;
+      if (tx.request_body_modified) {
+        if (tx.rewritten_model[0] != '\0') {
+          ev.model_out = tx.rewritten_model;
+        }
+        if (tx.rewritten_effort[0] != '\0') {
+          ev.effort_out = tx.rewritten_effort;
+        }
+      }
+      ev.stripped_headers_mask = stripped_mask;
+      ev.confidential_rule_kind = route_dec.confidential_rule_kind;
+      const auto total_us = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - t_req_start)
+              .count());
+      ev.gateway_overhead_us =
+          (total_us > tx.upstream_wait_us) ? (total_us - tx.upstream_wait_us) : 0ULL;
+      ev.ttft_ms = tx.ttft_us / 1000ULL;
+      ev.total_ms = total_us / 1000ULL;
+      ev.prompt_tokens = tx.prompt_tokens;
+      ev.completion_tokens = tx.completion_tokens;
+      ev.reasoning_tokens = tx.reasoning_tokens;
+      ev.cache_read_tokens = tx.cache_read_tokens;
+      ev.total_tokens = tx.total_tokens;
+      ev.shimmed_tool_calls = shimmed_cnt;
+      emit_trace_event(ev);
+    }
 
     chunk_arena.reset_chunk();
     session_arena.wipe_and_reset();
@@ -816,6 +1430,59 @@ void GatewayServer::serve_client_connection(
       return;
     }
   }
+}
+
+void GatewayServer::emit_trace_event(RedactedTraceEvent& ev) noexcept {
+  const std::int64_t raw_now_ms = wall_now_unix_ms();
+  ev.seq = trace_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+  std::int64_t prev_ts = last_trace_ts_ms_.load(std::memory_order_relaxed);
+  std::int64_t monotonic_ts = (raw_now_ms > prev_ts) ? raw_now_ms : prev_ts;
+  while (prev_ts < monotonic_ts &&
+         !last_trace_ts_ms_.compare_exchange_weak(
+             prev_ts,
+             monotonic_ts,
+             std::memory_order_acq_rel,
+             std::memory_order_relaxed)) {
+    monotonic_ts = (raw_now_ms > prev_ts) ? raw_now_ms : prev_ts;
+  }
+  ev.timestamp_unix_ms = monotonic_ts;
+
+  const std::uint64_t sample_idx =
+      overhead_sample_seq_.fetch_add(1, std::memory_order_relaxed);
+  overhead_samples_[sample_idx & (kOverheadSampleWindow - 1)].store(
+      ev.gateway_overhead_us, std::memory_order_relaxed);
+
+  if (trace_emission_enabled_.load(std::memory_order_acquire) && trace_queue_) {
+    (void)trace_queue_->try_push(ev);
+  }
+}
+
+bool GatewayServer::pop_trace_event(RedactedTraceEvent& out) noexcept {
+  if (!trace_queue_) {
+    return false;
+  }
+  return trace_queue_->try_pop(out);
+}
+
+std::uint64_t GatewayServer::dropped_trace_count() const noexcept {
+  return trace_queue_ ? trace_queue_->dropped_count() : 0ULL;
+}
+
+std::uint64_t GatewayServer::gateway_overhead_p99_us() const noexcept {
+  const std::uint64_t seen = overhead_sample_seq_.load(std::memory_order_relaxed);
+  const std::size_t count = static_cast<std::size_t>(
+      std::min<std::uint64_t>(seen, kOverheadSampleWindow));
+  if (count == 0) {
+    return 0ULL;
+  }
+  std::array<std::uint64_t, kOverheadSampleWindow> samples{};
+  for (std::size_t i = 0; i < count; ++i) {
+    samples[i] = overhead_samples_[i].load(std::memory_order_relaxed);
+  }
+  std::sort(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(count));
+  const std::size_t rank = (99u * count + 99u) / 100u;
+  const std::size_t idx = (rank > 0) ? (rank - 1u) : 0u;
+  return samples[idx];
 }
 
 GatewayMetricsSnapshot GatewayServer::metrics_snapshot() const noexcept {
@@ -831,6 +1498,8 @@ GatewayMetricsSnapshot GatewayServer::metrics_snapshot() const noexcept {
   s.upstream_502_errors = upstream_502_errors_.load(std::memory_order_relaxed);
   s.total_ttft_us = total_ttft_us_.load(std::memory_order_relaxed);
   s.total_streamed_bytes = total_streamed_bytes_.load(std::memory_order_relaxed);
+  s.gateway_overhead_p99_us = gateway_overhead_p99_us();
+  s.dropped_trace_count = dropped_trace_count();
   return s;
 }
 
