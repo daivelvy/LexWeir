@@ -3,12 +3,13 @@ set -euo pipefail
 
 # Post a SHA-tagged nightly review comment and update 4-state risk labels on a PR.
 # Usage:
-#   bash scripts/agent/post_review.sh --pr <num> --sha <sha> --risk <p0|p1-defect|p1-manual-qa|p2|p1> --body-file <path> [--dry-run]
+#   bash scripts/agent/post_review.sh --pr <num> --sha <sha> --risk <p0|p1-defect|p1-manual-qa|p2|p1> --body-file <path> [--allow-single-review] [--dry-run]
 
 PR_NUM=""
 HEAD_SHA=""
 RISK=""
 BODY_FILE=""
+ALLOW_SINGLE_REVIEW=0
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
@@ -29,12 +30,16 @@ while [[ $# -gt 0 ]]; do
       BODY_FILE="${2:-}"
       shift 2
       ;;
+    --allow-single-review)
+      ALLOW_SINGLE_REVIEW=1
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 --pr <num> --sha <sha> --risk <p0|p1-defect|p1-manual-qa|p2|p1> --body-file <path> [--dry-run]"
+      echo "Usage: $0 --pr <num> --sha <sha> --risk <p0|p1-defect|p1-manual-qa|p2|p1> --body-file <path> [--allow-single-review] [--dry-run]"
       exit 0
       ;;
     *)
@@ -54,36 +59,98 @@ if [[ ! -r "$BODY_FILE" ]]; then
   exit 2
 fi
 
+ADD_LABELS=()
+REMOVE_LABELS=()
+REMOVES_HUMAN_REVIEW=0
+
+case "$RISK" in
+  p0)
+    ADD_LABELS=("needs-human-review" "blocked:p0")
+    REMOVE_LABELS=("changes-requested" "ready-for-manual-qa" "auto-reviewed:low-risk")
+    REMOVES_HUMAN_REVIEW=0
+    ;;
+  p1-defect)
+    ADD_LABELS=("changes-requested")
+    REMOVE_LABELS=("needs-human-review" "blocked:p0" "ready-for-manual-qa" "auto-reviewed:low-risk")
+    REMOVES_HUMAN_REVIEW=1
+    ;;
+  p1-manual-qa)
+    ADD_LABELS=("ready-for-manual-qa")
+    REMOVE_LABELS=("needs-human-review" "blocked:p0" "changes-requested" "auto-reviewed:low-risk")
+    REMOVES_HUMAN_REVIEW=1
+    ;;
+  p2)
+    ADD_LABELS=("auto-reviewed:low-risk")
+    REMOVE_LABELS=("needs-human-review" "blocked:p0" "changes-requested" "ready-for-manual-qa")
+    REMOVES_HUMAN_REVIEW=1
+    ;;
+  p1)
+    # Backwards-compatible legacy alias: keep needs-human-review without blocked:p0
+    ADD_LABELS=("needs-human-review")
+    REMOVE_LABELS=("blocked:p0" "changes-requested" "ready-for-manual-qa" "auto-reviewed:low-risk")
+    REMOVES_HUMAN_REVIEW=0
+    ;;
+  *)
+    echo "ERROR: --risk must be one of p0, p1-defect, p1-manual-qa, p2 (or legacy p1); got: $RISK" >&2
+    exit 2
+    ;;
+esac
+
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "ERROR: python3 is required to validate review body SHA markers, Chinese prose, and LESSONS.md assessment." >&2
+  echo "ERROR: python3 is required to validate review body SHA markers, Chinese prose, LESSONS.md assessment, and dual-review sections." >&2
   exit 1
 fi
 
 # Fail closed (exit 3, zero gh calls/mutations, including before --dry-run) if:
-# 1. the draft body carries a nightly-review SHA marker for a different commit than --sha;
+# 1. the draft body carries a nightly-review or dual-review SHA marker for a different commit than --sha;
 # 2. the draft body prose (outside HTML comments, fenced code blocks, and inline code spans)
-#    contains fewer than 8 Chinese characters ([\u4e00-\u9fff]); or
+#    contains fewer than 8 Chinese characters ([\u4e00-\u9fff]);
 # 3. the draft body omits the mandatory LESSONS.md assessment & explicit conclusion outside
-#    HTML comments and fenced code blocks (inline backticks remain allowed).
-if ! python3 - "$BODY_FILE" "$HEAD_SHA" <<'PY'
+#    HTML comments and fenced code blocks (inline backticks remain allowed);
+# 4. --risk is p2 or p1-manual-qa (without --allow-single-review) and the draft body omits
+#    Auditor A (规格与契约审计) or Auditor B (红队安全与跨层审计) outside HTML comments and fenced code blocks; or
+# 5. the draft body pre-declares a matching lexweir-dual-review SHA marker without both Auditor A & Auditor B sections.
+set +e
+VALIDATION_OUT="$(python3 - "$BODY_FILE" "$HEAD_SHA" "$RISK" "$ALLOW_SINGLE_REVIEW" <<'PY'
 import re, sys
 
-body_path, expected_sha = sys.argv[1], sys.argv[2]
+body_path, expected_sha, risk, allow_single_str = sys.argv[1:5]
+allow_single_review = allow_single_str == "1"
+
 with open(body_path, "r", encoding="utf-8", errors="replace") as fh:
     content = fh.read()
 
-pattern = re.compile(r"<!--\s*lexweir-nightly-review:\s*([^\s>]+?)\s*-->")
-mismatched = []
-for match in pattern.finditer(content):
+nightly_pattern = re.compile(r"<!--\s*lexweir-nightly-review:\s*([^>]*?)\s*-->")
+mismatched_nightly = []
+for match in nightly_pattern.finditer(content):
     found_sha = match.group(1).strip()
     if found_sha != expected_sha:
-        mismatched.append(found_sha)
+        mismatched_nightly.append(found_sha or "<empty>")
 
-if mismatched:
-    found_list = ", ".join(dict.fromkeys(mismatched))
+if mismatched_nightly:
+    found_list = ", ".join(dict.fromkeys(mismatched_nightly))
     print(
         f"ERROR: Refusing to post stale review draft '{body_path}': "
         f"contains lexweir-nightly-review marker SHA(s) [{found_list}] != expected --sha '{expected_sha}'.",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+
+dual_pattern = re.compile(r"<!--\s*lexweir-dual-review:\s*([^>]*?)\s*-->")
+mismatched_dual = []
+has_matching_dual_marker = False
+for match in dual_pattern.finditer(content):
+    found_sha = match.group(1).strip()
+    if found_sha != expected_sha:
+        mismatched_dual.append(found_sha or "<empty>")
+    else:
+        has_matching_dual_marker = True
+
+if mismatched_dual:
+    found_list = ", ".join(dict.fromkeys(mismatched_dual))
+    print(
+        f"ERROR: Refusing to post stale review draft '{body_path}': "
+        f"contains lexweir-dual-review marker SHA(s) [{found_list}] != expected --sha '{expected_sha}'.",
         file=sys.stderr,
     )
     sys.exit(3)
@@ -146,47 +213,60 @@ if conclusion_re.search(prose_without_fences) is None:
         file=sys.stderr,
     )
     sys.exit(3)
+
+auditor_a_re = re.compile(
+    r"(?:(?<![a-z0-9])auditor(?:\s+|-)a(?![a-z0-9])|规格与契约审计)",
+    re.IGNORECASE,
+)
+auditor_b_re = re.compile(
+    r"(?:(?<![a-z0-9])auditor(?:\s+|-)b(?![a-z0-9])|红队安全与跨层(?:断链)?审计)",
+    re.IGNORECASE,
+)
+has_auditor_a = auditor_a_re.search(prose_without_fences) is not None
+has_auditor_b = auditor_b_re.search(prose_without_fences) is not None
+
+missing_perspectives = []
+if not has_auditor_a:
+    missing_perspectives.append("Auditor A (规格与契约审计)")
+if not has_auditor_b:
+    missing_perspectives.append("Auditor B (红队安全与跨层审计)")
+
+if risk in ("p2", "p1-manual-qa") and not allow_single_review and missing_perspectives:
+    missing_str = " and ".join(missing_perspectives)
+    print(
+        f"ERROR: Refusing --risk {risk} on '{body_path}': dual-perspective review gate failed "
+        f"(missing {missing_str} outside HTML comments and fenced code blocks). "
+        "Both Auditor A (规格与契约审计) and Auditor B (红队安全与跨层审计) sections are required "
+        "(pass --allow-single-review only for explicit emergency compatibility).",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+
+has_dual_review = has_auditor_a and has_auditor_b
+if has_matching_dual_marker and not has_dual_review:
+    missing_str = " and ".join(missing_perspectives)
+    print(
+        f"ERROR: Refusing review draft '{body_path}': contains lexweir-dual-review marker for "
+        f"'{expected_sha}' but omits dual-perspective audit sections "
+        f"(missing {missing_str} outside HTML comments and fenced code blocks).",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+
+print("DUAL_REVIEW=1" if has_dual_review else "DUAL_REVIEW=0")
 PY
-then
-  exit 3
+)"
+VALIDATION_RC=$?
+set -e
+
+if [[ "$VALIDATION_RC" -ne 0 ]]; then
+  exit "$VALIDATION_RC"
 fi
 
-ADD_LABELS=()
-REMOVE_LABELS=()
-REMOVES_HUMAN_REVIEW=0
-
-case "$RISK" in
-  p0)
-    ADD_LABELS=("needs-human-review" "blocked:p0")
-    REMOVE_LABELS=("changes-requested" "ready-for-manual-qa" "auto-reviewed:low-risk")
-    REMOVES_HUMAN_REVIEW=0
-    ;;
-  p1-defect)
-    ADD_LABELS=("changes-requested")
-    REMOVE_LABELS=("needs-human-review" "blocked:p0" "ready-for-manual-qa" "auto-reviewed:low-risk")
-    REMOVES_HUMAN_REVIEW=1
-    ;;
-  p1-manual-qa)
-    ADD_LABELS=("ready-for-manual-qa")
-    REMOVE_LABELS=("needs-human-review" "blocked:p0" "changes-requested" "auto-reviewed:low-risk")
-    REMOVES_HUMAN_REVIEW=1
-    ;;
-  p2)
-    ADD_LABELS=("auto-reviewed:low-risk")
-    REMOVE_LABELS=("needs-human-review" "blocked:p0" "changes-requested" "ready-for-manual-qa")
-    REMOVES_HUMAN_REVIEW=1
-    ;;
-  p1)
-    # Backwards-compatible legacy alias: keep needs-human-review without blocked:p0
-    ADD_LABELS=("needs-human-review")
-    REMOVE_LABELS=("blocked:p0" "changes-requested" "ready-for-manual-qa" "auto-reviewed:low-risk")
-    REMOVES_HUMAN_REVIEW=0
-    ;;
-  *)
-    echo "ERROR: --risk must be one of p0, p1-defect, p1-manual-qa, p2 (or legacy p1); got: $RISK" >&2
-    exit 2
-    ;;
-esac
+HAS_DUAL_REVIEW=0
+if [[ "$VALIDATION_OUT" == "DUAL_REVIEW=1" ]]; then
+  HAS_DUAL_REVIEW=1
+fi
 
 TMP_BODY=""
 GH_ERR_FILE=""
@@ -248,14 +328,28 @@ PY
 fi
 
 MARKER="<!-- lexweir-nightly-review: ${HEAD_SHA} -->"
+DUAL_MARKER="<!-- lexweir-dual-review: ${HEAD_SHA} -->"
 TMP_BODY="$(mktemp /tmp/lexweir-post-review.XXXXXX.md)"
 
-if grep -Fq "$MARKER" "$BODY_FILE"; then
+MISSING_MARKERS=()
+if ! grep -Fq "$MARKER" "$BODY_FILE"; then
+  MISSING_MARKERS+=("$MARKER")
+fi
+if [[ "$HAS_DUAL_REVIEW" -eq 1 ]] && ! grep -Fq "$DUAL_MARKER" "$BODY_FILE"; then
+  MISSING_MARKERS+=("$DUAL_MARKER")
+fi
+
+if [[ "${#MISSING_MARKERS[@]}" -eq 0 ]]; then
   cp "$BODY_FILE" "$TMP_BODY"
 else
+  FIRST_LINE="$(head -n 1 "$BODY_FILE" || true)"
   {
-    echo "$MARKER"
-    echo ""
+    for m in "${MISSING_MARKERS[@]}"; do
+      echo "$m"
+    done
+    if [[ "$FIRST_LINE" != "<!-- lexweir-"* ]]; then
+      echo ""
+    fi
     cat "$BODY_FILE"
   } >"$TMP_BODY"
 fi
