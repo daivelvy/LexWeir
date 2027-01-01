@@ -150,6 +150,14 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Assert an end-to-end `StudioController` + `LocalUdsControlPlaneClient` test (`fetchSnapshot` -> single-field edit -> `validateAndApplyChanges` -> server `parse_gateway_policy_yaml`) verifies zero field clobbering across custom ports, plugins, `workers`, and `routes[]`, plus `StatusQueryReturnsFullPolicyConfigWithoutSecretsForLosslessRoundTrip` in `tests/cli/control_plane_test.cpp`.
 - `Seen 1×` (2026-12-30)
 
+### Keep contiguous allocations inside 16KB SessionArena (`unsynchronized_pool_resource`) small because Linux `libstdc++` pre-allocates multi-block pool slabs that overflow `inline_buf_`
+
+- **Why & Evidence**: In PR #74 (`src/pipeline/secret_vault.cpp`), `SecretVault` constructed `std::pmr::vector<VaultEntry> entries_(session_arena.resource())` and eagerly called `entries_.reserve(32)` (`32 * 32B = 1024B`) against `SessionArena`'s `std::pmr::unsynchronized_pool_resource` (backed by a `16384B` `monotonic_buffer_resource`). On macOS AppleClang `libc++`, the `1024B` pool chunk stayed small enough to fit inside `inline_buf_` (false green locally); on GitHub Actions `ubuntu-latest` GCC `libstdc++`, `_Pool::replenish()` pre-allocated a `>= 16`-block initial slab for the `1024B` bucket (`16384B` + chunk/pool metadata `> 16384B`), immediately spilling over to `SecureTrackingResource` and advancing `monotonic_`'s active buffer onto the heap so even the first `43B` canary secret missed `SessionArena::inline_buf_` (`tests/pipeline/secret_vault_test.cpp:242`).
+- **How to Test**:
+  - Never issue eager `>= 1KB` contiguous container `reserve()` calls inside `16KB` `SessionArena`; keep the first 8 slot descriptors inline and allocate overflow metadata in small fixed `256B` pages so `SessionArena` only services small secret/page blocks.
+  - Assert both `EXPECT_EQ(session_arena.spillover_count(), 0u)` and `ASSERT_TRUE(raw_span_contains(session_arena.raw_inline_view(), secret))` on normal single- and multi-secret sessions in `tests/pipeline/secret_vault_test.cpp`.
+- `Seen 1×` (2026-12-31)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*
