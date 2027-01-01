@@ -351,7 +351,8 @@ void json_append_escaped(std::string& out, std::string_view sv) {
       const std::string key(k);
       if (key == "env" && !env_string_updates.empty()) {
         if (v.is_object()) {
-          for (auto [ek, ev] : v.get_object().value()) {
+          simdjson::dom::object env_obj = v.get_object().value();
+          for (auto [ek, ev] : env_obj) {
             const std::string env_key(ek);
             const bool overridden = std::any_of(
                 env_string_updates.begin(),

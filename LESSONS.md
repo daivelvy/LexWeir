@@ -166,6 +166,14 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Inject a `PYTHONPATH` `sitecustomize.py` trap in `scripts/agent/smoke_playground_test.sh` (Case 6) that replaces `socket.getfqdn` with an immediate `AssertionError` while recording loaded subprocess PIDs (`>= 2`) to prevent false-green skipping, and run the suite against Python 3.9 when available.
 - `Seen 1×` (2027-01-01)
 
+### Materialize `simdjson::dom::object` / `simdjson::dom::array` into a named local variable before iterating in a C++20 range-based `for` loop (`stack-use-after-scope`)
+
+- **Why & Evidence**: Bringing up `-DLEXWEIR_ENABLE_CONTROL_PLANE=ON -DLEXWEIR_ENABLE_ASAN_UBSAN=ON` for Issue #82 immediately aborted `lexweir.cli.control_plane_rocksdb_uds_hosting` with `AddressSanitizer: stack-use-after-scope` inside `simdjson::internal::tape_ref::usable() const`. Both `src/cli/agent_hosting.cpp:354` (`for (auto [ek, ev] : v.get_object().value())`) and `tests/cli/control_plane_test.cpp:1958` (`for (simdjson::dom::element g : doc["groups"].get_array().value())`) iterated directly over the reference returned by `simdjson_result<T>::value()`. Under C++20 (prior to C++23 P2718R0), range-based `for` does not extend the lifetime of temporaries in the initializer subexpression `v.get_object()` / `doc["groups"].get_array()`, destroying the temporary `simdjson_result` before `begin()` executes.
+- **How to Test**:
+  - Always materialize the container by value (`simdjson::dom::object env_obj = v.get_object().value();` or `simdjson::dom::array arr = doc["groups"].get_array().value();`) before entering a range-based `for` loop.
+  - Run `cmake -S . -B build-asan -DLEXWEIR_GUARDS_ONLY=ON -DLEXWEIR_ENABLE_CONTROL_PLANE=ON -DLEXWEIR_ENABLE_ASAN_UBSAN=ON && cmake --build build-asan --parallel && ctest --test-dir build-asan --output-on-failure` (automated nightly in `.github/workflows/nightly-sanitizers.yml`) and assert 0 ASan/UBSan errors across all control-plane and gateway suites.
+- `Seen 1×` (2027-01-01)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*

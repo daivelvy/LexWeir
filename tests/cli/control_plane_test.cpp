@@ -1955,7 +1955,8 @@ TEST(ControlPlaneRocksDbAndIpc,
   ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
   EXPECT_EQ(doc["total_tokens"].get_uint64().value(), 3200u);
   std::uint64_t up_bps_sum = 0;
-  for (simdjson::dom::element g : doc["groups"].get_array().value()) {
+  simdjson::dom::array groups_arr = doc["groups"].get_array().value();
+  for (simdjson::dom::element g : groups_arr) {
     up_bps_sum += g["token_share_bps"].get_uint64().value();
   }
   EXPECT_EQ(up_bps_sum, 10000u);
