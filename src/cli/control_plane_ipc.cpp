@@ -1,5 +1,6 @@
 #include "cli/control_plane_ipc.hpp"
 
+#include "audit/audit_chain.hpp"
 #include "core/secure_zero.hpp"
 #include "net/http_message.hpp"
 #include "net/upstream_pool.hpp"
@@ -31,6 +32,27 @@ namespace {
 static constexpr std::size_t kMaxIpcFrameBytes = 2 * 1024 * 1024;
 static constexpr std::size_t kIpcWorkerCount = 4;
 static constexpr std::size_t kMaxPendingIpcConnections = 64;
+
+// Compile-time enum parity between L2 audit::AuditVerifyFailure and L1B DTO.
+static_assert(static_cast<std::uint8_t>(audit::AuditVerifyFailure::kOk) ==
+              static_cast<std::uint8_t>(policy::AuditChainVerifyStatus::kOk));
+static_assert(static_cast<std::uint8_t>(audit::AuditVerifyFailure::kInvalidKey) ==
+              static_cast<std::uint8_t>(policy::AuditChainVerifyStatus::kInvalidKey));
+static_assert(static_cast<std::uint8_t>(audit::AuditVerifyFailure::kMalformedJson) ==
+              static_cast<std::uint8_t>(policy::AuditChainVerifyStatus::kMalformedJson));
+static_assert(static_cast<std::uint8_t>(audit::AuditVerifyFailure::kInvalidField) ==
+              static_cast<std::uint8_t>(policy::AuditChainVerifyStatus::kInvalidField));
+static_assert(
+    static_cast<std::uint8_t>(audit::AuditVerifyFailure::kNonCanonicalFormat) ==
+    static_cast<std::uint8_t>(policy::AuditChainVerifyStatus::kNonCanonicalFormat));
+static_assert(
+    static_cast<std::uint8_t>(audit::AuditVerifyFailure::kPrevHmacMismatch) ==
+    static_cast<std::uint8_t>(policy::AuditChainVerifyStatus::kPrevHmacMismatch));
+static_assert(
+    static_cast<std::uint8_t>(audit::AuditVerifyFailure::kSequenceMismatch) ==
+    static_cast<std::uint8_t>(policy::AuditChainVerifyStatus::kSequenceMismatch));
+static_assert(static_cast<std::uint8_t>(audit::AuditVerifyFailure::kHmacMismatch) ==
+              static_cast<std::uint8_t>(policy::AuditChainVerifyStatus::kHmacMismatch));
 
 template <std::size_t N>
 struct ScopedArrayScrub {
@@ -104,6 +126,63 @@ template <std::size_t N>
   s.history_bytes = ev.history_bytes;
   s.current_turn_bytes = ev.current_turn_bytes;
   s.shimmed_tool_calls = ev.shimmed_tool_calls;
+
+  // Lossless MVP 1.2 zero-plaintext redaction, restoration, wipe & slimming summaries.
+  const std::size_t slot_n = std::min<std::size_t>(
+      ev.vault_slots_count, net::kMaxInlineVaultSlotsPerTrace);
+  s.vault_slots.reserve(slot_n);
+  for (std::size_t i = 0; i < slot_n; ++i) {
+    const auto& src = ev.vault_slots[i];
+    policy::VaultSlotSummary dst{};
+    const std::size_t sid_len =
+        std::min<std::size_t>(src.slot_id_len, src.slot_id.size());
+    dst.slot_id.assign(src.slot_id.data(), sid_len);
+    dst.detector_kind = src.detector_kind;
+    dst.charset_class = src.charset_class;
+    dst.shannon_entropy = src.shannon_entropy;
+    const std::size_t mlen =
+        std::min<std::size_t>(src.masked_preview_len, src.masked_preview.size());
+    dst.masked_preview.assign(src.masked_preview.data(), mlen);
+    dst.original_byte_len = src.original_byte_len;
+    dst.occurrences = src.occurrences;
+    s.vault_slots.push_back(std::move(dst));
+  }
+  s.vault_slots_total = ev.vault_slots_total;
+  s.vault_slots_truncated = ev.vault_slots_truncated;
+
+  s.restorer_stats.total_restored = ev.restorer_stats.total_restored;
+  s.restorer_stats.anthropic_text_delta_restored =
+      ev.restorer_stats.anthropic_text_delta_restored;
+  s.restorer_stats.anthropic_input_json_delta_restored =
+      ev.restorer_stats.anthropic_input_json_delta_restored;
+  s.restorer_stats.openai_delta_content_restored =
+      ev.restorer_stats.openai_delta_content_restored;
+  s.restorer_stats.openai_function_arguments_restored =
+      ev.restorer_stats.openai_function_arguments_restored;
+  s.restorer_stats.unknown_placeholders_passthrough =
+      ev.restorer_stats.unknown_placeholders_passthrough;
+  s.restorer_stats.holdback_flushes = ev.restorer_stats.holdback_flushes;
+  s.restorer_stats.max_hold_bytes_observed = ev.restorer_stats.max_hold_bytes_observed;
+
+  s.wipe_receipt.wiped = ev.wipe_receipt.wiped;
+  s.wipe_receipt.slots_wiped = ev.wipe_receipt.slots_wiped;
+  s.wipe_receipt.plaintext_bytes_wiped = ev.wipe_receipt.plaintext_bytes_wiped;
+  s.wipe_receipt.arena_inline_bytes_wiped = ev.wipe_receipt.arena_inline_bytes_wiped;
+  s.wipe_receipt.spillover_blocks_wiped = ev.wipe_receipt.spillover_blocks_wiped;
+  s.wipe_receipt.wiped_at_unix_ms = ev.wipe_receipt.wiped_at_unix_ms;
+
+  s.slimming_summary.tokens_before_estimate = ev.slimming_summary.tokens_before_estimate;
+  s.slimming_summary.tokens_after_estimate = ev.slimming_summary.tokens_after_estimate;
+  s.slimming_summary.tokens_saved_log_compactor =
+      ev.slimming_summary.tokens_saved_log_compactor;
+  s.slimming_summary.tokens_saved_ast_folding =
+      ev.slimming_summary.tokens_saved_ast_folding;
+  s.slimming_summary.log_lines_compacted = ev.slimming_summary.log_lines_compacted;
+  s.slimming_summary.ast_functions_folded = ev.slimming_summary.ast_functions_folded;
+  s.slimming_summary.log_compactor_applied = ev.slimming_summary.log_compactor_applied;
+  s.slimming_summary.ast_folding_applied = ev.slimming_summary.ast_folding_applied;
+  s.slimming_summary.failed_open = ev.slimming_summary.failed_open;
+  s.slimming_summary.fallback_reason = ev.slimming_summary.fallback_reason;
   return s;
 }
 
@@ -480,6 +559,38 @@ void json_append_escaped(std::string& out, std::string_view sv) {
   json_append_escaped(out, message);
   out.append(",\"active_rev\":");
   out.append(std::to_string(active_rev));
+  out.push_back('}');
+  return out;
+}
+
+[[nodiscard]] std::string make_unsupported_capability_response(
+    policy::ControlPlaneOp op,
+    std::uint64_t supported_mask,
+    std::uint64_t active_rev) {
+  const std::string_view op_label = policy::control_plane_op_label(op);
+  const std::uint64_t req_bit = policy::required_capability_for_op(op);
+  const std::string msg =
+      "operation '" + std::string(op_label) +
+      "' is not supported by this server's supported_capabilities_mask";
+  std::string out;
+  out.reserve(256 + msg.size());
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":false,\"error_code\":");
+  json_append_escaped(
+      out,
+      policy::control_plane_error_label(
+          policy::ControlPlaneErrorCode::kUnsupportedCapability));
+  out.append(",\"error_message\":");
+  json_append_escaped(out, msg);
+  out.append(",\"active_rev\":");
+  out.append(std::to_string(active_rev));
+  out.append(",\"op\":");
+  json_append_escaped(out, op_label);
+  out.append(",\"supported_capabilities_mask\":");
+  out.append(std::to_string(supported_mask));
+  out.append(",\"required_capability_bit\":");
+  out.append(std::to_string(req_bit));
   out.push_back('}');
   return out;
 }
@@ -1058,8 +1169,12 @@ void ControlPlaneIpcServer::drain_gateway_traces() noexcept {
     try {
       const policy::TrafficTraceSummary summary = trace_event_to_summary(ev);
       std::string err;
-      if (!store_.write_traffic_trace(summary, err)) {
+      const auto write_rc = store_.write_traffic_trace_checked(summary, err);
+      if (write_rc != policy::ControlPlaneErrorCode::kOk) {
         rejected_trace_writes_.fetch_add(1, std::memory_order_relaxed);
+        if (write_rc == policy::ControlPlaneErrorCode::kPlaintextLeakBlocked) {
+          blocked_plaintext_writes_.fetch_add(1, std::memory_order_relaxed);
+        }
       }
     } catch (...) {
       rejected_trace_writes_.fetch_add(1, std::memory_order_relaxed);
@@ -1147,6 +1262,17 @@ std::string ControlPlaneIpcServer::dispatch_json_request(std::string_view raw_js
         current_rev);
   }
 
+  const std::uint64_t active_caps =
+      supported_capabilities_mask_.load(std::memory_order_acquire);
+
+  // Graceful capability negotiation gate for all formal ControlPlaneOp values (1..19):
+  // legacy clients/servers return kUnsupportedCapability cleanly without crashing.
+  policy::ControlPlaneOp parsed_op{};
+  if (policy::parse_control_plane_op(op_sv, parsed_op) &&
+      !policy::is_op_supported(active_caps, parsed_op)) {
+    return make_unsupported_capability_response(parsed_op, active_caps, current_rev);
+  }
+
   if (op_sv == "status_query") {
     bool include_upstreams = true;
     bool include_field_perms = false;
@@ -1154,8 +1280,15 @@ std::string ControlPlaneIpcServer::dispatch_json_request(std::string_view raw_js
     (void)obj["include_field_permissions"].get_bool().get(include_field_perms);
     bool include_routes = include_upstreams;
     (void)obj["include_routes"].get_bool().get(include_routes);
-    return handle_status_query(
-        include_upstreams, include_field_perms, include_routes);
+    std::uint64_t client_caps = 0;
+    const bool has_client_caps =
+        (obj["client_capabilities_mask"].get_uint64().get(client_caps) ==
+         simdjson::SUCCESS);
+    return handle_status_query(include_upstreams,
+                               include_field_perms,
+                               include_routes,
+                               has_client_caps,
+                               client_caps);
   }
 
   if (op_sv == "validate_draft") {
@@ -1253,6 +1386,17 @@ std::string ControlPlaneIpcServer::dispatch_json_request(std::string_view raw_js
     return handle_query_traffic_list(qreq);
   }
 
+  if (op_sv == "query_traffic_xray_detail") {
+    std::uint64_t seq = 0;
+    if (obj["seq"].get_uint64().get(seq) != simdjson::SUCCESS || seq == 0) {
+      return make_error_response(
+          policy::ControlPlaneErrorCode::kInvalidRequest,
+          "query_traffic_xray_detail requires positive uint64 field 'seq'",
+          current_rev);
+    }
+    return handle_query_traffic_xray_detail(seq);
+  }
+
   if (op_sv == "query_cost_and_quota_metrics") {
     policy::CostAndQuotaMetricsRequest mreq{};
     std::string_view win_sv;
@@ -1329,6 +1473,10 @@ std::string ControlPlaneIpcServer::dispatch_json_request(std::string_view raw_js
     return handle_agent_hosting(op_sv, agent_sv, target_override_sv, force_drift);
   }
 
+  if (policy::parse_control_plane_op(op_sv, parsed_op)) {
+    return make_unsupported_capability_response(parsed_op, active_caps, current_rev);
+  }
+
   return make_error_response(
       policy::ControlPlaneErrorCode::kInvalidRequest,
       "unknown ControlPlane op",
@@ -1338,7 +1486,9 @@ std::string ControlPlaneIpcServer::dispatch_json_request(std::string_view raw_js
 std::string ControlPlaneIpcServer::handle_status_query(
     bool include_upstreams,
     bool include_field_permissions,
-    bool include_routes) {
+    bool include_routes,
+    bool has_client_capabilities_mask,
+    std::uint64_t client_capabilities_mask) {
   const auto snap = policy_mgr_.active();
   const net::GatewayMetricsSnapshot m =
       (gateway_server_ != nullptr) ? gateway_server_->metrics_snapshot()
@@ -1383,8 +1533,15 @@ std::string ControlPlaneIpcServer::handle_status_query(
   out.append(std::to_string(m.policy_audited_requests));
   out.append(",\"kill_switch_rejected_requests\":");
   out.append(std::to_string(m.kill_switch_rejected_requests));
+  const std::uint64_t active_caps =
+      supported_capabilities_mask_.load(std::memory_order_acquire);
   out.append(",\"supported_capabilities_mask\":");
-  out.append(std::to_string(policy::kAllMvp11CapabilitiesMask));
+  out.append(std::to_string(active_caps));
+  if (has_client_capabilities_mask) {
+    out.append(",\"negotiated_capabilities_mask\":");
+    out.append(std::to_string(
+        policy::negotiate_capabilities_mask(client_capabilities_mask, active_caps)));
+  }
   out.append(",\"gateway_overhead_p99_us\":");
   out.append(std::to_string(m.gateway_overhead_p99_us));
   out.append(",\"dropped_trace_count\":");
@@ -1852,6 +2009,35 @@ std::string ControlPlaneIpcServer::handle_query_traffic_list(
     out.append(serialize_traffic_trace_summary_json(resp.items[i]));
   }
   out.append("]}");
+  return out;
+}
+
+std::string ControlPlaneIpcServer::handle_query_traffic_xray_detail(std::uint64_t seq) {
+  drain_gateway_traces();
+  const std::uint64_t active_rev = policy_mgr_.rev();
+
+  policy::TrafficXRayDetailResponse resp{};
+  std::string err;
+  if (!store_.query_traffic_xray_detail(seq, resp, err)) {
+    return make_error_response(
+        resp.error_code == policy::ControlPlaneErrorCode::kOk
+            ? policy::ControlPlaneErrorCode::kInternalError
+            : resp.error_code,
+        err,
+        active_rev);
+  }
+
+  const std::string summary_json = serialize_traffic_trace_summary_json(resp.summary);
+  std::string out;
+  out.reserve(256 + summary_json.size());
+  out.append("{\"protocol_version\":");
+  out.append(std::to_string(policy::kControlPlaneProtocolVersion));
+  out.append(",\"ok\":true,\"error_code\":\"ok\",\"error_message\":\"\"");
+  out.append(",\"active_rev\":");
+  out.append(std::to_string(active_rev));
+  out.append(",\"summary\":");
+  out.append(summary_json);
+  out.push_back('}');
   return out;
 }
 

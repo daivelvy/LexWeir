@@ -83,6 +83,7 @@ if(OpenSSL_FOUND AND llhttp_FOUND)
         lexweir_net_streaming
         lexweir_policy_router
         lexweir_protocol_bridge
+        lexweir_secret_vault_pipeline
       PRIVATE
         simdjson::simdjson
         Threads::Threads
@@ -105,6 +106,25 @@ if(OpenSSL_FOUND AND llhttp_FOUND)
     add_test(
       NAME lexweir.net.gateway_zcode_gemini_web_e2e
       COMMAND lexweir_gateway_e2e_test
+    )
+
+    add_executable(lexweir_spsc_bridge_zero_heap_test
+      spsc_bridge_zero_heap_test.cpp
+    )
+    target_include_directories(lexweir_spsc_bridge_zero_heap_test PRIVATE
+      "${CMAKE_SOURCE_DIR}/src"
+      "${CMAKE_SOURCE_DIR}/tests/guards"
+    )
+    target_link_libraries(lexweir_spsc_bridge_zero_heap_test PRIVATE
+      lexweir_gateway_server
+      simdjson::simdjson
+      Threads::Threads
+      lexweir_build_flags
+    )
+
+    add_test(
+      NAME lexweir.net.spsc_bridge_zero_heap
+      COMMAND lexweir_spsc_bridge_zero_heap_test
     )
   endif()
 else()

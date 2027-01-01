@@ -1586,10 +1586,19 @@ TEST(ControlPlaneRocksDbAndIpc,
   simdjson::dom::element doc;
   std::string resp;
 
-  // 1. status_query exposes MVP 1.1 capability negotiation bitmask & P99 overhead field.
-  ASSERT_TRUE(client.send_json("{\"op\":\"status_query\"}", resp, err)) << err;
+  // 1. status_query exposes MVP 1.2 bridge capability bitmask (superset of MVP 1.1)
+  //    plus negotiated_capabilities_mask when client advertises its mask.
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"status_query\",\"client_capabilities_mask\":" +
+          std::to_string(lexweir::policy::kAllMvp11CapabilitiesMask) + "}",
+      resp,
+      err)) << err;
   ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
-  EXPECT_EQ(doc["supported_capabilities_mask"].get_uint64().value(),
+  const std::uint64_t srv_caps = doc["supported_capabilities_mask"].get_uint64().value();
+  EXPECT_EQ(srv_caps, lexweir::policy::kMvp12BridgeCapabilitiesMask);
+  EXPECT_EQ(srv_caps & lexweir::policy::kAllMvp11CapabilitiesMask,
+            lexweir::policy::kAllMvp11CapabilitiesMask);
+  EXPECT_EQ(doc["negotiated_capabilities_mask"].get_uint64().value(),
             lexweir::policy::kAllMvp11CapabilitiesMask);
   EXPECT_EQ(doc["gateway_overhead_p99_us"].get_uint64().value(), 0u);
   EXPECT_EQ(doc["dropped_trace_count"].get_uint64().value(), 0u);
@@ -2428,6 +2437,549 @@ TEST(ControlPlaneRocksDbAndIpc, AuditWriterIndexesCfAuditMetaConsistentlyAndVeri
   ASSERT_TRUE(reopened.get_audit_chain_entry(15, entry15_via_api, err)) << err;
   EXPECT_EQ(entry15_via_api, db_entries[14]);
   reopened.close();
+}
+
+TEST(ControlPlaneRocksDbAndIpc,
+     Mvp12CapabilityNegotiationGracefullyDegradesUnsupportedOps9To19) {
+  TempDirGuard tmp("mvp12_cap_neg");
+  const auto opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  const std::string yaml = sample_policy_yaml(4982, 4983);
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(yaml, 2);
+  ASSERT_TRUE(parsed.ok);
+  lexweir::policy::RcuGatewayPolicyManager policy_mgr(parsed.policy);
+
+  lexweir::cli::ControlPlaneIpcServer ipc(store, policy_mgr);
+  lexweir::cli::ControlPlaneEndpointConfig ep;
+  ep.endpoint_path = (tmp.path / "ctl.sock").string();
+  ASSERT_TRUE(ipc.start(ep, err)) << err;
+
+  lexweir::cli::ControlPlaneIpcClient client(ipc.endpoint_path(), ipc.session_token());
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  std::string resp;
+
+  // 1. Default MVP 1.2 bridge server returns kUnsupportedCapability cleanly for Op 10..19.
+  const std::vector<lexweir::policy::ControlPlaneOp> deferred_ops = {
+      lexweir::policy::ControlPlaneOp::kRunSandboxXRay,
+      lexweir::policy::ControlPlaneOp::kQueryAuditChain,
+      lexweir::policy::ControlPlaneOp::kVerifyAuditChain,
+      lexweir::policy::ControlPlaneOp::kExportComplianceBundle,
+      lexweir::policy::ControlPlaneOp::kSimulatePolicyBlastRadius,
+      lexweir::policy::ControlPlaneOp::kQueryFleetDriftStatus,
+      lexweir::policy::ControlPlaneOp::kSendReconcileInvite,
+      lexweir::policy::ControlPlaneOp::kRespondReconcileInvite,
+      lexweir::policy::ControlPlaneOp::kExportSanitizedReproBundle,
+      lexweir::policy::ControlPlaneOp::kReplaySanitizedReproBundle,
+  };
+  for (const auto op : deferred_ops) {
+    const std::string op_name(lexweir::policy::control_plane_op_label(op));
+    ASSERT_TRUE(client.send_json("{\"op\":\"" + op_name + "\"}", resp, err)) << err;
+    ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+    EXPECT_FALSE(doc["ok"].get_bool().value());
+    EXPECT_EQ(doc["error_code"].get_string().value(), "unsupported_capability") << resp;
+    EXPECT_EQ(doc["op"].get_string().value(), op_name);
+    EXPECT_EQ(doc["supported_capabilities_mask"].get_uint64().value(),
+              lexweir::policy::kMvp12BridgeCapabilitiesMask);
+    EXPECT_EQ(doc["required_capability_bit"].get_uint64().value(),
+              lexweir::policy::required_capability_for_op(op));
+  }
+
+  // 2. Simulate legacy MVP 1.1 server: Op 9 degrades cleanly to kUnsupportedCapability
+  //    while MVP 1.1 Op 7 (query_traffic_list) continues functioning normally.
+  ipc.set_supported_capabilities_mask_for_test(
+      lexweir::policy::kAllMvp11CapabilitiesMask);
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"query_traffic_xray_detail\",\"seq\":1}", resp, err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_FALSE(doc["ok"].get_bool().value());
+  EXPECT_EQ(doc["error_code"].get_string().value(), "unsupported_capability");
+
+  ASSERT_TRUE(client.send_json("{\"op\":\"query_traffic_list\"}", resp, err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  EXPECT_TRUE(doc["ok"].get_bool().value());
+
+  ipc.stop();
+}
+
+TEST(ControlPlaneRocksDbAndIpc,
+     Mvp12ZeroPlaintextGuardReturnsPlaintextLeakBlockedOnMaskedPreviewAndRawBodies) {
+  TempDirGuard tmp("mvp12_zero_pt");
+  const auto opts = make_test_store_options(tmp.path);
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  // 1. Poisoning VaultSlotSummary::masked_preview with Canary API Key or PEM ->
+  //    MUST fail closed with ControlPlaneErrorCode::kPlaintextLeakBlocked (12).
+  {
+    lexweir::policy::TrafficTraceSummary poisoned{};
+    poisoned.seq = 1;
+    poisoned.timestamp_unix_ms = 1767310001000LL;
+    poisoned.agent = lexweir::policy::AgentId::kZCode;
+    poisoned.upstream_id = "corp_zdr";
+    lexweir::policy::VaultSlotSummary bad_slot{};
+    bad_slot.slot_id = "__LEXW_SEC_0001_";
+    bad_slot.detector_kind = lexweir::policy::VaultDetectorKind::kProviderApiKey;
+    bad_slot.masked_preview = "sk-live-CANARYLEAKMASK99887766";
+    bad_slot.original_byte_len = 30;
+    bad_slot.occurrences = 1;
+    poisoned.vault_slots.push_back(bad_slot);
+
+    std::string reason;
+    EXPECT_EQ(lexweir::cli::validate_vault_slot_summary(bad_slot, reason),
+              lexweir::policy::ControlPlaneErrorCode::kPlaintextLeakBlocked);
+    EXPECT_EQ(store.write_traffic_trace_checked(poisoned, reason),
+              lexweir::policy::ControlPlaneErrorCode::kPlaintextLeakBlocked)
+        << reason;
+    EXPECT_TRUE(reason.find("plaintext_leak_blocked") != std::string::npos) << reason;
+  }
+
+  {
+    lexweir::policy::TrafficTraceSummary poisoned_pem{};
+    poisoned_pem.seq = 2;
+    poisoned_pem.timestamp_unix_ms = 1767310002000LL;
+    poisoned_pem.agent = lexweir::policy::AgentId::kClaudeCode;
+    lexweir::policy::VaultSlotSummary bad_pem_slot{};
+    bad_pem_slot.slot_id = "__LEXW_SEC_0002_";
+    bad_pem_slot.detector_kind = lexweir::policy::VaultDetectorKind::kPemPrivateKey;
+    bad_pem_slot.masked_preview = "-----BEGIN RSA PRIVATE KEY-----";
+    bad_pem_slot.original_byte_len = 64;
+    bad_pem_slot.occurrences = 1;
+    poisoned_pem.vault_slots.push_back(bad_pem_slot);
+
+    std::string reason;
+    EXPECT_EQ(store.write_traffic_trace_checked(poisoned_pem, reason),
+              lexweir::policy::ControlPlaneErrorCode::kPlaintextLeakBlocked)
+        << reason;
+  }
+
+  // Short secret (<=8B) exposing tail characters in masked_preview MUST be rejected.
+  {
+    lexweir::policy::TrafficTraceSummary short_leak{};
+    short_leak.seq = 3;
+    short_leak.timestamp_unix_ms = 1767310003000LL;
+    short_leak.agent = lexweir::policy::AgentId::kZCode;
+    lexweir::policy::VaultSlotSummary bad_short{};
+    bad_short.slot_id = "__LEXW_SEC_0003_";
+    bad_short.masked_preview = "****5678";
+    bad_short.original_byte_len = 8;
+    bad_short.occurrences = 1;
+    short_leak.vault_slots.push_back(bad_short);
+
+    std::string reason;
+    EXPECT_EQ(store.write_traffic_trace_checked(short_leak, reason),
+              lexweir::policy::ControlPlaneErrorCode::kPlaintextLeakBlocked)
+        << reason;
+  }
+
+  // 2. Direct cf_traffic_redacted & cf_audit_meta writes with Canary keys, PEM,
+  //    JWT, ConnURI password, invalid masked_preview, forbidden plaintext key, or
+  //    oversized single raw body (>1024B) MUST return kPlaintextLeakBlocked.
+  const std::string oversized_val(1200, 'A');
+  const std::vector<std::string> hostile_records = {
+      "{\"masked_preview\":\"sk-live-CANARYDIRECT1234567890\"}",
+      "{\"masked_preview\":\"-----BEGIN OPENSSH PRIVATE KEY-----\"}",
+      "{\"masked_preview\":\"****\\n12\"}",
+      "{\"note\":\"ghp_CANARYGITHUBTOKEN1234567890\"}",
+      "{\"note\":\"AKIAIOSFODNN7EXAMPLE\"}",
+      "{\"note\":\"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.CANARYSIG123456\"}",
+      "{\"note\":\"postgres://admin:CANARYDBPASS99@10.0.0.5:5432/prod\"}",
+      "{\"plaintext\":\"should_never_be_allowed\"}",
+      "{\"note\":\"" + oversized_val + "\"}",
+      "{\"note\":\"line1\\nline2\\nline3\\nline4\"}",
+  };
+  for (std::size_t i = 0; i < hostile_records.size(); ++i) {
+    std::string reason;
+    EXPECT_EQ(store.put_redacted_traffic_summary_checked(
+                  "hostile:" + std::to_string(i), hostile_records[i], reason),
+              lexweir::policy::ControlPlaneErrorCode::kPlaintextLeakBlocked)
+        << "Expected kPlaintextLeakBlocked on cf_traffic_redacted payload #" << i;
+    EXPECT_EQ(store.put_audit_meta_entry_checked(
+                  "hostile_audit:" + std::to_string(i), hostile_records[i], reason),
+              lexweir::policy::ControlPlaneErrorCode::kPlaintextLeakBlocked)
+        << "Expected kPlaintextLeakBlocked on cf_audit_meta payload #" << i;
+  }
+
+  // 3. Valid redacted trace with strict VaultSlotSummary MUST succeed and survive disk scan.
+  {
+    lexweir::policy::TrafficTraceSummary clean{};
+    clean.seq = 10;
+    clean.timestamp_unix_ms = 1767310010000LL;
+    clean.policy_rev = 2;
+    clean.agent = lexweir::policy::AgentId::kZCode;
+    clean.upstream_id = "corp_zdr";
+    clean.trust_tier = lexweir::policy::UpstreamTrustTier::kEnterpriseZdr;
+    clean.http_status = 200;
+    clean.vault_slots.push_back(lexweir::policy::VaultSlotSummary{
+        "__LEXW_SEC_0001_",
+        lexweir::policy::VaultDetectorKind::kProviderApiKey,
+        lexweir::policy::VaultCharsetClass::kMixed,
+        4.31,
+        "****7766",
+        38,
+        2,
+    });
+    clean.vault_slots.push_back(lexweir::policy::VaultSlotSummary{
+        "__LEXW_SEC_0002_",
+        lexweir::policy::VaultDetectorKind::kGenericAssignment,
+        lexweir::policy::VaultCharsetClass::kHex,
+        3.12,
+        "****",
+        8,
+        1,
+    });
+    clean.wipe_receipt.wiped = true;
+    clean.wipe_receipt.slots_wiped = 2;
+    clean.wipe_receipt.plaintext_bytes_wiped = 46;
+    clean.wipe_receipt.arena_inline_bytes_wiped = 16384;
+    std::string ok_err;
+    EXPECT_EQ(store.write_traffic_trace_checked(clean, ok_err),
+              lexweir::policy::ControlPlaneErrorCode::kOk)
+        << ok_err;
+  }
+
+  store.close();
+  for (const auto& entry : fs::recursive_directory_iterator(opts.db_dir)) {
+    if (!entry.is_regular_file()) {
+      continue;
+    }
+    const std::string raw = read_file_bytes(entry.path());
+    EXPECT_TRUE(raw.find("CANARYLEAKMASK99887766") == std::string::npos);
+    EXPECT_TRUE(raw.find("CANARYDIRECT1234567890") == std::string::npos);
+    EXPECT_TRUE(raw.find("CANARYGITHUBTOKEN") == std::string::npos);
+    EXPECT_TRUE(raw.find("CANARYDBPASS99") == std::string::npos);
+    EXPECT_TRUE(raw.find("BEGIN RSA PRIVATE KEY") == std::string::npos);
+    EXPECT_TRUE(raw.find("BEGIN OPENSSH PRIVATE KEY") == std::string::npos);
+  }
+}
+
+TEST(ControlPlaneRocksDbAndIpc,
+     L3SpscToL4SingleWriterPersistsMvp12XRaySummariesLosslesslyWithZeroPlaintext) {
+  TempDirGuard tmp("l3_spsc_l4");
+  const auto opts = make_test_store_options(tmp.path);
+
+  static constexpr std::string_view kApiCanary =
+      "sk-live-E2ECANARY998877665544332211";
+  static constexpr std::string_view kDbPassCanary =
+      "DbCanaryPass887766554433";
+
+  // Loopback upstream stub verifying it NEVER receives plaintext secrets and echoing
+  // placeholders back over OpenAI SSE across both delta.content and tool_calls channels.
+  class RedactionEchoStub {
+   public:
+    ~RedactionEchoStub() { stop(); }
+    bool start() {
+      lfd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+      if (lfd_ < 0) return false;
+      int one = 1;
+      (void)::setsockopt(lfd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(0);
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      if (::bind(lfd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+          ::listen(lfd_, 8) != 0) {
+        ::close(lfd_);
+        lfd_ = -1;
+        return false;
+      }
+      socklen_t len = sizeof(addr);
+      if (::getsockname(lfd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        ::close(lfd_);
+        lfd_ = -1;
+        return false;
+      }
+      port_ = ntohs(addr.sin_port);
+      th_ = std::thread([this]() {
+        while (!stop_.load()) {
+          struct pollfd pfd {};
+          pfd.fd = lfd_;
+          pfd.events = POLLIN;
+          if (::poll(&pfd, 1, 30) <= 0) continue;
+          const int cfd = ::accept(lfd_, nullptr, nullptr);
+          if (cfd < 0) continue;
+          std::string raw_req;
+          char buf[4096]{};
+          for (;;) {
+            struct pollfd rpfd {};
+            rpfd.fd = cfd;
+            rpfd.events = POLLIN;
+            if (::poll(&rpfd, 1, 80) <= 0) break;
+            const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            raw_req.append(buf, static_cast<std::size_t>(n));
+            const std::size_t hdr_end = raw_req.find("\r\n\r\n");
+            if (hdr_end != std::string::npos) {
+              const std::size_t cl_pos = raw_req.find("Content-Length:");
+              if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                const std::size_t cl = static_cast<std::size_t>(
+                    std::strtoull(raw_req.c_str() + cl_pos + 15, nullptr, 10));
+                if (raw_req.size() >= hdr_end + 4 + cl) {
+                  break;
+                }
+              }
+            }
+          }
+          {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_request_ = raw_req;
+          }
+          const std::string sse =
+              "data: {\"id\":\"cmpl_spsc\",\"object\":\"chat.completion.chunk\",\"model\":\"corp-gpt\","
+              "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Restored __LEXW_SEC_0001_ and __LEXW_SEC_0002_\"},\"finish_reason\":null}]}\n\n"
+              "data: {\"id\":\"cmpl_spsc\",\"object\":\"chat.completion.chunk\",\"model\":\"corp-gpt\","
+              "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"k\\\":\\\"__LEXW_SEC_0001_\\\"}\"}}]},\"finish_reason\":null}]}\n\n"
+              "data: [DONE]\n\n";
+          std::ostringstream resp;
+          resp << "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+               << "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+               << std::hex << sse.size() << "\r\n"
+               << sse << "\r\n0\r\n\r\n";
+          const std::string out = resp.str();
+          (void)::send(cfd, out.data(), out.size(), 0);
+          (void)::close(cfd);
+        }
+      });
+      return true;
+    }
+    void stop() {
+      stop_.store(true);
+      if (lfd_ >= 0) (void)::shutdown(lfd_, SHUT_RDWR);
+      if (th_.joinable()) th_.join();
+      if (lfd_ >= 0) {
+        ::close(lfd_);
+        lfd_ = -1;
+      }
+    }
+    std::uint16_t port() const noexcept { return port_; }
+    std::string last_request() const {
+      std::lock_guard<std::mutex> lk(mu_);
+      return last_request_;
+    }
+
+   private:
+    int lfd_{-1};
+    std::uint16_t port_{0};
+    std::atomic<bool> stop_{false};
+    std::thread th_;
+    mutable std::mutex mu_;
+    std::string last_request_;
+  };
+
+  RedactionEchoStub upstream_stub;
+  ASSERT_TRUE(upstream_stub.start());
+
+  std::ostringstream pol_ss;
+  pol_ss << "listen:\n  host: 127.0.0.1\n  port: 3425\n  workers: 2\n"
+         << "no_cross_tier_failover: true\n"
+         << "upstreams:\n"
+         << "  - id: paid_openai\n    host: 127.0.0.1\n    port: " << upstream_stub.port() << "\n"
+         << "    tls: false\n    base_path_prefix: /v1\n    protocol: openai_chat\n"
+         << "    tool_mode: native\n    trust_tier: personal_paid\n    auth_mode: passthrough\n"
+         << "routes:\n"
+         << "  - agent: zcode\n    default_upstream: paid_openai\n";
+
+  lexweir::cli::ControlPlaneStore store;
+  std::string err;
+  ASSERT_TRUE(store.open(opts, err)) << err;
+
+  const auto parsed = lexweir::policy::parse_gateway_policy_yaml(pol_ss.str(), 5);
+  ASSERT_TRUE(parsed.ok) << parsed.error_message;
+  lexweir::policy::RcuGatewayPolicyManager policy_mgr(parsed.policy);
+
+  lexweir::net::GatewayServer gateway(policy_mgr);
+  gateway.set_redaction_bridge_config(
+      lexweir::net::RedactionBridgeConfig{.enable_secret_vault = true,
+                                          .enable_log_compactor = true,
+                                          .enable_ast_folding = false});
+  ASSERT_TRUE(gateway.start_tcp_listener("127.0.0.1", 0, 2));
+  EXPECT_EQ(gateway.spsc_worker_ring_count(), 2u);
+
+  lexweir::cli::ControlPlaneIpcServer ipc(store, policy_mgr, &gateway);
+  lexweir::cli::ControlPlaneEndpointConfig ep;
+  ep.endpoint_path = (tmp.path / "ctl.sock").string();
+  ASSERT_TRUE(ipc.start(ep, err)) << err;
+
+  // Send live HTTP request carrying >4KB log + API key + Postgres URI password.
+  std::string big_log = "[INFO] Build start\n";
+  for (int i = 0; i < 120; ++i) {
+    big_log.append("[INFO] Compiling module_");
+    big_log.append(std::to_string(i));
+    big_log.append(" with standard c++20 flags -O2 -Wall -Wextra\n");
+  }
+  big_log.append("error: link failed\nKEY=");
+  big_log.append(kApiCanary);
+  big_log.append(" URI=postgres://svc:");
+  big_log.append(kDbPassCanary);
+  big_log.append("@10.0.0.8:5432/db\n");
+
+  std::string escaped;
+  escaped.reserve(big_log.size() + 256);
+  for (char ch : big_log) {
+    if (ch == '\n') {
+      escaped.append("\\n");
+    } else if (ch == '"') {
+      escaped.append("\\\"");
+    } else {
+      escaped.push_back(ch);
+    }
+  }
+  const std::string body =
+      std::string(R"({"model":"corp-gpt","stream":true,"messages":[{"role":"user","content":")") +
+      escaped + R"("}]})";
+  const std::string raw_req =
+      "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+      "Host: 127.0.0.1:" + std::to_string(gateway.bound_port()) + "\r\n"
+      "Content-Type: application/json\r\nConnection: close\r\n"
+      "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_TRUE(fd >= 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(gateway.bound_port());
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  (void)::send(fd, raw_req.data(), raw_req.size(), 0);
+  std::string client_resp;
+  char rbuf[4096]{};
+  for (;;) {
+    const ssize_t n = ::recv(fd, rbuf, sizeof(rbuf), 0);
+    if (n <= 0) break;
+    client_resp.append(rbuf, static_cast<std::size_t>(n));
+  }
+  ::close(fd);
+
+  EXPECT_TRUE(client_resp.find("200 OK") != std::string::npos);
+  EXPECT_TRUE(client_resp.find(kApiCanary) != std::string::npos) << client_resp;
+  EXPECT_TRUE(client_resp.find(kDbPassCanary) != std::string::npos) << client_resp;
+
+  // Upstream MUST NOT have seen either plaintext canary!
+  const std::string up_req = upstream_stub.last_request();
+  EXPECT_TRUE(up_req.find(kApiCanary) == std::string::npos);
+  EXPECT_TRUE(up_req.find(kDbPassCanary) == std::string::npos);
+  EXPECT_TRUE(up_req.find("__LEXW_SEC_0001_") != std::string::npos);
+
+  // Also inject a 4-channel summary directly via wait-free SPSC path to verify all 4
+  // HoldBackRestorerStats counters round-trip losslessly into cf_traffic_redacted.
+  {
+    lexweir::net::RedactedTraceEvent spsc_ev{};
+    spsc_ev.policy_rev = 5;
+    spsc_ev.agent = lexweir::policy::AgentId::kClaudeCode;
+    spsc_ev.http_status = 200;
+    std::memcpy(spsc_ev.upstream_id.data(), "paid_openai", 11);
+    lexweir::pipeline::SecretSlotSummary s0{};
+    std::memcpy(s0.slot_id.data(), "__LEXW_SEC_0001_", 16);
+    s0.detector_kind = lexweir::pipeline::SecretDetectorKind::kProviderApiKey;
+    s0.charset_class = lexweir::pipeline::CharsetClass::kMixed;
+    s0.shannon_entropy = 4.55;
+    std::memcpy(s0.masked_preview.data(), "****2211", 8);
+    s0.masked_preview_len = 8;
+    s0.original_byte_len = 35;
+    s0.occurrences = 4;
+    const std::array<lexweir::pipeline::SecretSlotSummary, 1> slots = {s0};
+    lexweir::pipeline::RestorerChannelTelemetry tel{};
+    tel.total_restored = 10;
+    tel.per_channel_restored = {1, 2, 3, 4};
+    tel.unknown_placeholders_passthrough = 1;
+    tel.holdback_flushes = 3;
+    tel.max_hold_bytes_observed = 15;
+    lexweir::pipeline::SecretWipeReceipt wr{};
+    wr.wiped = true;
+    wr.slots_wiped = 1;
+    wr.plaintext_bytes_wiped = 35;
+    wr.arena_inline_bytes_wiped = lexweir::core::SessionArena::kInlineBytes;
+    wr.spillover_blocks_wiped = 0;
+    lexweir::pipeline::ContextSlimmingReport sr{};
+    sr.tokens_before_estimate = 2000;
+    sr.tokens_after_estimate = 1100;
+    sr.tokens_saved_log_compactor = 700;
+    sr.tokens_saved_ast_folding = 200;
+    sr.log_lines_compacted = 88;
+    sr.ast_functions_folded = 3;
+    sr.log_compactor_applied = true;
+    sr.ast_folding_applied = true;
+    lexweir::net::populate_trace_redaction_summary_zero_heap(
+        spsc_ev, slots, tel, wr, sr, 1767320000000LL);
+    ASSERT_TRUE(gateway.emit_spsc_trace_event(spsc_ev));
+  }
+
+  // Query via Op 9 (query_traffic_xray_detail) over UDS (auto-flushes SPSC -> L4 single writer).
+  lexweir::cli::ControlPlaneIpcClient client(ipc.endpoint_path(), ipc.session_token());
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  std::string resp;
+
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"query_traffic_xray_detail\",\"seq\":1}", resp, err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  ASSERT_TRUE(doc["ok"].get_bool().value()) << resp;
+  EXPECT_EQ(doc["summary"]["seq"].get_uint64().value(), 1u);
+  EXPECT_EQ(doc["summary"]["vault_slots"].get_array().value().size(), 2u);
+  EXPECT_EQ(doc["summary"]["restorer_stats"]["total_restored"].get_uint64().value(), 3u);
+  EXPECT_EQ(
+      doc["summary"]["restorer_stats"]["openai_delta_content_restored"].get_uint64().value(),
+      2u);
+  EXPECT_EQ(
+      doc["summary"]["restorer_stats"]["openai_function_arguments_restored"].get_uint64().value(),
+      1u);
+  EXPECT_TRUE(doc["summary"]["wipe_receipt"]["wiped"].get_bool().value());
+  EXPECT_EQ(doc["summary"]["wipe_receipt"]["slots_wiped"].get_uint64().value(), 2u);
+  EXPECT_EQ(doc["summary"]["wipe_receipt"]["arena_inline_bytes_wiped"].get_uint64().value(),
+            lexweir::core::SessionArena::kInlineBytes);
+  EXPECT_TRUE(doc["summary"]["slimming_summary"]["log_compactor_applied"].get_bool().value());
+  EXPECT_TRUE(
+      doc["summary"]["slimming_summary"]["tokens_saved_log_compactor"].get_uint64().value() > 0u);
+  // Zero plaintext canary in Op 9 IPC response!
+  EXPECT_TRUE(resp.find(kApiCanary) == std::string::npos);
+  EXPECT_TRUE(resp.find(kDbPassCanary) == std::string::npos);
+
+  ASSERT_TRUE(client.send_json(
+      "{\"op\":\"query_traffic_xray_detail\",\"seq\":2}", resp, err)) << err;
+  ASSERT_EQ(parser.parse(resp).get(doc), simdjson::SUCCESS) << resp;
+  ASSERT_TRUE(doc["ok"].get_bool().value()) << resp;
+  EXPECT_EQ(doc["summary"]["vault_slots"].get_array().value().at(0)["masked_preview"]
+                .get_string()
+                .value(),
+            "****2211");
+  EXPECT_EQ(
+      doc["summary"]["restorer_stats"]["anthropic_text_delta_restored"].get_uint64().value(),
+      1u);
+  EXPECT_EQ(doc["summary"]["restorer_stats"]["anthropic_input_json_delta_restored"]
+                .get_uint64()
+                .value(),
+            2u);
+  EXPECT_EQ(
+      doc["summary"]["restorer_stats"]["openai_delta_content_restored"].get_uint64().value(),
+      3u);
+  EXPECT_EQ(
+      doc["summary"]["restorer_stats"]["openai_function_arguments_restored"].get_uint64().value(),
+      4u);
+  EXPECT_EQ(doc["summary"]["slimming_summary"]["tokens_saved_ast_folding"].get_uint64().value(),
+            200u);
+  EXPECT_EQ(doc["summary"]["slimming_summary"]["ast_functions_folded"].get_uint64().value(), 3u);
+  EXPECT_EQ(ipc.blocked_plaintext_write_count(), 0u);
+
+  ipc.stop();
+  gateway.stop();
+  upstream_stub.stop();
+  store.close();
+
+  // Scan ALL RocksDB files on disk -> ZERO plaintext secret canaries!
+  for (const auto& entry : fs::recursive_directory_iterator(opts.db_dir)) {
+    if (!entry.is_regular_file()) continue;
+    const std::string raw = read_file_bytes(entry.path());
+    EXPECT_TRUE(raw.find(kApiCanary) == std::string::npos)
+        << "Leaked API key canary in RocksDB file: " << entry.path().string();
+    EXPECT_TRUE(raw.find(kDbPassCanary) == std::string::npos)
+        << "Leaked DB password canary in RocksDB file: " << entry.path().string();
+  }
 }
 
 int main(int argc, char** argv) {

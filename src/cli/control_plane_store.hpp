@@ -124,12 +124,22 @@ struct AgentHostingBackupRecord {
 // Resolves default ~/.lexweir data directory.
 [[nodiscard]] std::string resolve_lexweir_data_dir();
 
-// Zero-plaintext defense-in-depth guard enforced before any cf_traffic_redacted /
+// Zero-plaintext defense-in-depth guards enforced before any cf_traffic_redacted /
 // cf_audit_meta write. Rejects PEM private keys, plaintext API keys/tokens
-// (sk-, sk-ant-, ghp_, AKIA, AIza, Bearer, cookies), forbidden raw-body keys,
-// and raw source code snippets.
+// (sk-, sk-ant-, ghp_, AKIA, AIza, Slack/GitLab, JWT, ConnURI, Bearer, cookies),
+// invalid masked_preview values, forbidden raw-body/plaintext JSON keys, oversized
+// raw bodies (>16 KiB record or >1024 B single string value), and raw source code.
+[[nodiscard]] policy::ControlPlaneErrorCode validate_redacted_traffic_payload_code(
+    std::string_view payload,
+    std::string& reason_out);
 [[nodiscard]] bool validate_redacted_traffic_payload(std::string_view payload,
                                                      std::string& reason_out);
+[[nodiscard]] policy::ControlPlaneErrorCode validate_vault_slot_summary(
+    const policy::VaultSlotSummary& slot,
+    std::string& reason_out);
+[[nodiscard]] policy::ControlPlaneErrorCode validate_traffic_trace_summary(
+    const policy::TrafficTraceSummary& summary,
+    std::string& reason_out);
 
 // Formats reverse-chronological RocksDB key `<reverse_ts_unix_ms>:<reverse_seq_u64>`
 // (20-digit zero-padded) so SeekToFirst() yields newest entries first.
@@ -215,6 +225,10 @@ class ControlPlaneStore {
                                          std::string& error_out);
 
   // Tamper-evident audit metadata index in cf_audit_meta (`chain:<20-digit-seq>`)
+  [[nodiscard]] policy::ControlPlaneErrorCode put_audit_meta_entry_checked(
+      std::string_view key,
+      std::string_view json_meta,
+      std::string& error_out);
   [[nodiscard]] bool put_audit_meta_entry(std::string_view key,
                                           std::string_view json_meta,
                                           std::string& error_out);
@@ -235,6 +249,10 @@ class ControlPlaneStore {
                                                  bool& found_out,
                                                  std::string& error_out) const;
 
+  [[nodiscard]] policy::ControlPlaneErrorCode put_redacted_traffic_summary_checked(
+      std::string_view key,
+      std::string_view redacted_summary,
+      std::string& error_out);
   [[nodiscard]] bool put_redacted_traffic_summary(std::string_view key,
                                                   std::string_view redacted_summary,
                                                   std::string& error_out);
@@ -242,18 +260,28 @@ class ControlPlaneStore {
                                                   std::string& value_out,
                                                   std::string& error_out) const;
 
-  // MVP 1.1 structured redacted traffic & audit-meta write/query pipeline:
-  // - write_traffic_trace: enforces validate_redacted_traffic_payload fail_closed,
+  // MVP 1.1 / 1.2 structured redacted traffic & audit-meta write/query pipeline:
+  // - write_traffic_trace_checked / write_traffic_trace: enforces zero-plaintext guard
+  //   (returning kPlaintextLeakBlocked fail_closed on any canary secret / PEM / raw body),
   //   writes <reverse_ts_unix_ms>:<reverse_seq_u64> to cf_traffic_redacted (64 MiB FIFO)
   //   and companion metadata-only JSON to cf_audit_meta in one WriteBatch.
   // - query_traffic_list: supports agent, status category, hide_synthetic & after_seq cursor.
+  // - query_traffic_xray_detail: lossless lookup of one trace's MVP 1.2 redaction/restoration/
+  //   wipe/slimming summary by seq (Op 9).
   // - query_cost_and_quota_metrics: aggregates 24h/7d/30d x tier|agent|upstream metrics
   //   with conserved 100.00% (10000 bps) ratios and 429 same-tier failover success rate.
+  [[nodiscard]] policy::ControlPlaneErrorCode write_traffic_trace_checked(
+      const policy::TrafficTraceSummary& summary,
+      std::string& error_out);
   [[nodiscard]] bool write_traffic_trace(const policy::TrafficTraceSummary& summary,
                                          std::string& error_out);
   [[nodiscard]] bool query_traffic_list(
       const policy::TrafficListQueryRequest& req,
       policy::TrafficListQueryResponse& resp_out,
+      std::string& error_out) const;
+  [[nodiscard]] bool query_traffic_xray_detail(
+      std::uint64_t seq,
+      policy::TrafficXRayDetailResponse& resp_out,
       std::string& error_out) const;
   [[nodiscard]] bool query_cost_and_quota_metrics(
       const policy::CostAndQuotaMetricsRequest& req,

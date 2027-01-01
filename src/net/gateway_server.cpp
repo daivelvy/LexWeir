@@ -1,5 +1,6 @@
 #include "net/gateway_server.hpp"
 
+#include "pipeline/json_inspector.hpp"
 #include "pipeline/protocol_bridge.hpp"
 #include "pipeline/tool_prompt_shim.hpp"
 
@@ -27,6 +28,49 @@ namespace {
 
 static_assert(std::is_trivially_copyable_v<RedactedTraceEvent>,
               "RedactedTraceEvent must remain fixed-size and trivially copyable");
+
+// Compile-time enum parity between L1A (src/pipeline) and L1B (src/policy) DTOs.
+static_assert(static_cast<std::uint8_t>(pipeline::SecretDetectorKind::kProviderApiKey) ==
+              static_cast<std::uint8_t>(policy::VaultDetectorKind::kProviderApiKey));
+static_assert(static_cast<std::uint8_t>(pipeline::SecretDetectorKind::kJwtToken) ==
+              static_cast<std::uint8_t>(policy::VaultDetectorKind::kJwtToken));
+static_assert(static_cast<std::uint8_t>(pipeline::SecretDetectorKind::kPemPrivateKey) ==
+              static_cast<std::uint8_t>(policy::VaultDetectorKind::kPemPrivateKey));
+static_assert(
+    static_cast<std::uint8_t>(pipeline::SecretDetectorKind::kConnectionStringCredential) ==
+    static_cast<std::uint8_t>(policy::VaultDetectorKind::kConnectionStringCredential));
+static_assert(static_cast<std::uint8_t>(pipeline::SecretDetectorKind::kBearerToken) ==
+              static_cast<std::uint8_t>(policy::VaultDetectorKind::kBearerToken));
+static_assert(static_cast<std::uint8_t>(pipeline::SecretDetectorKind::kGenericAssignment) ==
+              static_cast<std::uint8_t>(policy::VaultDetectorKind::kGenericAssignment));
+static_assert(static_cast<std::uint8_t>(pipeline::SecretDetectorKind::kManualRegistration) ==
+              static_cast<std::uint8_t>(policy::VaultDetectorKind::kManualRegistration));
+
+static_assert(static_cast<std::uint8_t>(pipeline::CharsetClass::kHex) ==
+              static_cast<std::uint8_t>(policy::VaultCharsetClass::kHex));
+static_assert(static_cast<std::uint8_t>(pipeline::CharsetClass::kBase64) ==
+              static_cast<std::uint8_t>(policy::VaultCharsetClass::kBase64));
+static_assert(static_cast<std::uint8_t>(pipeline::CharsetClass::kMixed) ==
+              static_cast<std::uint8_t>(policy::VaultCharsetClass::kMixed));
+
+static_assert(static_cast<std::uint8_t>(pipeline::SlimmingFallbackReason::kNone) ==
+              static_cast<std::uint8_t>(policy::SlimmingFallbackCode::kNone));
+static_assert(static_cast<std::uint8_t>(pipeline::SlimmingFallbackReason::kParseError) ==
+              static_cast<std::uint8_t>(policy::SlimmingFallbackCode::kParseError));
+static_assert(static_cast<std::uint8_t>(pipeline::SlimmingFallbackReason::kTimeout) ==
+              static_cast<std::uint8_t>(policy::SlimmingFallbackCode::kTimeout));
+static_assert(
+    static_cast<std::uint8_t>(pipeline::SlimmingFallbackReason::kBudgetExceeded) ==
+    static_cast<std::uint8_t>(policy::SlimmingFallbackCode::kBudgetExceeded));
+static_assert(
+    static_cast<std::uint8_t>(pipeline::SlimmingFallbackReason::kOutputNotSmaller) ==
+    static_cast<std::uint8_t>(policy::SlimmingFallbackCode::kOutputNotSmaller));
+static_assert(static_cast<std::uint8_t>(pipeline::SlimmingFallbackReason::kDisabled) ==
+              static_cast<std::uint8_t>(policy::SlimmingFallbackCode::kDisabled));
+
+inline constexpr std::uint8_t kRedactionFlagSecretVault = 1u << 0;
+inline constexpr std::uint8_t kRedactionFlagLogCompactor = 1u << 1;
+inline constexpr std::uint8_t kRedactionFlagAstFolding = 1u << 2;
 
 [[nodiscard]] constexpr bool is_json_ws_ch(char c) noexcept {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n';
@@ -650,6 +694,147 @@ class ChainedBridgeAndShimHook final : public pipeline::PipelineHook {
   pipeline::PromptToolShimHook& shim_;
 };
 
+// Composite PipelineHook wrapping JsonInspector (ContextSlimmer + SecretVault) on
+// request ingress and HoldBackRestorer on response SSE egress around an inner hook.
+class RedactionAndSlimmingBridgeHook final : public pipeline::PipelineHook {
+ public:
+  RedactionAndSlimmingBridgeHook(pipeline::PipelineHook& inner_hook,
+                                 pipeline::SecretVault* vault,
+                                 const pipeline::ContextSlimmer* slimmer,
+                                 std::size_t max_json_doc_bytes)
+      : inner_hook_(inner_hook),
+        vault_(vault),
+        slimmer_(slimmer),
+        max_json_doc_bytes_(max_json_doc_bytes) {}
+
+  [[nodiscard]] pipeline::TransformResult on_request_body(
+      std::span<const std::byte> request_body,
+      core::SessionArena& session_arena,
+      core::ChunkArena& chunk_arena) noexcept override {
+    std::span<const std::byte> current = request_body;
+    bool redaction_modified = false;
+    if (vault_ != nullptr || slimmer_ != nullptr) {
+      const auto insp = pipeline::JsonInspector::inspect_and_transform(
+          request_body,
+          chunk_arena,
+          vault_,
+          slimmer_,
+          {},
+          &pipeline_metrics_,
+          &slimming_report_);
+      if (insp.ok && insp.modified) {
+        current = insp.output_bytes;
+        redaction_modified = true;
+      }
+      if (vault_ != nullptr && vault_->slot_count() > 0 && !restorer_.has_value()) {
+        restorer_.emplace(*vault_, max_json_doc_bytes_);
+      }
+    }
+    const auto inner_res =
+        inner_hook_.on_request_body(current, session_arena, chunk_arena);
+    if (!inner_res.ok) {
+      return inner_res;
+    }
+    if (inner_res.modified) {
+      return inner_res;
+    }
+    if (redaction_modified) {
+      return pipeline::TransformResult{current, true, true, {}};
+    }
+    return inner_res;
+  }
+
+  [[nodiscard]] pipeline::TransformResult on_response_chunk(
+      std::span<const std::byte> upstream_chunk,
+      core::SessionArena& session_arena,
+      core::ChunkArena& chunk_arena) noexcept override {
+    const auto step1 =
+        inner_hook_.on_response_chunk(upstream_chunk, session_arena, chunk_arena);
+    if (!step1.ok || step1.output_bytes.empty()) {
+      return step1;
+    }
+    if (!restorer_.has_value()) {
+      return step1;
+    }
+    const auto step2 =
+        restorer_->on_response_chunk(step1.output_bytes, session_arena, chunk_arena);
+    if (!step2.ok) {
+      return step2;
+    }
+    return pipeline::TransformResult{
+        step2.output_bytes, step1.modified || step2.modified, true, {}};
+  }
+
+  [[nodiscard]] pipeline::TransformResult on_response_end(
+      core::SessionArena& session_arena,
+      core::ChunkArena& chunk_arena) noexcept override {
+    try {
+      const auto tail1 = inner_hook_.on_response_end(session_arena, chunk_arena);
+      if (!tail1.ok) {
+        return tail1;
+      }
+      if (!restorer_.has_value()) {
+        return tail1;
+      }
+      std::span<const std::byte> mid_bytes{};
+      if (!tail1.output_bytes.empty()) {
+        const auto mid = restorer_->on_response_chunk(
+            tail1.output_bytes, session_arena, chunk_arena);
+        if (!mid.ok) {
+          return mid;
+        }
+        if (!mid.output_bytes.empty()) {
+          auto* mid_copy = static_cast<std::byte*>(
+              chunk_arena.resource()->allocate(mid.output_bytes.size(), 8));
+          std::memcpy(mid_copy, mid.output_bytes.data(), mid.output_bytes.size());
+          mid_bytes = std::span<const std::byte>(mid_copy, mid.output_bytes.size());
+        }
+      }
+      const auto tail2 = restorer_->on_response_end(session_arena, chunk_arena);
+      if (!tail2.ok) {
+        return tail2;
+      }
+      if (mid_bytes.empty()) {
+        return tail2;
+      }
+      if (tail2.output_bytes.empty()) {
+        return pipeline::TransformResult{mid_bytes, true, true, {}};
+      }
+      const std::size_t total = mid_bytes.size() + tail2.output_bytes.size();
+      auto* combined =
+          static_cast<std::byte*>(chunk_arena.resource()->allocate(total, 8));
+      std::memcpy(combined, mid_bytes.data(), mid_bytes.size());
+      std::memcpy(combined + mid_bytes.size(),
+                  tail2.output_bytes.data(),
+                  tail2.output_bytes.size());
+      return pipeline::TransformResult{
+          std::span<const std::byte>(combined, total), true, true, {}};
+    } catch (const std::bad_alloc&) {
+      return pipeline::TransformResult{{}, false, false, "chunk_arena_bad_alloc"};
+    }
+  }
+
+  [[nodiscard]] const pipeline::ContextSlimmingReport& slimming_report() const noexcept {
+    return slimming_report_;
+  }
+
+  [[nodiscard]] pipeline::RestorerChannelTelemetry restorer_telemetry() const noexcept {
+    if (!restorer_.has_value()) {
+      return pipeline::RestorerChannelTelemetry{};
+    }
+    return restorer_->telemetry();
+  }
+
+ private:
+  pipeline::PipelineHook& inner_hook_;
+  pipeline::SecretVault* vault_{nullptr};
+  const pipeline::ContextSlimmer* slimmer_{nullptr};
+  std::size_t max_json_doc_bytes_{16 * 1024};
+  pipeline::PipelineMetrics pipeline_metrics_{};
+  pipeline::ContextSlimmingReport slimming_report_{};
+  std::optional<pipeline::HoldBackRestorer> restorer_;
+};
+
 [[nodiscard]] policy::AgentId preclassify_agent_from_target(
     std::string_view raw_target,
     std::span<const policy::IncomingHeaderView> headers) noexcept {
@@ -717,6 +902,91 @@ void write_http_json_response(int fd,
 
 }  // namespace
 
+void populate_trace_redaction_summary_zero_heap(
+    RedactedTraceEvent& ev,
+    std::span<const pipeline::SecretSlotSummary> vault_slots,
+    const pipeline::RestorerChannelTelemetry& restorer_telemetry,
+    const pipeline::SecretWipeReceipt& wipe_receipt,
+    const pipeline::ContextSlimmingReport& slimming_report,
+    std::int64_t wiped_at_unix_ms) noexcept {
+  const std::size_t total = vault_slots.size();
+  const std::size_t take = std::min(total, kMaxInlineVaultSlotsPerTrace);
+  ev.vault_slots_count = static_cast<std::uint32_t>(take);
+  ev.vault_slots_total = static_cast<std::uint32_t>(total);
+  ev.vault_slots_truncated = static_cast<std::uint32_t>(total - take);
+
+  for (std::size_t i = 0; i < take; ++i) {
+    const auto& src = vault_slots[i];
+    auto& dst = ev.vault_slots[i];
+    dst = FixedVaultSlotSummary{};
+
+    const std::string_view slot_id = src.slot_id_view();
+    const std::size_t sid_len = std::min(slot_id.size(), dst.slot_id.size());
+    if (sid_len > 0) {
+      std::memcpy(dst.slot_id.data(), slot_id.data(), sid_len);
+    }
+    dst.slot_id_len = static_cast<std::uint8_t>(sid_len);
+    dst.detector_kind = static_cast<policy::VaultDetectorKind>(
+        static_cast<std::uint8_t>(src.detector_kind));
+    dst.charset_class = static_cast<policy::VaultCharsetClass>(
+        static_cast<std::uint8_t>(src.charset_class));
+    dst.shannon_entropy = src.shannon_entropy;
+    dst.original_byte_len = static_cast<std::uint32_t>(src.original_byte_len);
+    dst.occurrences = src.occurrences;
+
+    // Defense-in-depth zero-plaintext clamp: enforce <=8B -> "****" and >8B -> "****XXXX".
+    const std::string_view raw_mask = src.masked_preview_view();
+    if (policy::is_valid_masked_preview(raw_mask, dst.original_byte_len)) {
+      const std::size_t mlen = std::min(raw_mask.size(), dst.masked_preview.size());
+      std::memcpy(dst.masked_preview.data(), raw_mask.data(), mlen);
+      dst.masked_preview_len = static_cast<std::uint8_t>(mlen);
+    } else {
+      std::memcpy(dst.masked_preview.data(), "****", 4);
+      dst.masked_preview_len = 4;
+    }
+  }
+
+  ev.restorer_stats.total_restored = restorer_telemetry.total_restored;
+  ev.restorer_stats.anthropic_text_delta_restored =
+      restorer_telemetry.per_channel_restored[static_cast<std::size_t>(
+          pipeline::RestoreChannel::kAnthropicTextDelta)];
+  ev.restorer_stats.anthropic_input_json_delta_restored =
+      restorer_telemetry.per_channel_restored[static_cast<std::size_t>(
+          pipeline::RestoreChannel::kAnthropicInputJsonDelta)];
+  ev.restorer_stats.openai_delta_content_restored =
+      restorer_telemetry.per_channel_restored[static_cast<std::size_t>(
+          pipeline::RestoreChannel::kOpenAiDeltaContent)];
+  ev.restorer_stats.openai_function_arguments_restored =
+      restorer_telemetry.per_channel_restored[static_cast<std::size_t>(
+          pipeline::RestoreChannel::kOpenAiFunctionArguments)];
+  ev.restorer_stats.unknown_placeholders_passthrough =
+      restorer_telemetry.unknown_placeholders_passthrough;
+  ev.restorer_stats.holdback_flushes = restorer_telemetry.holdback_flushes;
+  ev.restorer_stats.max_hold_bytes_observed = restorer_telemetry.max_hold_bytes_observed;
+
+  ev.wipe_receipt.wiped = wipe_receipt.wiped;
+  ev.wipe_receipt.slots_wiped = wipe_receipt.slots_wiped;
+  ev.wipe_receipt.plaintext_bytes_wiped = wipe_receipt.plaintext_bytes_wiped;
+  ev.wipe_receipt.arena_inline_bytes_wiped = wipe_receipt.arena_inline_bytes_wiped;
+  ev.wipe_receipt.spillover_blocks_wiped = wipe_receipt.spillover_blocks_wiped;
+  ev.wipe_receipt.wiped_at_unix_ms =
+      (wiped_at_unix_ms > 0) ? wiped_at_unix_ms
+                             : (wipe_receipt.wiped ? wall_now_unix_ms() : 0LL);
+
+  ev.slimming_summary.tokens_before_estimate = slimming_report.tokens_before_estimate;
+  ev.slimming_summary.tokens_after_estimate = slimming_report.tokens_after_estimate;
+  ev.slimming_summary.tokens_saved_log_compactor =
+      slimming_report.tokens_saved_log_compactor;
+  ev.slimming_summary.tokens_saved_ast_folding = slimming_report.tokens_saved_ast_folding;
+  ev.slimming_summary.log_lines_compacted = slimming_report.log_lines_compacted;
+  ev.slimming_summary.ast_functions_folded = slimming_report.ast_functions_folded;
+  ev.slimming_summary.log_compactor_applied = slimming_report.log_compactor_applied;
+  ev.slimming_summary.ast_folding_applied = slimming_report.ast_folding_applied;
+  ev.slimming_summary.failed_open = slimming_report.failed_open;
+  ev.slimming_summary.fallback_reason = static_cast<policy::SlimmingFallbackCode>(
+      static_cast<std::uint8_t>(slimming_report.fallback_reason));
+}
+
 GatewayServer::GatewayServer(policy::RcuGatewayPolicyManager& policy_mgr,
                              UpstreamPool::DialCallback custom_dialer,
                              int io_timeout_ms,
@@ -728,9 +998,39 @@ GatewayServer::GatewayServer(policy::RcuGatewayPolicyManager& policy_mgr,
       keepalive_idle_timeout_ms_(keepalive_idle_timeout_ms > 0
                                      ? keepalive_idle_timeout_ms
                                      : io_timeout_ms),
+      trace_queue_capacity_(trace_queue_capacity > 0 ? trace_queue_capacity : 1024),
+      primary_spsc_queue_(std::make_unique<core::SpscRingBuffer<RedactedTraceEvent>>(
+          trace_queue_capacity_)),
       trace_queue_(std::make_unique<core::LockFreeRingBuffer<RedactedTraceEvent>>(
-          trace_queue_capacity > 0 ? trace_queue_capacity : 1024)) {
+          trace_queue_capacity_)) {
   init_process_nonce_key(nonce_k0_, nonce_k1_);
+}
+
+void GatewayServer::set_redaction_bridge_config(RedactionBridgeConfig config) {
+  if (config.enable_secret_vault && secret_detector_engine_ == nullptr) {
+    secret_detector_engine_ = std::make_unique<pipeline::SecretDetectorEngine>();
+  }
+  std::uint8_t flags = 0u;
+  if (config.enable_secret_vault) {
+    flags |= kRedactionFlagSecretVault;
+  }
+  if (config.enable_log_compactor) {
+    flags |= kRedactionFlagLogCompactor;
+  }
+  if (config.enable_ast_folding) {
+    flags |= kRedactionFlagAstFolding;
+  }
+  redaction_bridge_flags_.store(flags, std::memory_order_release);
+}
+
+RedactionBridgeConfig GatewayServer::redaction_bridge_config() const noexcept {
+  const std::uint8_t flags =
+      redaction_bridge_flags_.load(std::memory_order_acquire);
+  RedactionBridgeConfig cfg{};
+  cfg.enable_secret_vault = (flags & kRedactionFlagSecretVault) != 0u;
+  cfg.enable_log_compactor = (flags & kRedactionFlagLogCompactor) != 0u;
+  cfg.enable_ast_folding = (flags & kRedactionFlagAstFolding) != 0u;
+  return cfg;
 }
 
 GatewayServer::~GatewayServer() { stop(); }
@@ -797,9 +1097,21 @@ bool GatewayServer::start_tcp_listener(std::string_view bind_host,
   running_.store(true, std::memory_order_release);
 
   const std::uint32_t n_workers = (worker_count == 0) ? 1 : worker_count;
+  worker_spsc_rings_ready_.store(false, std::memory_order_release);
+  worker_spsc_rings_.clear();
+  worker_spsc_rings_.reserve(n_workers);
+  for (std::uint32_t i = 0; i < n_workers; ++i) {
+    worker_spsc_rings_.push_back(
+        std::make_unique<core::SpscRingBuffer<RedactedTraceEvent>>(
+            trace_queue_capacity_));
+  }
+  worker_spsc_rings_ready_.store(true, std::memory_order_release);
+
   workers_.reserve(n_workers);
   for (std::uint32_t i = 0; i < n_workers; ++i) {
-    workers_.emplace_back(&GatewayServer::worker_accept_loop, this);
+    workers_.emplace_back(&GatewayServer::worker_accept_loop,
+                          this,
+                          static_cast<std::size_t>(i));
   }
   return true;
 }
@@ -910,7 +1222,7 @@ void GatewayServer::clear_upstream_cooldowns() noexcept {
   }
 }
 
-void GatewayServer::worker_accept_loop() noexcept {
+void GatewayServer::worker_accept_loop(std::size_t worker_idx) noexcept {
   UpstreamPool worker_pool(custom_dialer_);
   core::SessionArena session_arena;
   core::ChunkArena chunk_arena;
@@ -943,7 +1255,8 @@ void GatewayServer::worker_accept_loop() noexcept {
         break;
       }
       configure_stream_fd_nonblocking_nosigpipe(cfd);
-      serve_client_connection(cfd, worker_pool, session_arena, chunk_arena);
+      serve_client_connection_impl(
+          cfd, worker_pool, session_arena, chunk_arena, worker_idx, false);
       (void)::close(cfd);
     }
   }
@@ -954,6 +1267,26 @@ void GatewayServer::serve_client_connection(
     UpstreamPool& worker_pool,
     core::SessionArena& session_arena,
     core::ChunkArena& chunk_arena) noexcept {
+  serve_client_connection_impl(
+      client_fd, worker_pool, session_arena, chunk_arena, std::nullopt, false);
+}
+
+void GatewayServer::serve_client_connection_spsc(
+    int client_fd,
+    UpstreamPool& worker_pool,
+    core::SessionArena& session_arena,
+    core::ChunkArena& chunk_arena) noexcept {
+  serve_client_connection_impl(
+      client_fd, worker_pool, session_arena, chunk_arena, std::nullopt, true);
+}
+
+void GatewayServer::serve_client_connection_impl(
+    int client_fd,
+    UpstreamPool& worker_pool,
+    core::SessionArena& session_arena,
+    core::ChunkArena& chunk_arena,
+    std::optional<std::size_t> spsc_worker_idx,
+    bool use_primary_spsc) noexcept {
   configure_stream_fd_nonblocking_nosigpipe(client_fd);
 
   for (;;) {
@@ -1092,7 +1425,7 @@ void GatewayServer::serve_client_connection(
               .count());
       ev.gateway_overhead_us = elapsed_us;
       ev.total_ms = elapsed_us / 1000ULL;
-      emit_trace_event(ev);
+      (void)emit_trace_event(ev, spsc_worker_idx, use_primary_spsc);
       return;
     }
 
@@ -1170,7 +1503,7 @@ void GatewayServer::serve_client_connection(
               .count());
       ev.gateway_overhead_us = elapsed_us;
       ev.total_ms = elapsed_us / 1000ULL;
-      emit_trace_event(ev);
+      (void)emit_trace_event(ev, spsc_worker_idx, use_primary_spsc);
       return;
     }
 
@@ -1257,7 +1590,7 @@ void GatewayServer::serve_client_connection(
               .count());
       ev.gateway_overhead_us = elapsed_us;
       ev.total_ms = elapsed_us / 1000ULL;
-      emit_trace_event(ev);
+      (void)emit_trace_event(ev, spsc_worker_idx, use_primary_spsc);
       return;
     }
 
@@ -1345,6 +1678,33 @@ void GatewayServer::serve_client_connection(
       active_hook = &(*rewrite_hook);
     }
 
+    const RedactionBridgeConfig rb_cfg = redaction_bridge_config();
+    const bool enable_redaction_bridge =
+        is_json_post && (rb_cfg.enable_secret_vault || rb_cfg.enable_log_compactor ||
+                         rb_cfg.enable_ast_folding);
+    std::optional<pipeline::SecretVault> secret_vault;
+    std::optional<pipeline::ContextSlimmer> context_slimmer;
+    std::optional<RedactionAndSlimmingBridgeHook> redaction_bridge_hook;
+    if (enable_redaction_bridge) {
+      if (rb_cfg.enable_secret_vault) {
+        secret_vault.emplace(session_arena,
+                             pipeline::SecretVaultConfig{},
+                             secret_detector_engine_.get());
+      }
+      if (rb_cfg.enable_log_compactor || rb_cfg.enable_ast_folding) {
+        pipeline::ContextSlimmingConfig slim_cfg{};
+        slim_cfg.enable_log_compactor = rb_cfg.enable_log_compactor;
+        slim_cfg.enable_ast_folding = rb_cfg.enable_ast_folding;
+        context_slimmer.emplace(slim_cfg);
+      }
+      redaction_bridge_hook.emplace(
+          *active_hook,
+          secret_vault.has_value() ? &(*secret_vault) : nullptr,
+          context_slimmer.has_value() ? &(*context_slimmer) : nullptr,
+          pipeline::HoldBackRestorer::kMaxSseLineBytes);
+      active_hook = &(*redaction_bridge_hook);
+    }
+
     const ProxyTransactionStats tx = forward_parsed_http_transaction(
         client_fd,
         req,
@@ -1420,7 +1780,38 @@ void GatewayServer::serve_client_connection(
       ev.cache_read_tokens = tx.cache_read_tokens;
       ev.total_tokens = tx.total_tokens;
       ev.shimmed_tool_calls = shimmed_cnt;
-      emit_trace_event(ev);
+
+      if (enable_redaction_bridge && redaction_bridge_hook.has_value()) {
+        // Snapshot zero-plaintext slot summaries BEFORE wipe_session() scrubs SessionArena.
+        const std::span<const pipeline::SecretSlotSummary> slots_before_wipe =
+            secret_vault.has_value() ? secret_vault->slot_summaries()
+                                     : std::span<const pipeline::SecretSlotSummary>{};
+        const pipeline::RestorerChannelTelemetry restorer_tel =
+            redaction_bridge_hook->restorer_telemetry();
+        const pipeline::ContextSlimmingReport slim_rep =
+            redaction_bridge_hook->slimming_report();
+
+        populate_trace_redaction_summary_zero_heap(
+            ev,
+            slots_before_wipe,
+            restorer_tel,
+            pipeline::SecretWipeReceipt{},
+            slim_rep,
+            0);
+
+        if (secret_vault.has_value()) {
+          const pipeline::SecretWipeReceipt wipe_rcpt = secret_vault->wipe_session();
+          ev.wipe_receipt.wiped = wipe_rcpt.wiped;
+          ev.wipe_receipt.slots_wiped = wipe_rcpt.slots_wiped;
+          ev.wipe_receipt.plaintext_bytes_wiped = wipe_rcpt.plaintext_bytes_wiped;
+          ev.wipe_receipt.arena_inline_bytes_wiped = wipe_rcpt.arena_inline_bytes_wiped;
+          ev.wipe_receipt.spillover_blocks_wiped = wipe_rcpt.spillover_blocks_wiped;
+          ev.wipe_receipt.wiped_at_unix_ms =
+              wipe_rcpt.wiped ? wall_now_unix_ms() : 0LL;
+        }
+      }
+
+      (void)emit_trace_event(ev, spsc_worker_idx, use_primary_spsc);
     }
 
     chunk_arena.reset_chunk();
@@ -1432,7 +1823,14 @@ void GatewayServer::serve_client_connection(
   }
 }
 
-void GatewayServer::emit_trace_event(RedactedTraceEvent& ev) noexcept {
+bool GatewayServer::emit_spsc_trace_event(RedactedTraceEvent& ev) noexcept {
+  return emit_trace_event(ev, std::nullopt, true);
+}
+
+bool GatewayServer::emit_trace_event(
+    RedactedTraceEvent& ev,
+    std::optional<std::size_t> spsc_worker_idx,
+    bool use_primary_spsc) noexcept {
   const std::int64_t raw_now_ms = wall_now_unix_ms();
   ev.seq = trace_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
   std::int64_t prev_ts = last_trace_ts_ms_.load(std::memory_order_relaxed);
@@ -1452,20 +1850,62 @@ void GatewayServer::emit_trace_event(RedactedTraceEvent& ev) noexcept {
   overhead_samples_[sample_idx & (kOverheadSampleWindow - 1)].store(
       ev.gateway_overhead_us, std::memory_order_relaxed);
 
-  if (trace_emission_enabled_.load(std::memory_order_acquire) && trace_queue_) {
-    (void)trace_queue_->try_push(ev);
+  if (!trace_emission_enabled_.load(std::memory_order_acquire)) {
+    return false;
   }
+  if (spsc_worker_idx.has_value() &&
+      worker_spsc_rings_ready_.load(std::memory_order_acquire) &&
+      *spsc_worker_idx < worker_spsc_rings_.size() &&
+      worker_spsc_rings_[*spsc_worker_idx] != nullptr) {
+    return worker_spsc_rings_[*spsc_worker_idx]->try_push(ev);
+  }
+  if (use_primary_spsc && primary_spsc_queue_ != nullptr) {
+    return primary_spsc_queue_->try_push(ev);
+  }
+  if (trace_queue_ != nullptr) {
+    return trace_queue_->try_push(ev);
+  }
+  return false;
 }
 
 bool GatewayServer::pop_trace_event(RedactedTraceEvent& out) noexcept {
-  if (!trace_queue_) {
-    return false;
+  if (worker_spsc_rings_ready_.load(std::memory_order_acquire) &&
+      !worker_spsc_rings_.empty()) {
+    const std::size_t n = worker_spsc_rings_.size();
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::size_t idx = (pop_spsc_cursor_ + i) % n;
+      if (worker_spsc_rings_[idx] != nullptr &&
+          worker_spsc_rings_[idx]->try_pop(out)) {
+        pop_spsc_cursor_ = (idx + 1) % n;
+        return true;
+      }
+    }
   }
-  return trace_queue_->try_pop(out);
+  if (primary_spsc_queue_ != nullptr && primary_spsc_queue_->try_pop(out)) {
+    return true;
+  }
+  if (trace_queue_ != nullptr && trace_queue_->try_pop(out)) {
+    return true;
+  }
+  return false;
 }
 
 std::uint64_t GatewayServer::dropped_trace_count() const noexcept {
-  return trace_queue_ ? trace_queue_->dropped_count() : 0ULL;
+  std::uint64_t total = 0;
+  if (worker_spsc_rings_ready_.load(std::memory_order_acquire)) {
+    for (const auto& ring : worker_spsc_rings_) {
+      if (ring != nullptr) {
+        total += ring->dropped_count();
+      }
+    }
+  }
+  if (primary_spsc_queue_ != nullptr) {
+    total += primary_spsc_queue_->dropped_count();
+  }
+  if (trace_queue_ != nullptr) {
+    total += trace_queue_->dropped_count();
+  }
+  return total;
 }
 
 std::uint64_t GatewayServer::gateway_overhead_p99_us() const noexcept {

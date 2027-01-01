@@ -244,6 +244,10 @@ void HoldBackRestorer::reset() noexcept {
   pending_anthropic_delta_event_ = false;
   pending_anthropic_delta_event_had_cr_ = false;
   restored_placeholders_ = 0;
+  channel_restored_counts_.fill(0);
+  unknown_placeholders_passthrough_ = 0;
+  holdback_flushes_ = 0;
+  max_hold_bytes_observed_ = 0;
   for (auto& ch : channels_) {
     ch = ChannelHoldState{};
   }
@@ -275,6 +279,9 @@ void HoldBackRestorer::feed_channel_text(RestoreChannel channel,
 
     const char c = incoming[pos++];
     ch.hold_buf[ch.hold_len++] = c;
+    if (ch.hold_len > max_hold_bytes_observed_) {
+      max_hold_bytes_observed_ = static_cast<std::uint32_t>(ch.hold_len);
+    }
 
     std::string_view held(ch.hold_buf.data(), ch.hold_len);
     if (is_valid_placeholder_prefix(held)) {
@@ -287,8 +294,10 @@ void HoldBackRestorer::feed_channel_text(RestoreChannel channel,
             out_text.insert(out_text.end(), secret->begin(), secret->end());
           }
           ++restored_placeholders_;
+          ++channel_restored_counts_[static_cast<std::size_t>(channel)];
         } else {
           out_text.insert(out_text.end(), held.begin(), held.end());
+          ++unknown_placeholders_passthrough_;
         }
         ch.hold_len = 0;
       } else if (ch.hold_len > ChannelHoldState::kMaxHoldPrefixLen) {
@@ -393,6 +402,7 @@ void HoldBackRestorer::flush_channel_frame(RestoreChannel channel,
       break;
   }
   ch.hold_len = 0;
+  ++holdback_flushes_;
 }
 
 void HoldBackRestorer::flush_anthropic_channels(ArenaJsonWriter& out) noexcept {

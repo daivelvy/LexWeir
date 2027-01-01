@@ -268,6 +268,151 @@ routes:
   EXPECT_EQ(sel.failover_from_upstream_id, "corp_zdr_a");
 }
 
+TEST(ControlPlaneProtocolTest,
+     LocksMvp12Ops9To19Errors11To13CapabilityNegotiationAndZeroPlaintextDtos) {
+  using namespace lexweir::policy;
+
+  // 1. Backward-compatible protocol v1 + Ops 9..19 exact enum numbering & labels
+  EXPECT_EQ(kControlPlaneProtocolVersion, 1u);
+  struct OpSpec {
+    ControlPlaneOp op;
+    std::uint8_t value;
+    std::string_view label;
+  };
+  static constexpr OpSpec kMvp12Ops[] = {
+      {ControlPlaneOp::kQueryTrafficXRayDetail, 9u, "query_traffic_xray_detail"},
+      {ControlPlaneOp::kRunSandboxXRay, 10u, "run_sandbox_xray"},
+      {ControlPlaneOp::kQueryAuditChain, 11u, "query_audit_chain"},
+      {ControlPlaneOp::kVerifyAuditChain, 12u, "verify_audit_chain"},
+      {ControlPlaneOp::kExportComplianceBundle, 13u, "export_compliance_bundle"},
+      {ControlPlaneOp::kSimulatePolicyBlastRadius, 14u, "simulate_policy_blast_radius"},
+      {ControlPlaneOp::kQueryFleetDriftStatus, 15u, "query_fleet_drift_status"},
+      {ControlPlaneOp::kSendReconcileInvite, 16u, "send_reconcile_invite"},
+      {ControlPlaneOp::kRespondReconcileInvite, 17u, "respond_reconcile_invite"},
+      {ControlPlaneOp::kExportSanitizedReproBundle, 18u, "export_sanitized_repro_bundle"},
+      {ControlPlaneOp::kReplaySanitizedReproBundle, 19u, "replay_sanitized_repro_bundle"},
+  };
+  for (const auto& spec : kMvp12Ops) {
+    EXPECT_EQ(static_cast<std::uint8_t>(spec.op), spec.value);
+    EXPECT_EQ(control_plane_op_label(spec.op), spec.label);
+    ControlPlaneOp roundtrip{};
+    ASSERT_TRUE(parse_control_plane_op(spec.label, roundtrip));
+    EXPECT_EQ(roundtrip, spec.op);
+    EXPECT_TRUE(required_capability_for_op(spec.op) != 0ULL);
+    EXPECT_TRUE(is_op_supported(kAllMvp12CapabilitiesMask, spec.op));
+    // Legacy MVP 1.1 peer MUST gracefully negotiate away Op 9..19.
+    EXPECT_FALSE(is_op_supported(kAllMvp11CapabilitiesMask, spec.op));
+  }
+
+  // Legacy Op 1..8 remain 100% supported under MVP 1.1, MVP 1.2 bridge, and full MVP 1.2.
+  EXPECT_TRUE(is_op_supported(kAllMvp11CapabilitiesMask, ControlPlaneOp::kStatusQuery));
+  EXPECT_TRUE(is_op_supported(kAllMvp11CapabilitiesMask, ControlPlaneOp::kQueryTrafficList));
+  EXPECT_TRUE(
+      is_op_supported(kAllMvp11CapabilitiesMask, ControlPlaneOp::kQueryCostAndQuotaMetrics));
+  EXPECT_TRUE(is_op_supported(kMvp12BridgeCapabilitiesMask, ControlPlaneOp::kQueryTrafficXRayDetail));
+  EXPECT_FALSE(is_op_supported(kMvp12BridgeCapabilitiesMask, ControlPlaneOp::kVerifyAuditChain));
+
+  // Capability negotiation intersection
+  EXPECT_EQ(negotiate_capabilities_mask(kAllMvp11CapabilitiesMask, kMvp12BridgeCapabilitiesMask),
+            kAllMvp11CapabilitiesMask);
+  EXPECT_EQ(negotiate_capabilities_mask(kMvp12BridgeCapabilitiesMask, kAllMvp12CapabilitiesMask),
+            kMvp12BridgeCapabilitiesMask);
+  EXPECT_TRUE((kMvp12BridgeCapabilitiesMask & kCapabilitySpscRedactionBridge) != 0ULL);
+  EXPECT_TRUE((kMvp12BridgeCapabilitiesMask & kCapabilityTrafficXRayDetail) != 0ULL);
+
+  // 2. MVP 1.2 error codes 11..13 + preserved MVP 1.1 kRedactionViolation compatibility
+  EXPECT_EQ(static_cast<std::uint16_t>(ControlPlaneErrorCode::kAuditChainBroken), 11u);
+  EXPECT_EQ(static_cast<std::uint16_t>(ControlPlaneErrorCode::kPlaintextLeakBlocked), 12u);
+  EXPECT_EQ(static_cast<std::uint16_t>(ControlPlaneErrorCode::kUnsupportedCapability), 13u);
+  EXPECT_EQ(control_plane_error_label(ControlPlaneErrorCode::kAuditChainBroken),
+            "audit_chain_broken");
+  EXPECT_EQ(control_plane_error_label(ControlPlaneErrorCode::kPlaintextLeakBlocked),
+            "plaintext_leak_blocked");
+  EXPECT_EQ(control_plane_error_label(ControlPlaneErrorCode::kUnsupportedCapability),
+            "unsupported_capability");
+  EXPECT_EQ(control_plane_error_label(ControlPlaneErrorCode::kRedactionViolation),
+            "redaction_violation");
+
+  // 3. VaultSlotSummary compile-time zero-plaintext guarantee & masked_preview rules
+  static_assert(!detail::HasPlaintextMember<VaultSlotSummary>);
+  static_assert(!detail::HasRawSecretMember<VaultSlotSummary>);
+  static_assert(!detail::HasSecretValueMember<VaultSlotSummary>);
+
+  EXPECT_EQ(format_masked_secret_preview(""), "****");
+  EXPECT_EQ(format_masked_secret_preview("short"), "****");
+  EXPECT_EQ(format_masked_secret_preview("12345678"), "****");
+  EXPECT_EQ(format_masked_secret_preview("123456789"), "****6789");
+  EXPECT_EQ(format_masked_secret_preview("sk-live-CANARY-99887766"), "****7766");
+  EXPECT_EQ(format_masked_secret_preview("sk-live-bad-tail-\n\r\t "), "****");
+
+  EXPECT_TRUE(is_valid_vault_slot_id("__LEXW_SEC_0001_"));
+  EXPECT_TRUE(is_valid_vault_slot_id("__LEXW_SEC_A1f9_"));
+  EXPECT_FALSE(is_valid_vault_slot_id("__LEXW_SEC_0001"));
+  EXPECT_FALSE(is_valid_vault_slot_id("sk-live-CANARY-9988"));
+
+  EXPECT_TRUE(is_valid_masked_preview("****", 8));
+  EXPECT_FALSE(is_valid_masked_preview("****5678", 8));  // <=8B MUST be "****"
+  EXPECT_TRUE(is_valid_masked_preview("****7766", 32));
+  EXPECT_FALSE(is_valid_masked_preview("sk-live-CANARY-9988", 32));
+  EXPECT_FALSE(is_valid_masked_preview("-----BEGIN PRIVATE KEY-----", 64));
+  EXPECT_FALSE(is_valid_masked_preview("****12345", 32));
+
+  // 4. Core MVP 1.2 DTO round-trip instantiation check
+  VaultSlotSummary slot{};
+  slot.slot_id = "__LEXW_SEC_0001_";
+  slot.detector_kind = VaultDetectorKind::kProviderApiKey;
+  slot.charset_class = VaultCharsetClass::kMixed;
+  slot.shannon_entropy = 4.42;
+  slot.masked_preview = format_masked_secret_preview("sk-live-CANARY-99887766");
+  slot.original_byte_len = 23;
+  slot.occurrences = 3;
+  EXPECT_EQ(vault_detector_kind_label(slot.detector_kind), "provider_api_key");
+  EXPECT_EQ(vault_charset_class_label(slot.charset_class), "mixed");
+  EXPECT_TRUE(is_valid_masked_preview(slot.masked_preview, slot.original_byte_len));
+
+  HoldBackRestorerStats restorer{};
+  restorer.total_restored = 4;
+  restorer.anthropic_text_delta_restored = 1;
+  restorer.anthropic_input_json_delta_restored = 1;
+  restorer.openai_delta_content_restored = 1;
+  restorer.openai_function_arguments_restored = 1;
+  EXPECT_EQ(restorer.anthropic_text_delta_restored +
+                restorer.anthropic_input_json_delta_restored +
+                restorer.openai_delta_content_restored +
+                restorer.openai_function_arguments_restored,
+            restorer.total_restored);
+
+  SessionWipeReceipt wipe{};
+  wipe.wiped = true;
+  wipe.slots_wiped = 1;
+  wipe.plaintext_bytes_wiped = 23;
+  wipe.arena_inline_bytes_wiped = 16384;
+  EXPECT_TRUE(wipe.wiped);
+
+  SlimmingTraceSummary slim{};
+  slim.tokens_before_estimate = 2400;
+  slim.tokens_after_estimate = 800;
+  slim.tokens_saved_log_compactor = 1600;
+  slim.log_compactor_applied = true;
+  EXPECT_EQ(slimming_fallback_code_label(slim.fallback_reason), "none");
+
+  AuditVerifyResult audit_res{};
+  audit_res.chain_intact = false;
+  audit_res.broken_chain_seq = 42;
+  audit_res.failure_code = AuditChainVerifyStatus::kHmacMismatch;
+  EXPECT_EQ(audit_chain_verify_status_label(audit_res.failure_code), "hmac_mismatch");
+
+  BlastRadiusReport blast{};
+  blast.base_policy_rev = 5;
+  blast.evaluated_traces = 100;
+  blast.newly_blocked_count = 7;
+  blast.impacted_ratio_bps = 700;
+  EXPECT_EQ(blast.impacted_ratio_bps, 700u);
+
+  ControlStatusResponse status{};
+  EXPECT_EQ(status.supported_capabilities_mask, kMvp12BridgeCapabilitiesMask);
+}
+
 int main() {
   return lexweir::guards::harness::run_all_tests();
 }
