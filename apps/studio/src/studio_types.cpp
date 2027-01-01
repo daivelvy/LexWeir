@@ -1,5 +1,6 @@
 #include "studio_types.hpp"
 
+#include <QDateTime>
 #include <QSet>
 
 #include <algorithm>
@@ -142,6 +143,78 @@ QVariantMap LiveRoutePreview::toVariantMap() const {
   m.insert(QStringLiteral("effortNote"), effortNote);
   m.insert(QStringLiteral("effortClamped"), effortClamped);
   return m;
+}
+
+QVariantMap RedactedTrafficItem::toSummaryVariantMap() const {
+  QVariantMap m;
+  m.insert(QStringLiteral("seq"), static_cast<qulonglong>(seq));
+  m.insert(QStringLiteral("timestampUnixMs"), timestampUnixMs);
+  m.insert(QStringLiteral("timeLabel"),
+           timestampUnixMs > 0
+               ? QDateTime::fromMSecsSinceEpoch(timestampUnixMs)
+                     .toString(QStringLiteral("HH:mm:ss.zzz"))
+               : QStringLiteral("--:--:--"));
+  m.insert(QStringLiteral("policyRev"), static_cast<qulonglong>(policyRev));
+  m.insert(QStringLiteral("allowed"), allowed);
+  m.insert(QStringLiteral("rejectHttpStatus"), rejectHttpStatus);
+  m.insert(QStringLiteral("rejectCode"), rejectCode);
+  m.insert(QStringLiteral("auditLoggedConfidential"), auditLoggedConfidential);
+  m.insert(QStringLiteral("agent"), agent);
+  m.insert(QStringLiteral("ingressProto"), ingressProto);
+  m.insert(QStringLiteral("egressProto"), egressProto);
+  m.insert(QStringLiteral("toolMode"), toolMode);
+  m.insert(QStringLiteral("effectiveAuthMode"), effectiveAuthMode);
+  m.insert(QStringLiteral("stripClientCredentials"), stripClientCredentials);
+  m.insert(QStringLiteral("strippedSubpath"), strippedSubpath);
+  m.insert(QStringLiteral("forwardedTarget"), forwardedTarget);
+  m.insert(QStringLiteral("upstreamId"), upstreamId);
+  m.insert(QStringLiteral("trustTier"), trustTier);
+  m.insert(QStringLiteral("trustTierCode"), trustTierCode(trustTier));
+  m.insert(QStringLiteral("trustTierName"), trustTierDisplayName(trustTier));
+  m.insert(QStringLiteral("failedOver"), failedOver);
+  m.insert(QStringLiteral("sameTierFailover"), sameTierFailover);
+  m.insert(QStringLiteral("failoverFromUpstream"), failoverFromUpstream);
+  m.insert(QStringLiteral("blockedCrossTier"), blockedCrossTier);
+  m.insert(QStringLiteral("httpStatus"),
+           (!allowed && rejectHttpStatus > 0) ? rejectHttpStatus : httpStatus);
+  m.insert(QStringLiteral("modelIn"), modelIn);
+  m.insert(QStringLiteral("modelOut"), modelOut);
+  m.insert(QStringLiteral("effortIn"), effortIn);
+  m.insert(QStringLiteral("effortOut"), effortOut);
+  m.insert(QStringLiteral("strippedHeaders"), strippedHeaders);
+  m.insert(QStringLiteral("confidentialRuleKind"), confidentialRuleKind);
+  m.insert(QStringLiteral("syntheticSelfTest"), syntheticSelfTest);
+  m.insert(QStringLiteral("gatewayOverheadUs"),
+           static_cast<qulonglong>(gatewayOverheadUs));
+  m.insert(QStringLiteral("ttftMs"), static_cast<qulonglong>(ttftMs));
+  m.insert(QStringLiteral("totalMs"), static_cast<qulonglong>(totalMs));
+  m.insert(QStringLiteral("promptTokens"), static_cast<qulonglong>(promptTokens));
+  m.insert(QStringLiteral("completionTokens"),
+           static_cast<qulonglong>(completionTokens));
+  m.insert(QStringLiteral("reasoningTokens"),
+           static_cast<qulonglong>(reasoningTokens));
+  m.insert(QStringLiteral("cacheReadTokens"),
+           static_cast<qulonglong>(cacheReadTokens));
+  m.insert(QStringLiteral("totalTokens"), static_cast<qulonglong>(totalTokens));
+  m.insert(QStringLiteral("systemBytes"), static_cast<qulonglong>(systemBytes));
+  m.insert(QStringLiteral("toolsBytes"), static_cast<qulonglong>(toolsBytes));
+  m.insert(QStringLiteral("historyBytes"), static_cast<qulonglong>(historyBytes));
+  m.insert(QStringLiteral("currentTurnBytes"),
+           static_cast<qulonglong>(currentTurnBytes));
+  m.insert(QStringLiteral("shimmedToolCalls"), shimmedToolCalls);
+  m.insert(QStringLiteral("statusKind"),
+           !allowed ? QStringLiteral("block")
+                    : (auditLoggedConfidential ? QStringLiteral("audit")
+                                               : QStringLiteral("ok")));
+  return m;
+}
+
+bool isLoopbackHostString(const QString& host) noexcept {
+  const QString normalized = host.trimmed().toLower();
+  return normalized == QLatin1String("127.0.0.1") ||
+         normalized == QLatin1String("::1") ||
+         normalized == QLatin1String("[::1]") ||
+         normalized == QLatin1String("localhost");
 }
 
 bool isTierConfidentialCapable(const QString& tierId) noexcept {
@@ -763,6 +836,192 @@ std::vector<AgentRouteItem> defaultDemoAgents() {
           .configPath = defaultAgentConfigPath(QStringLiteral("default")),
           .backupSha = QString(),
           .enterpriseRestricted = false,
+      },
+  };
+}
+
+std::vector<RedactedTrafficItem> defaultDemoTrafficTraces() {
+  const qint64 baseMs = QDateTime::currentMSecsSinceEpoch();
+  return {
+      RedactedTrafficItem{
+          .seq = 9842,
+          .timestampUnixMs = baseMs - 12000,
+          .policyRev = 14,
+          .allowed = false,
+          .rejectHttpStatus = 400,
+          .rejectCode = QStringLiteral("confidential_blocked_on_web_sidecar"),
+          .auditLoggedConfidential = false,
+          .agent = QStringLiteral("zcode"),
+          .ingressProto = QStringLiteral("openai_chat"),
+          .egressProto = QStringLiteral("openai_chat"),
+          .toolMode = QStringLiteral("xml_shim"),
+          .effectiveAuthMode = QStringLiteral("replace"),
+          .stripClientCredentials = true,
+          .strippedSubpath = QStringLiteral("/v1/chat/completions"),
+          .forwardedTarget = QString(),
+          .upstreamId = QStringLiteral("local_gemini_web"),
+          .trustTier = QStringLiteral("web_session_sidecar"),
+          .failedOver = false,
+          .sameTierFailover = false,
+          .failoverFromUpstream = QString(),
+          .blockedCrossTier = true,
+          .httpStatus = 400,
+          .modelIn = QStringLiteral("claude-sonnet-4"),
+          .modelOut = QStringLiteral("-"),
+          .effortIn = QStringLiteral("xhigh"),
+          .effortOut = QStringLiteral("-"),
+          .strippedHeaders = {QStringLiteral("Authorization"),
+                              QStringLiteral("x-api-key")},
+          .confidentialRuleKind = QStringLiteral("confidential_comment"),
+          .syntheticSelfTest = false,
+          .gatewayOverheadUs = 118,
+          .ttftMs = 0,
+          .totalMs = 0,
+          .promptTokens = 0,
+          .completionTokens = 0,
+          .reasoningTokens = 0,
+          .cacheReadTokens = 0,
+          .totalTokens = 0,
+          .systemBytes = 3420,
+          .toolsBytes = 6180,
+          .historyBytes = 8420,
+          .currentTurnBytes = 1240,
+          .shimmedToolCalls = 0,
+      },
+      RedactedTrafficItem{
+          .seq = 9841,
+          .timestampUnixMs = baseMs - 45000,
+          .policyRev = 14,
+          .allowed = true,
+          .rejectHttpStatus = 0,
+          .rejectCode = QString(),
+          .auditLoggedConfidential = false,
+          .agent = QStringLiteral("claude"),
+          .ingressProto = QStringLiteral("anthropic_messages"),
+          .egressProto = QStringLiteral("openai_chat"),
+          .toolMode = QStringLiteral("native"),
+          .effectiveAuthMode = QStringLiteral("replace"),
+          .stripClientCredentials = true,
+          .strippedSubpath = QStringLiteral("/v1/messages"),
+          .forwardedTarget = QStringLiteral("/v1/chat/completions"),
+          .upstreamId = QStringLiteral("openai_zdr_backup"),
+          .trustTier = QStringLiteral("enterprise_zdr"),
+          .failedOver = true,
+          .sameTierFailover = true,
+          .failoverFromUpstream = QStringLiteral("anthropic_zdr_prod"),
+          .blockedCrossTier = false,
+          .httpStatus = 200,
+          .modelIn = QStringLiteral("claude-sonnet-4"),
+          .modelOut = QStringLiteral("gpt-5.3"),
+          .effortIn = QStringLiteral("xhigh"),
+          .effortOut = QStringLiteral("high"),
+          .strippedHeaders = {QStringLiteral("x-api-key"),
+                              QStringLiteral("anthropic-beta"),
+                              QStringLiteral("anthropic-version")},
+          .confidentialRuleKind = QStringLiteral("none"),
+          .syntheticSelfTest = false,
+          .gatewayOverheadUs = 164,
+          .ttftMs = 640,
+          .totalMs = 2480,
+          .promptTokens = 14200,
+          .completionTokens = 1120,
+          .reasoningTokens = 480,
+          .cacheReadTokens = 9600,
+          .totalTokens = 15320,
+          .systemBytes = 4200,
+          .toolsBytes = 11800,
+          .historyBytes = 18600,
+          .currentTurnBytes = 2150,
+          .shimmedToolCalls = 2,
+      },
+      RedactedTrafficItem{
+          .seq = 9840,
+          .timestampUnixMs = baseMs - 95000,
+          .policyRev = 14,
+          .allowed = false,
+          .rejectHttpStatus = 403,
+          .rejectCode = QStringLiteral("dns_rebinding_blocked"),
+          .auditLoggedConfidential = false,
+          .agent = QStringLiteral("gemini"),
+          .ingressProto = QStringLiteral("gemini_generate"),
+          .egressProto = QStringLiteral("gemini_generate"),
+          .toolMode = QStringLiteral("native"),
+          .effectiveAuthMode = QStringLiteral("replace"),
+          .stripClientCredentials = true,
+          .strippedSubpath =
+              QStringLiteral("/v1beta/models/gemini-3.1-pro:streamGenerateContent"),
+          .forwardedTarget = QString(),
+          .upstreamId = QStringLiteral("local_gemini_web"),
+          .trustTier = QStringLiteral("web_session_sidecar"),
+          .failedOver = false,
+          .sameTierFailover = false,
+          .failoverFromUpstream = QString(),
+          .blockedCrossTier = false,
+          .httpStatus = 403,
+          .modelIn = QStringLiteral("gemini-3.1-pro"),
+          .modelOut = QStringLiteral("-"),
+          .effortIn = QStringLiteral("none"),
+          .effortOut = QStringLiteral("-"),
+          .strippedHeaders = {QStringLiteral("x-goog-api-key")},
+          .confidentialRuleKind = QStringLiteral("none"),
+          .syntheticSelfTest = false,
+          .gatewayOverheadUs = 38,
+          .ttftMs = 0,
+          .totalMs = 0,
+          .promptTokens = 0,
+          .completionTokens = 0,
+          .reasoningTokens = 0,
+          .cacheReadTokens = 0,
+          .totalTokens = 0,
+          .systemBytes = 0,
+          .toolsBytes = 0,
+          .historyBytes = 0,
+          .currentTurnBytes = 0,
+          .shimmedToolCalls = 0,
+      },
+      RedactedTrafficItem{
+          .seq = 9839,
+          .timestampUnixMs = baseMs - 140000,
+          .policyRev = 14,
+          .allowed = true,
+          .rejectHttpStatus = 0,
+          .rejectCode = QString(),
+          .auditLoggedConfidential = false,
+          .agent = QStringLiteral("codex"),
+          .ingressProto = QStringLiteral("openai_responses"),
+          .egressProto = QStringLiteral("openai_chat"),
+          .toolMode = QStringLiteral("native"),
+          .effectiveAuthMode = QStringLiteral("none"),
+          .stripClientCredentials = true,
+          .strippedSubpath = QStringLiteral("/v1/responses"),
+          .forwardedTarget = QStringLiteral("/v1/chat/completions"),
+          .upstreamId = QStringLiteral("corp_vllm_internal"),
+          .trustTier = QStringLiteral("local_private"),
+          .failedOver = false,
+          .sameTierFailover = false,
+          .failoverFromUpstream = QString(),
+          .blockedCrossTier = false,
+          .httpStatus = 200,
+          .modelIn = QStringLiteral("gpt-5.3"),
+          .modelOut = QStringLiteral("qwen3-coder-32b"),
+          .effortIn = QStringLiteral("medium"),
+          .effortOut = QStringLiteral("medium"),
+          .strippedHeaders = {QStringLiteral("Authorization")},
+          .confidentialRuleKind = QStringLiteral("confidential_comment"),
+          .syntheticSelfTest = false,
+          .gatewayOverheadUs = 92,
+          .ttftMs = 210,
+          .totalMs = 1090,
+          .promptTokens = 9600,
+          .completionTokens = 640,
+          .reasoningTokens = 0,
+          .cacheReadTokens = 4100,
+          .totalTokens = 10240,
+          .systemBytes = 2800,
+          .toolsBytes = 3100,
+          .historyBytes = 12400,
+          .currentTurnBytes = 1650,
+          .shimmedToolCalls = 0,
       },
   };
 }

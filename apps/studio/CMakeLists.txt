@@ -36,8 +36,12 @@ add_library(lexweir_studio_core STATIC
   src/mock_control_plane_client.cpp
   src/uds_control_plane_client.hpp
   src/uds_control_plane_client.cpp
+  src/sandbox_pack_engine.hpp
+  src/sandbox_pack_engine.cpp
   src/studio_controller.hpp
   src/studio_controller.cpp
+  ../../src/policy/agent_router.cpp
+  ../../src/policy/policy_loader.cpp
 )
 
 target_include_directories(lexweir_studio_core PUBLIC
@@ -72,6 +76,8 @@ set(STUDIO_QML_FILES
   qml/UpstreamDrawer.qml
   qml/AgentsPage.qml
   qml/AgentDrawer.qml
+  qml/XRayInspectorView.qml
+  qml/SandboxPage.qml
   qml/StudioModal.qml
 )
 
@@ -118,8 +124,6 @@ if(LEXWEIR_STUDIO_BUILD_TESTS)
 
   qt_add_executable(lexweir_studio_viewmodel_test
     tests/studio_viewmodel_test.cpp
-    ../../src/policy/agent_router.cpp
-    ../../src/policy/policy_loader.cpp
   )
 
   target_link_libraries(lexweir_studio_viewmodel_test PRIVATE

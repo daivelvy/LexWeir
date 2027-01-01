@@ -1,11 +1,15 @@
 #include "mock_control_plane_client.hpp"
 #include "policy/policy_loader.hpp"
+#include "sandbox_pack_engine.hpp"
 #include "studio_controller.hpp"
 #include "studio_types.hpp"
 #include "uds_control_plane_client.hpp"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QHostAddress>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -16,6 +20,8 @@
 #include <QQmlExtensionPlugin>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 
@@ -40,6 +46,9 @@ class StudioViewModelTest : public QObject {
   void testWriteOnlyCredentialClipboardImport();
   void testYamlQuotingAndBlankHostValidation();
   void testRealLocalUdsClientLoopbackRoundTrip();
+  void testTeamPackZeroSecretExportImportAndPoisonedRejection();
+  void testRedBlueSelfTestStateMachineAuditOnlyAndKillSwitch();
+  void testProductionXRayZeroPlaintextAndSandboxMemoryWipe();
   void testQmlMainWindowInstantiationHeadless();
 };
 
@@ -797,6 +806,50 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
           resp.insert(QStringLiteral("latency_ms"), 41);
           resp.insert(QStringLiteral("http_status"), 200);
           resp.insert(QStringLiteral("detail"), QStringLiteral("200 OK"));
+        } else if (op == QLatin1String("query_traffic_list")) {
+          QJsonObject item;
+          item.insert(QStringLiteral("seq"), 77);
+          item.insert(QStringLiteral("timestamp_unix_ms"),
+                      static_cast<qint64>(1767225600000LL));
+          item.insert(QStringLiteral("policy_rev"), static_cast<qint64>(mockRev));
+          item.insert(QStringLiteral("allowed"), false);
+          item.insert(QStringLiteral("reject_http_status"), 400);
+          item.insert(QStringLiteral("reject_code"),
+                      QStringLiteral("confidential_blocked_on_web_sidecar"));
+          item.insert(QStringLiteral("audit_logged_confidential"), false);
+          item.insert(QStringLiteral("agent"), QStringLiteral("zcode"));
+          item.insert(QStringLiteral("ingress_proto"), QStringLiteral("openai_chat"));
+          item.insert(QStringLiteral("egress_proto"), QStringLiteral("openai_chat"));
+          item.insert(QStringLiteral("tool_mode"), QStringLiteral("xml_shim"));
+          item.insert(QStringLiteral("effective_auth_mode"), QStringLiteral("replace"));
+          item.insert(QStringLiteral("strip_client_credentials"), true);
+          item.insert(QStringLiteral("stripped_subpath"),
+                      QStringLiteral("/v1/chat/completions"));
+          item.insert(QStringLiteral("upstream_id"), QStringLiteral("custom_web2api"));
+          item.insert(QStringLiteral("trust_tier"),
+                      QStringLiteral("web_session_sidecar"));
+          item.insert(QStringLiteral("http_status"), 400);
+          item.insert(QStringLiteral("model_in"), QStringLiteral("gpt-5.3"));
+          item.insert(QStringLiteral("model_out"), QStringLiteral("-"));
+          item.insert(QStringLiteral("effort_in"), QStringLiteral("xhigh"));
+          item.insert(QStringLiteral("effort_out"), QStringLiteral("-"));
+          QJsonArray hdrs;
+          hdrs.append(QStringLiteral("Authorization"));
+          hdrs.append(QStringLiteral("x-api-key"));
+          item.insert(QStringLiteral("stripped_headers"), hdrs);
+          item.insert(QStringLiteral("confidential_rule_kind"),
+                      QStringLiteral("confidential_comment"));
+          item.insert(QStringLiteral("synthetic_self_test"), true);
+          item.insert(QStringLiteral("gateway_overhead_us"), 112);
+
+          QJsonArray items;
+          items.append(item);
+          resp.insert(QStringLiteral("active_rev"), static_cast<qint64>(mockRev));
+          resp.insert(QStringLiteral("total_matched"), 1);
+          resp.insert(QStringLiteral("next_after_seq"), 77);
+          resp.insert(QStringLiteral("has_more"), false);
+          resp.insert(QStringLiteral("dropped_trace_count"), 0);
+          resp.insert(QStringLiteral("items"), items);
         }
       }
       conn->write(QJsonDocument(resp).toJson(QJsonDocument::Compact) + '\n');
@@ -816,6 +869,7 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
   quint64 revAfterApply = 0;
   bool killToggled = false;
   bool probeOk = false;
+  TrafficListOutcome udsTrafficOut;
   ControlPlaneSnapshot partialSnap;
 
   QThread worker;
@@ -837,6 +891,9 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
     revAfterApply = ctrl.activeRev();
     killToggled = ctrl.toggleKillSwitch();
     probeOk = ctrl.probeUpstream(QStringLiteral("custom_web2api"));
+
+    LocalUdsControlPlaneClient trafficClient(sockPath, tokPath, 1500);
+    udsTrafficOut = trafficClient.queryTrafficList(TrafficListQueryFilter{.limit = 10});
 
     // Verify fail-closed rejection when daemon returns partial status projection.
     simulatePartialProjection = true;
@@ -920,6 +977,448 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
   // Partial status projection MUST fail closed instead of hydrating defaults.
   QVERIFY(!partialSnap.connected);
   QVERIFY(!partialSnap.errorMessage.isEmpty());
+
+  // Op 7 query_traffic_list over real UDS returns zero-plaintext metadata faithfully.
+  QVERIFY(udsTrafficOut.ok);
+  QCOMPARE(udsTrafficOut.items.size(), std::size_t{1});
+  QCOMPARE(udsTrafficOut.items[0].seq, quint64{77});
+  QVERIFY(!udsTrafficOut.items[0].allowed);
+  QCOMPARE(udsTrafficOut.items[0].rejectCode,
+           QStringLiteral("confidential_blocked_on_web_sidecar"));
+  QVERIFY(udsTrafficOut.items[0].syntheticSelfTest);
+  QCOMPARE(udsTrafficOut.items[0].strippedHeaders.size(), 2);
+}
+
+void StudioViewModelTest::testTeamPackZeroSecretExportImportAndPoisonedRejection() {
+  auto personal = std::make_unique<MockControlPlaneClient>(StudioMode::kPersonalLocal);
+  auto enterprise =
+      std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
+  StudioController ctrl(std::move(personal), std::move(enterprise));
+
+  // 1. Export .lexweir-pack: MUST strip all credentials (credentials_included == 0),
+  //    produce a valid 64-hex SHA-256, and include recommended hosting agents.
+  QTemporaryDir tmpDir;
+  QVERIFY(tmpDir.isValid());
+  const QString packFile = tmpDir.filePath(QStringLiteral("team-q1.lexweir-pack"));
+  ctrl.setPackNote(QStringLiteral("后端团队 Q1 零密钥基线"));
+  QVERIFY(ctrl.exportTeamPackToFile(packFile));
+
+  QFile f(packFile);
+  QVERIFY(f.open(QIODevice::ReadOnly));
+  const QByteArray rawBytes = f.readAll();
+  f.close();
+  const QString exportedText = QString::fromUtf8(rawBytes);
+
+  // Zero-Secret-In-Pack export invariant: no secret keys, cookies, or masks leak.
+  QVERIFY(!exportedText.contains(QStringLiteral("api_key")));
+  QVERIFY(!exportedText.contains(QStringLiteral("upstream_bearer_token")));
+  QVERIFY(!exportedText.contains(QStringLiteral("cookie")));
+  QVERIFY(!exportedText.contains(QStringLiteral("sk-ant-")));
+  QVERIFY(!exportedText.contains(QStringLiteral("__Secure-1PSID")));
+
+  const QJsonObject exportedObj = QJsonDocument::fromJson(rawBytes).object();
+  QCOMPARE(exportedObj.value(QStringLiteral("schema")).toString(),
+           QString::fromLatin1(kTeamPackSchemaV1));
+  QCOMPARE(exportedObj.value(QStringLiteral("credentials_included")).toInt(-1), 0);
+  QCOMPARE(exportedObj.value(QStringLiteral("sha256")).toString().size(), 64);
+
+  // 2. Tampered SHA-256 MUST fail closed without touching local draft.
+  {
+    QJsonObject tampered = exportedObj;
+    tampered.insert(QStringLiteral("note"), QStringLiteral("tampered-note"));
+    const QString tamperedJson =
+        QString::fromUtf8(QJsonDocument(tampered).toJson(QJsonDocument::Compact));
+    QVERIFY(!ctrl.previewTeamPackJson(tamperedJson, QStringLiteral("tampered.lexweir-pack")));
+    QCOMPARE(ctrl.packImportPreview().value(QStringLiteral("errorCode")).toString(),
+             QStringLiteral("sha256_mismatch"));
+    QCOMPARE(ctrl.dirtyCount(), 0);
+  }
+
+  // 3. Poisoned packs containing non-empty api_key / cookie / upstream_bearer_token
+  //    MUST fail closed (even if SHA-256 is recomputed) and leave draft untouched.
+  QVERIFY(!ctrl.previewSampleTeamPack(QStringLiteral("poisoned")));
+  QVERIFY(ctrl.packImportPreview().value(QStringLiteral("hasPreview")).toBool());
+  QVERIFY(!ctrl.packImportPreview().value(QStringLiteral("ok")).toBool());
+  QCOMPARE(ctrl.packImportPreview().value(QStringLiteral("errorCode")).toString(),
+           QStringLiteral("zero_secret_violation"));
+  QVERIFY(ctrl.packImportPreview()
+              .value(QStringLiteral("errorMessage"))
+              .toString()
+              .contains(QStringLiteral("api_key")));
+  QCOMPARE(ctrl.dirtyCount(), 0);
+  QVERIFY(!ctrl.confirmTeamPackImport());
+
+  // Also test cookie & upstream_bearer_token poisoned packs directly.
+  for (const QString& badKey :
+       {QStringLiteral("cookie"), QStringLiteral("upstream_bearer_token")}) {
+    QJsonObject poisoned = exportedObj;
+    QJsonObject pol = poisoned.value(QStringLiteral("policy")).toObject();
+    QJsonArray ups = pol.value(QStringLiteral("upstreams")).toArray();
+    QJsonObject u0 = ups.at(0).toObject();
+    u0.insert(badKey, QStringLiteral("SYNTHETIC_FORBIDDEN_CRED_1234567890"));
+    ups.replace(0, u0);
+    pol.insert(QStringLiteral("upstreams"), ups);
+    poisoned.insert(QStringLiteral("policy"), pol);
+    poisoned.remove(QStringLiteral("sha256"));
+    const QByteArray canonical =
+        QJsonDocument(poisoned).toJson(QJsonDocument::Compact);
+    poisoned.insert(
+        QStringLiteral("sha256"),
+        QString::fromLatin1(
+            QCryptographicHash::hash(canonical, QCryptographicHash::Sha256).toHex()));
+    const QString rawPoisoned =
+        QString::fromUtf8(QJsonDocument(poisoned).toJson(QJsonDocument::Compact));
+    QVERIFY2(!ctrl.previewTeamPackJson(rawPoisoned, badKey + QStringLiteral(".lexweir-pack")),
+             qPrintable(QStringLiteral("Expected hard reject for secret key: ") + badKey));
+    QCOMPARE(ctrl.packImportPreview().value(QStringLiteral("errorCode")).toString(),
+             QStringLiteral("zero_secret_violation"));
+  }
+
+  // 4. Non-loopback listen.host (0.0.0.0) MUST fail closed.
+  {
+    QJsonObject badHostObj = exportedObj;
+    QString yaml = badHostObj.value(QStringLiteral("policy_yaml")).toString();
+    yaml.replace(QStringLiteral("host: \"127.0.0.1\""), QStringLiteral("host: \"0.0.0.0\""));
+    badHostObj.insert(QStringLiteral("policy_yaml"), yaml);
+    QJsonObject pol = badHostObj.value(QStringLiteral("policy")).toObject();
+    QJsonObject listen = pol.value(QStringLiteral("listen")).toObject();
+    listen.insert(QStringLiteral("host"), QStringLiteral("0.0.0.0"));
+    pol.insert(QStringLiteral("listen"), listen);
+    badHostObj.insert(QStringLiteral("policy"), pol);
+    badHostObj.remove(QStringLiteral("sha256"));
+    const QByteArray canonical =
+        QJsonDocument(badHostObj).toJson(QJsonDocument::Compact);
+    badHostObj.insert(
+        QStringLiteral("sha256"),
+        QString::fromLatin1(
+            QCryptographicHash::hash(canonical, QCryptographicHash::Sha256).toHex()));
+    const QString rawBadHost =
+        QString::fromUtf8(QJsonDocument(badHostObj).toJson(QJsonDocument::Compact));
+    QVERIFY(!ctrl.previewTeamPackJson(rawBadHost, QStringLiteral("wildcard.lexweir-pack")));
+    QCOMPARE(ctrl.packImportPreview().value(QStringLiteral("errorCode")).toString(),
+             QStringLiteral("non_loopback_listen_host"));
+    QCOMPARE(ctrl.dirtyCount(), 0);
+  }
+
+  // 5. Clean file:// URL import -> Step 1..3 pass -> semantic Diff + hosting preview ->
+  //    confirmTeamPackImport loads draft and guides user into 60s Red/Blue drill.
+  QVERIFY(ctrl.previewSampleTeamPack(QStringLiteral("clean")));
+  const QVariantMap cleanPreview = ctrl.packImportPreview();
+  QVERIFY(cleanPreview.value(QStringLiteral("ok")).toBool());
+  QCOMPARE(cleanPreview.value(QStringLiteral("credentialsIncluded"), -1).toInt(), 0);
+  QVERIFY(!cleanPreview.value(QStringLiteral("diffs")).toList().isEmpty());
+  QVERIFY(!cleanPreview.value(QStringLiteral("hostingPreviews")).toList().isEmpty());
+
+  // Enterprise mode refuses overwriting managed policy with local team pack.
+  ctrl.switchMode(QStringLiteral("enterprise"));
+  QVERIFY(ctrl.previewSampleTeamPack(QStringLiteral("clean")));
+  QVERIFY(!ctrl.confirmTeamPackImport());
+  ctrl.switchMode(QStringLiteral("personal"));
+
+  // File URL drag-and-drop preview round-trip
+  QVERIFY(ctrl.previewTeamPackFile(QStringLiteral("file://") + packFile));
+  QVERIFY(ctrl.packImportPreview().value(QStringLiteral("ok")).toBool());
+
+  // Confirm clean sample pack import -> marks draft dirty & transitions to drill tab
+  QVERIFY(ctrl.previewSampleTeamPack(QStringLiteral("clean")));
+  QVERIFY(ctrl.confirmTeamPackImport());
+  QCOMPARE(ctrl.dirtyCount(), 1);
+  QCOMPARE(ctrl.sandboxTab(), QStringLiteral("drill"));
+  QVERIFY(!ctrl.packImportPreview().value(QStringLiteral("hasPreview")).toBool());
+
+  // Draft produced by import MUST parse losslessly via real policy_loader.
+  const auto reparsed = lexweir::policy::parse_gateway_policy_yaml(
+      ctrl.exportDraftPolicyYaml().toStdString(), 2);
+  QVERIFY2(reparsed.ok, reparsed.error_message.c_str());
+}
+
+void StudioViewModelTest::testRedBlueSelfTestStateMachineAuditOnlyAndKillSwitch() {
+  auto personal = std::make_unique<MockControlPlaneClient>(StudioMode::kPersonalLocal);
+  auto* personalRaw = personal.get();
+  auto enterprise =
+      std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
+  StudioController ctrl(std::move(personal), std::move(enterprise));
+
+  QString copiedReceipt;
+  ctrl.setClipboardCallbacksForTest(
+      []() { return QString(); },
+      [&](const QString& text) { copiedReceipt = text; });
+
+  // Capture outbound synthetic probes while delegating to real L1B mock evaluator.
+  std::vector<GatewayHttpProbeRequest> capturedReqs;
+  ctrl.setSelfTestProbeExecutorForTest(
+      [&](const GatewayHttpProbeRequest& req) -> GatewayHttpProbeResponse {
+        capturedReqs.push_back(req);
+        return executeMockGatewayHttpProbe(req,
+                                           ctrl.listenHost(),
+                                           defaultDemoUpstreams(),
+                                           defaultDemoAgents(),
+                                           ctrl.auditOnly(),
+                                           ctrl.killSwitchActive());
+      });
+
+  // 1. Normal fail_closed mode: all 3 stages MUST pass green & emit copyable receipt.
+  QVERIFY(ctrl.runSelfTestStage(QStringLiteral("all")));
+  QVERIFY(ctrl.selfTestAllPassed());
+  QVERIFY(!ctrl.selfTestHasWarning());
+  const QVariantList stagesOk = ctrl.selfTestStages();
+  QCOMPARE(stagesOk.size(), 3);
+  QCOMPARE(stagesOk[0].toMap().value(QStringLiteral("status")).toString(),
+           QStringLiteral("pass"));
+  QCOMPARE(stagesOk[1].toMap().value(QStringLiteral("status")).toString(),
+           QStringLiteral("pass"));
+  QCOMPARE(stagesOk[2].toMap().value(QStringLiteral("status")).toString(),
+           QStringLiteral("pass"));
+
+  // Every probe request MUST carry LEXWEIR_SYNTHETIC_CANARY_DO_NOT_USE and synthetic marker.
+  QVERIFY(capturedReqs.size() >= 2);
+  bool sawSyntheticHdr = false;
+  bool sawCanaryInBody = false;
+  bool sawEvilOrigin = false;
+  for (const auto& r : capturedReqs) {
+    if (r.body.contains(QString::fromLatin1(kSyntheticCanaryMarker))) {
+      sawCanaryInBody = true;
+    }
+    for (const auto& kv : r.headers) {
+      if (kv.first == QLatin1String("X-LexWeir-Synthetic") &&
+          kv.second == QLatin1String("true")) {
+        sawSyntheticHdr = true;
+      }
+      if (kv.first == QLatin1String("Origin") &&
+          kv.second == QLatin1String("https://evil.example")) {
+        sawEvilOrigin = true;
+      }
+    }
+  }
+  QVERIFY(sawSyntheticHdr);
+  QVERIFY(sawCanaryInBody);
+  QVERIFY(sawEvilOrigin);
+
+  // Receipt generated & copyable; synthetic trace tagged synthetic_self_test: true
+  // and excluded when hideSynthetic == true.
+  QVERIFY(!ctrl.selfTestReceipt().isEmpty());
+  QVERIFY(ctrl.selfTestReceipt().contains(QStringLiteral("3/3")));
+  QVERIFY(ctrl.selfTestReceipt().contains(QString::fromLatin1(kSyntheticCanaryMarker)));
+  QVERIFY(ctrl.copySelfTestReceipt());
+  QCOMPARE(copiedReceipt, ctrl.selfTestReceipt());
+
+  const TrafficListOutcome withSyn =
+      personalRaw->queryTrafficList(TrafficListQueryFilter{.hideSynthetic = false});
+  const TrafficListOutcome withoutSyn =
+      personalRaw->queryTrafficList(TrafficListQueryFilter{.hideSynthetic = true});
+  QVERIFY(withSyn.items.size() > withoutSyn.items.size());
+  QVERIFY(withSyn.items.front().syntheticSelfTest);
+
+  // 2. audit_only=true mode: Stage 1 MUST return amber "warn" (NEVER false-green "pass")
+  //    and MUST NOT produce a green pass receipt!
+  personalRaw->setAuditOnly(true);
+  ctrl.refreshFromControlPlane(/*preserveLocalDraft=*/false);
+  QVERIFY(ctrl.auditOnly());
+  QVERIFY(!ctrl.runSelfTestStage(QStringLiteral("all")));
+  const QVariantList stagesAudit = ctrl.selfTestStages();
+  QCOMPARE(stagesAudit[0].toMap().value(QStringLiteral("status")).toString(),
+           QStringLiteral("warn"));
+  QVERIFY(stagesAudit[0]
+              .toMap()
+              .value(QStringLiteral("badge"))
+              .toString()
+              .contains(QStringLiteral("WARN")));
+  QVERIFY(ctrl.selfTestHasWarning());
+  QVERIFY(!ctrl.selfTestAllPassed());
+  QVERIFY(ctrl.selfTestReceipt().isEmpty());
+  QVERIFY(!ctrl.copySelfTestReceipt());
+
+  // 3. Kill Switch active: MUST pause/block self-test (no false-green).
+  personalRaw->setAuditOnly(false);
+  ctrl.refreshFromControlPlane(/*preserveLocalDraft=*/false);
+  QVERIFY(ctrl.toggleKillSwitch());
+  QVERIFY(ctrl.killSwitchActive());
+  QVERIFY(!ctrl.runSelfTestStage(QStringLiteral("all")));
+  QVERIFY(!ctrl.selfTestAllPassed());
+  QVERIFY(ctrl.selfTestReceipt().isEmpty());
+  QVERIFY(!ctrl.selfTestBlockedReason().isEmpty());
+  QCOMPARE(ctrl.selfTestStages()[0].toMap().value(QStringLiteral("status")).toString(),
+           QStringLiteral("blocked"));
+
+  // Resume Kill Switch, then verify Disconnected also blocks cleanly.
+  QVERIFY(ctrl.toggleKillSwitch());
+  personalRaw->setDisconnected(true, QStringLiteral("daemon stopped"));
+  ctrl.refreshFromControlPlane(/*preserveLocalDraft=*/true);
+  QVERIFY(!ctrl.connected());
+  QVERIFY(!ctrl.runSelfTestStage(QStringLiteral("all")));
+  QVERIFY(!ctrl.selfTestAllPassed());
+
+  // 4. Real loopback QTcpServer + executeLoopbackGatewayHttpProbe verification
+  //    (plus fail-closed rejection of non-loopback probe hosts).
+  const GatewayHttpProbeResponse nonLoopbackResp =
+      executeLoopbackGatewayHttpProbe(GatewayHttpProbeRequest{
+          .host = QStringLiteral("evil.example"),
+          .port = 80,
+          .method = QStringLiteral("GET"),
+          .path = QStringLiteral("/healthz"),
+      });
+  QVERIFY(!nonLoopbackResp.connected);
+  QVERIFY(nonLoopbackResp.errorMessage.contains(QStringLiteral("fail_closed")));
+
+  QTcpServer stubGw;
+  QVERIFY(stubGw.listen(QHostAddress::LocalHost, 0));
+  const int gwPort = stubGw.serverPort();
+  QObject::connect(&stubGw, &QTcpServer::newConnection, [&]() {
+    QTcpSocket* conn = stubGw.nextPendingConnection();
+    if (!conn) return;
+    QObject::connect(conn, &QTcpSocket::readyRead, [conn]() {
+      const QByteArray raw = conn->readAll();
+      QByteArray response;
+      if (raw.contains("Origin: https://evil.example")) {
+        response =
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+            "{\"error\":{\"message\":\"lexweir fail_closed: dns_rebinding_blocked\"}}";
+      } else if (raw.contains("@confidential") && raw.contains(".env.prod")) {
+        response =
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+            "{\"error\":{\"message\":\"lexweir fail_closed: confidential_blocked_on_web_sidecar\"}}";
+      } else {
+        response =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+            "{\"status\":\"ok\"}";
+      }
+      conn->write(response);
+      conn->flush();
+      conn->disconnectFromHost();
+    });
+  });
+
+  SelfTestStageResult liveS1;
+  SelfTestStageResult liveS2;
+  QThread probeThread;
+  QEventLoop probeLoop;
+  QObject::connect(&probeThread, &QThread::started, [&]() {
+    liveS1 = runSelfTestStage1ConfidentialFence(
+        QStringLiteral("127.0.0.1"),
+        gwPort,
+        /*auditOnly=*/false,
+        defaultDemoUpstreams(),
+        defaultDemoAgents(),
+        executeLoopbackGatewayHttpProbe);
+    liveS2 = runSelfTestStage2HeaderStripAndDnsRebinding(
+        QStringLiteral("127.0.0.1"), gwPort, executeLoopbackGatewayHttpProbe);
+    QMetaObject::invokeMethod(&probeLoop, &QEventLoop::quit, Qt::QueuedConnection);
+  });
+  probeThread.start();
+  probeLoop.exec();
+  probeThread.quit();
+  probeThread.wait();
+
+  QCOMPARE(liveS1.status, QStringLiteral("pass"));
+  QCOMPARE(liveS2.status, QStringLiteral("pass"));
+}
+
+void StudioViewModelTest::testProductionXRayZeroPlaintextAndSandboxMemoryWipe() {
+  // 1. Production X-Ray ViewModel MUST NEVER expose plaintext keys/cookies/bodies,
+  //    even if fed malformed header strings with embedded secret values.
+  RedactedTrafficItem blockedTrace;
+  blockedTrace.seq = 1001;
+  blockedTrace.policyRev = 14;
+  blockedTrace.allowed = false;
+  blockedTrace.rejectHttpStatus = 400;
+  blockedTrace.rejectCode = QStringLiteral("confidential_blocked_on_web_sidecar");
+  blockedTrace.agent = QStringLiteral("zcode");
+  blockedTrace.ingressProto = QStringLiteral("openai_chat");
+  blockedTrace.egressProto = QStringLiteral("openai_chat");
+  blockedTrace.effectiveAuthMode = QStringLiteral("replace");
+  blockedTrace.upstreamId = QStringLiteral("local_gemini_web");
+  blockedTrace.trustTier = QStringLiteral("web_session_sidecar");
+  blockedTrace.confidentialRuleKind = QStringLiteral("pem_private_key");
+  // Inject a malformed value suffix to prove defense-in-depth name-only stripping.
+  blockedTrace.strippedHeaders = {
+      QStringLiteral("Authorization: Bearer sk-ant-SECRET_MUST_NEVER_APPEAR"),
+      QStringLiteral("x-api-key: sk-live-ANOTHER_SECRET_999999"),
+  };
+
+  const QVariantMap blockedVm = buildProductionXRayViewModel(blockedTrace);
+  QVERIFY(blockedVm.value(QStringLiteral("zeroPlaintextEnforced")).toBool());
+  QVERIFY(blockedVm.value(QStringLiteral("blockedZeroEgress")).toBool());
+  QCOMPARE(blockedVm.value(QStringLiteral("shieldHeadline")).toString(),
+           QStringLiteral("0 Bytes Sent to Upstream"));
+  QVERIFY(blockedVm.value(QStringLiteral("egressHeaderLines")).toString().isEmpty());
+  QVERIFY(blockedVm.value(QStringLiteral("egressSkeletonJson")).toString().isEmpty());
+  QCOMPARE(blockedVm.value(QStringLiteral("strippedHeaders")).toStringList(),
+           QStringList({QStringLiteral("Authorization"), QStringLiteral("x-api-key")}));
+  QVERIFY(productionXRayContainsZeroPlaintext(blockedVm));
+  QVERIFY(!blockedVm.value(QStringLiteral("ingressHeaderLines"))
+               .toString()
+               .contains(QStringLiteral("SECRET_MUST_NEVER_APPEAR")));
+
+  // Allowed trace renders egress replacement state and zero plaintext.
+  RedactedTrafficItem allowedTrace = blockedTrace;
+  allowedTrace.allowed = true;
+  allowedTrace.httpStatus = 200;
+  allowedTrace.rejectHttpStatus = 0;
+  allowedTrace.rejectCode.clear();
+  allowedTrace.trustTier = QStringLiteral("enterprise_zdr");
+  allowedTrace.confidentialRuleKind = QStringLiteral("none");
+  const QVariantMap allowedVm = buildProductionXRayViewModel(allowedTrace);
+  QVERIFY(!allowedVm.value(QStringLiteral("blockedZeroEgress")).toBool());
+  QVERIFY(allowedVm.value(QStringLiteral("egressHeaderLines"))
+              .toString()
+              .contains(QStringLiteral("VAULT_CRED_REPLACED")));
+  QVERIFY(productionXRayContainsZeroPlaintext(allowedVm));
+
+  // 2. Policy Drill Sandbox: 3 synthetic presets, T0..T3 trust fence toggling,
+  //    and automatic physical memory wipe on page/sub-tab navigation!
+  auto personal = std::make_unique<MockControlPlaneClient>(StudioMode::kPersonalLocal);
+  auto enterprise =
+      std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
+  StudioController ctrl(std::move(personal), std::move(enterprise));
+
+  QCOMPARE(ctrl.sandboxPresets().size(), 3);
+  ctrl.setActivePage(QStringLiteral("sandbox"));
+  ctrl.setSandboxTab(QStringLiteral("xray"));
+
+  // Preset 1: env_key on T2 -> blocked 400; switching to T1 -> allowed with vault preview
+  ctrl.selectSandboxPreset(QStringLiteral("env_key"));
+  QVERIFY(ctrl.sandboxResult().value(QStringLiteral("blocked")).toBool());
+  QCOMPARE(ctrl.sandboxResult().value(QStringLiteral("rejectHttpStatus")).toInt(), 400);
+  QVERIFY(ctrl.sandboxResult()
+              .value(QStringLiteral("strippedHeaders"))
+              .toStringList()
+              .contains(QStringLiteral("Authorization")));
+
+  ctrl.setSandboxTargetTier(QStringLiteral("enterprise_zdr"));
+  QVERIFY(!ctrl.sandboxResult().value(QStringLiteral("blocked")).toBool());
+  QVERIFY(ctrl.sandboxResult().value(QStringLiteral("vaultMatchCount")).toInt() >= 1);
+  QVERIFY(ctrl.sandboxResult()
+              .value(QStringLiteral("egressBodyPreview"))
+              .toString()
+              .contains(QStringLiteral("__LEXW_SEC_0001_")));
+
+  // Preset 2: pem_conf on T3 -> blocked 400 confidential_blocked_on_web_sidecar
+  ctrl.selectSandboxPreset(QStringLiteral("pem_conf"));
+  QVERIFY(ctrl.sandboxResult().value(QStringLiteral("blocked")).toBool());
+  QCOMPARE(ctrl.sandboxResult().value(QStringLiteral("rejectCode")).toString(),
+           QStringLiteral("confidential_blocked_on_web_sidecar"));
+
+  // Preset 3: high_entropy on T1 -> allowed & captures synthetic whsec_ / AKIA tokens
+  ctrl.selectSandboxPreset(QStringLiteral("high_entropy"));
+  QVERIFY(!ctrl.sandboxResult().value(QStringLiteral("blocked")).toBool());
+  QVERIFY(ctrl.sandboxResult().value(QStringLiteral("vaultMatchCount")).toInt() >= 2);
+
+  // Navigating away from sandbox page MUST wipe all synthetic plaintext from memory.
+  ctrl.setSandboxBody(QStringLiteral("// custom synthetic secret sk-ant-SYNTHETIC_TEMP_1234567890"));
+  QVERIFY(!ctrl.sandboxBody().isEmpty());
+  ctrl.setActivePage(QStringLiteral("pools"));
+  QVERIFY(ctrl.sandboxHeaders().isEmpty());
+  QVERIFY(ctrl.sandboxBody().isEmpty());
+  QVERIFY(!ctrl.sandboxResult().value(QStringLiteral("hasInput")).toBool());
+
+  // Leaving the "xray" sub-tab inside sandbox MUST also wipe memory.
+  ctrl.setActivePage(QStringLiteral("sandbox"));
+  ctrl.setSandboxTab(QStringLiteral("xray"));
+  ctrl.selectSandboxPreset(QStringLiteral("pem_conf"));
+  QVERIFY(!ctrl.sandboxBody().isEmpty());
+  ctrl.setSandboxTab(QStringLiteral("drill"));
+  QVERIFY(ctrl.sandboxHeaders().isEmpty());
+  QVERIFY(ctrl.sandboxBody().isEmpty());
 }
 
 void StudioViewModelTest::testQmlMainWindowInstantiationHeadless() {
@@ -973,8 +1472,44 @@ void StudioViewModelTest::testQmlMainWindowInstantiationHeadless() {
   QCoreApplication::processEvents();
   maybeGrab(QStringLiteral("03-enterprise-locked.png"));
 
+  // Normal state: Sandbox — 60s Red/Blue Drill (3/3 pass + receipt) & Production X-Ray Drawer
+  ctrl.switchMode(QStringLiteral("personal"));
+  ctrl.openQuickSelfTest();
+  ctrl.runSelfTestStage(QStringLiteral("all"));
+  QCoreApplication::processEvents();
+  maybeGrab(QStringLiteral("05-sandbox-drill-pass.png"));
+
+  // Audit-Only warning state in Red/Blue Drill (amber warn, never false-green)
+  personalRaw->setAuditOnly(true);
+  ctrl.refreshFromControlPlane(/*preserveLocalDraft=*/false);
+  ctrl.runSelfTestStage(QStringLiteral("all"));
+  QCoreApplication::processEvents();
+  maybeGrab(QStringLiteral("05b-sandbox-drill-audit-warn.png"));
+  personalRaw->setAuditOnly(false);
+  ctrl.refreshFromControlPlane(/*preserveLocalDraft=*/false);
+
+  ctrl.openProductionXRayDrawer();
+  QCoreApplication::processEvents();
+  maybeGrab(QStringLiteral("06-production-xray-blocked-shield.png"));
+
+  ctrl.closeProductionXRayDrawer();
+  ctrl.setSandboxTab(QStringLiteral("xray"));
+  ctrl.selectSandboxPreset(QStringLiteral("env_key"));
+  QCoreApplication::processEvents();
+  maybeGrab(QStringLiteral("07-sandbox-xray-drill.png"));
+
+  ctrl.setSandboxTab(QStringLiteral("pack"));
+  ctrl.previewSampleTeamPack(QStringLiteral("clean"));
+  QCoreApplication::processEvents();
+  maybeGrab(QStringLiteral("08-sandbox-pack-clean-diff.png"));
+
+  ctrl.previewSampleTeamPack(QStringLiteral("poisoned"));
+  QCoreApplication::processEvents();
+  maybeGrab(QStringLiteral("09-sandbox-pack-poisoned-reject.png"));
+
   // Empty & Error states: Personal mode -> delete upstreams (empty lane + dangling error) + disconnected banner
   ctrl.switchMode(QStringLiteral("personal"));
+  ctrl.setActivePage(QStringLiteral("pools"));
   ctrl.deleteUpstream(QStringLiteral("corp_vllm_internal"));
   ctrl.deleteUpstream(QStringLiteral("external_web2api_high"));
   personalRaw->setDisconnected(true, QStringLiteral("lexweird socket offline"));

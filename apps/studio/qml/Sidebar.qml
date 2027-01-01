@@ -140,15 +140,69 @@ Rectangle {
             }
         }
 
-        // MVP 1.1 Placeholder Entries (Out of Scope for MVP 1.0)
+        // MVP 1.1 Active & Reserved Observability Entries
         Text {
-            text: "MVP 1.1 预留观测面"
+            text: "MVP 1.1 观测与安全闭环"
             color: Theme.textMuted
             font.pixelSize: 11
             font.weight: Font.DemiBold
             leftPadding: 10
             topPadding: 14
             bottomPadding: 4
+        }
+
+        // Nav 3: Policy Drill Sandbox, Red/Blue Self-Test & Team Pack (Active)
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 34
+            radius: 8
+            color: (studio && studio.activePage === "sandbox")
+                   ? Theme.accentSoft
+                   : (sandboxHover.containsMouse ? Theme.bgSurface : "transparent")
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                spacing: 6
+
+                Text {
+                    text: "🧪 演练与红蓝自检"
+                    color: (studio && studio.activePage === "sandbox") ? Theme.accentText : Theme.textSecondary
+                    font.pixelSize: 12
+                    font.weight: (studio && studio.activePage === "sandbox") ? Font.DemiBold : Font.Medium
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                }
+
+                Rectangle {
+                    radius: 9
+                    color: (studio && studio.selfTestAllPassed)
+                           ? Theme.greenSoft
+                           : ((studio && studio.selfTestHasWarning) ? Theme.amberSoft : Theme.bgSurface2)
+                    implicitWidth: sandboxBadgeText.implicitWidth + 12
+                    implicitHeight: 18
+                    Text {
+                        id: sandboxBadgeText
+                        anchors.centerIn: parent
+                        text: (studio && studio.selfTestAllPassed)
+                              ? "3/3"
+                              : ((studio && studio.selfTestHasWarning) ? "WARN" : "v1.1")
+                        color: (studio && studio.selfTestAllPassed)
+                               ? Theme.green
+                               : ((studio && studio.selfTestHasWarning) ? Theme.amber : Theme.textMuted)
+                        font.pixelSize: 10
+                    }
+                }
+            }
+
+            MouseArea {
+                id: sandboxHover
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: studio.setActivePage("sandbox")
+            }
         }
 
         Repeater {
@@ -160,10 +214,6 @@ Rectangle {
                 {
                     label: "📜 审计回放",
                     hint: "MVP 1.1 规划：不可篡改审计回放（读取 RocksDB cf_audit_meta）"
-                },
-                {
-                    label: "🧪 策略演练沙盒",
-                    hint: "MVP 1.1 规划：策略演练沙盒（实时预览 __LEXW_SEC_XXXX_ 脱敏与路由命中）"
                 }
             ]
 
@@ -211,6 +261,28 @@ Rectangle {
         }
 
         Item { Layout.fillHeight: true }
+
+        // Quick 60s Red/Blue Self-Test Shortcut
+        Button {
+            Layout.fillWidth: true
+            Layout.bottomMargin: 4
+            text: "🛡️ 60 秒红蓝安全体检"
+            onClicked: studio.openQuickSelfTest()
+            contentItem: Text {
+                text: parent.text
+                color: Theme.green
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+            }
+            background: Rectangle {
+                radius: 7
+                implicitHeight: 32
+                color: parent.hovered ? "#3034d399" : Theme.greenSoft
+                border.color: Theme.greenBorder
+            }
+        }
 
         // Bottom Storage / Backend Info Card
         Rectangle {

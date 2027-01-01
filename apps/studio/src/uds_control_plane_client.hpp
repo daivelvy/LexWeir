@@ -45,6 +45,8 @@ class LocalUdsControlPlaneClient final : public ControlPlaneClient {
       bool forceOverwriteDrift = false) override;
   [[nodiscard]] HostingActionOutcome restoreAgentHosting(
       const QString& agentId) override;
+  [[nodiscard]] TrafficListOutcome queryTrafficList(
+      const TrafficListQueryFilter& filter = {}) override;
 
   [[nodiscard]] static QString resolveDefaultSocketPath();
   [[nodiscard]] static QString resolveDefaultTokenPath(const QString& socketPath);

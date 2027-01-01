@@ -29,7 +29,8 @@ namespace {
 MockControlPlaneClient::MockControlPlaneClient(StudioMode mode)
     : mode_(mode),
       upstreams_(defaultDemoUpstreams()),
-      agents_(defaultDemoAgents()) {
+      agents_(defaultDemoAgents()),
+      trafficTraces_(defaultDemoTrafficTraces()) {
   for (const auto& u : upstreams_) {
     credentialMasks_.insert(u.id, u.credMask);
   }
@@ -452,6 +453,72 @@ HostingActionOutcome MockControlPlaneClient::restoreAgentHosting(
   out.ok = false;
   out.errorMessage = QStringLiteral("未知 Agent: %1").arg(agentId);
   return out;
+}
+
+TrafficListOutcome MockControlPlaneClient::queryTrafficList(
+    const TrafficListQueryFilter& filter) {
+  TrafficListOutcome out;
+  out.activeRev = activeRev_;
+  if (disconnected_) {
+    out.ok = false;
+    out.transportError = true;
+    out.errorMessage = disconnectReason_;
+    return out;
+  }
+
+  out.ok = true;
+  const int limit = std::clamp(filter.limit, 1, 500);
+  for (const auto& t : trafficTraces_) {
+    if (filter.hideSynthetic && t.syntheticSelfTest) {
+      continue;
+    }
+    if (!filter.agent.isEmpty() && filter.agent != QLatin1String("all") &&
+        t.agent != filter.agent) {
+      continue;
+    }
+    if (filter.statusFilter == QLatin1String("blocked") && t.allowed) {
+      continue;
+    }
+    if (filter.statusFilter == QLatin1String("failover_429") &&
+        !t.sameTierFailover) {
+      continue;
+    }
+    if (filter.statusFilter == QLatin1String("confidential") &&
+        t.confidentialRuleKind == QLatin1String("none")) {
+      continue;
+    }
+    if (filter.afterSeq > 0 && t.seq >= filter.afterSeq) {
+      continue;
+    }
+    ++out.totalMatched;
+    if (static_cast<int>(out.items.size()) < limit) {
+      out.items.push_back(t);
+    } else {
+      out.hasMore = true;
+    }
+  }
+  if (!out.items.empty()) {
+    out.nextAfterSeq = out.items.back().seq;
+  }
+  return out;
+}
+
+void MockControlPlaneClient::recordSyntheticTraceForMock(
+    const RedactedTrafficItem& trace) {
+  RedactedTrafficItem item = trace;
+  quint64 maxSeq = 9842;
+  for (const auto& existing : trafficTraces_) {
+    if (existing.seq > maxSeq) {
+      maxSeq = existing.seq;
+    }
+  }
+  item.seq = maxSeq + 1;
+  item.policyRev = activeRev_;
+  item.syntheticSelfTest = true;
+  trafficTraces_.insert(trafficTraces_.begin(), std::move(item));
+  if (trafficTraces_.size() > 100) {
+    trafficTraces_.resize(100);
+  }
 }
 
 void MockControlPlaneClient::setDisconnected(bool disconnected, QString reason) {

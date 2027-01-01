@@ -168,11 +168,84 @@ struct HostingActionOutcome {
   QString errorMessage;
 };
 
+// Strictly zero-plaintext production traffic summary mirroring
+// lexweir::policy::TrafficTraceSummary (Op 7 query_traffic_list).
+// Compile-time safety fence: NEVER stores prompt plaintext, source code,
+// raw HTTP header values, API keys, cookies, or PEM private keys.
+struct RedactedTrafficItem {
+  quint64 seq{0};
+  qint64 timestampUnixMs{0};
+  quint64 policyRev{0};
+  bool allowed{true};
+  int rejectHttpStatus{0};
+  QString rejectCode;
+  bool auditLoggedConfidential{false};
+  QString agent;
+  QString ingressProto{QStringLiteral("openai_chat")};
+  QString egressProto{QStringLiteral("openai_chat")};
+  QString toolMode{QStringLiteral("native")};
+  QString effectiveAuthMode{QStringLiteral("replace")};
+  bool stripClientCredentials{false};
+  QString strippedSubpath;
+  QString forwardedTarget;
+  QString upstreamId;
+  QString trustTier{QStringLiteral("personal_paid")};
+  bool failedOver{false};
+  bool sameTierFailover{false};
+  QString failoverFromUpstream;
+  bool blockedCrossTier{false};
+  int httpStatus{200};
+  QString modelIn;
+  QString modelOut;
+  QString effortIn;
+  QString effortOut;
+  // Header NAMES only (never header values).
+  QStringList strippedHeaders;
+  QString confidentialRuleKind{QStringLiteral("none")};
+  bool syntheticSelfTest{false};
+  quint64 gatewayOverheadUs{0};
+  quint64 ttftMs{0};
+  quint64 totalMs{0};
+  quint64 promptTokens{0};
+  quint64 completionTokens{0};
+  quint64 reasoningTokens{0};
+  quint64 cacheReadTokens{0};
+  quint64 totalTokens{0};
+  quint64 systemBytes{0};
+  quint64 toolsBytes{0};
+  quint64 historyBytes{0};
+  quint64 currentTurnBytes{0};
+  quint32 shimmedToolCalls{0};
+
+  [[nodiscard]] QVariantMap toSummaryVariantMap() const;
+};
+
+struct TrafficListQueryFilter {
+  QString agent;
+  QString statusFilter{QStringLiteral("all")};
+  bool hideSynthetic{false};
+  quint64 afterSeq{0};
+  int limit{50};
+};
+
+struct TrafficListOutcome {
+  bool ok{false};
+  bool transportError{false};
+  quint64 activeRev{0};
+  quint64 totalMatched{0};
+  quint64 nextAfterSeq{0};
+  bool hasMore{false};
+  quint64 droppedTraceCount{0};
+  QString errorMessage;
+  std::vector<RedactedTrafficItem> items;
+};
+
 // Pure helpers shared between ViewModel, IPC clients, and QtTest unit tests.
 [[nodiscard]] bool isTierConfidentialCapable(const QString& tierId) noexcept;
 [[nodiscard]] int trustTierRank(const QString& tierId) noexcept;
 [[nodiscard]] QString trustTierCode(const QString& tierId);
 [[nodiscard]] QString trustTierDisplayName(const QString& tierId);
+[[nodiscard]] bool isLoopbackHostString(const QString& host) noexcept;
 
 [[nodiscard]] LiveRoutePreview computeLiveRoutePreview(
     const AgentRouteItem& route,
@@ -203,5 +276,6 @@ struct HostingActionOutcome {
 
 [[nodiscard]] std::vector<UpstreamItem> defaultDemoUpstreams();
 [[nodiscard]] std::vector<AgentRouteItem> defaultDemoAgents();
+[[nodiscard]] std::vector<RedactedTrafficItem> defaultDemoTrafficTraces();
 
 }  // namespace lexweir::studio

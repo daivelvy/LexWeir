@@ -16,21 +16,48 @@ Item {
             y: 18
             spacing: 14
 
-            ColumnLayout {
+            RowLayout {
                 Layout.fillWidth: true
-                spacing: 2
-                Text {
-                    text: "Agent 接入与路由 (Agents & Routing)"
-                    color: Theme.textPrimary
-                    font.pixelSize: 17
-                    font.weight: Font.DemiBold
-                }
-                Text {
-                    text: "支持零侵入 lexweir wrap 与可逆托管双模式；配置变更编译为 RCU 路由快照。"
-                    color: Theme.textSecondary
-                    font.pixelSize: 12
-                    wrapMode: Text.WordWrap
+                spacing: 10
+                ColumnLayout {
                     Layout.fillWidth: true
+                    spacing: 2
+                    Text {
+                        text: "Agent 接入与路由 (Agents & Routing)"
+                        color: Theme.textPrimary
+                        font.pixelSize: 17
+                        font.weight: Font.DemiBold
+                    }
+                    Text {
+                        text: "支持零侵入 lexweir wrap 与可逆托管双模式；配置变更编译为 RCU 路由快照。"
+                        color: Theme.textSecondary
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                    }
+                }
+
+                Button {
+                    text: "📦 团队配置包 (.lexweir-pack)"
+                    onClicked: {
+                        studio.setActivePage("sandbox")
+                        studio.setSandboxTab("pack")
+                    }
+                    contentItem: Text {
+                        text: parent.text
+                        color: Theme.accentText
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        radius: 6
+                        implicitWidth: 184
+                        implicitHeight: 30
+                        color: parent.hovered ? "#355b8cff" : Theme.accentSoft
+                        border.color: Theme.accent
+                    }
                 }
             }
 

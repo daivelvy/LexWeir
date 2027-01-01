@@ -41,10 +41,14 @@ class MockControlPlaneClient final : public ControlPlaneClient {
       bool forceOverwriteDrift = false) override;
   [[nodiscard]] HostingActionOutcome restoreAgentHosting(
       const QString& agentId) override;
+  [[nodiscard]] TrafficListOutcome queryTrafficList(
+      const TrafficListQueryFilter& filter = {}) override;
+  void recordSyntheticTraceForMock(const RedactedTrafficItem& trace) override;
 
   // Deterministic fault injection hooks for QtTest degraded/error path coverage.
   void setDisconnected(bool disconnected,
                        QString reason = QStringLiteral("lexweird UDS socket unreachable"));
+  void setAuditOnly(bool auditOnly) noexcept { auditOnly_ = auditOnly; }
   void setRejectNextPublish(QString errorCode, int errorLine, QString errorMessage);
   [[nodiscard]] int publishCallCount() const noexcept { return publishCalls_; }
   [[nodiscard]] QString lastPublishedYaml() const { return lastPublishedYaml_; }
@@ -69,6 +73,7 @@ class MockControlPlaneClient final : public ControlPlaneClient {
 
   std::vector<UpstreamItem> upstreams_;
   std::vector<AgentRouteItem> agents_;
+  std::vector<RedactedTrafficItem> trafficTraces_;
   QMap<QString, QString> credentialMasks_;
   int publishCalls_{0};
   QString lastPublishedYaml_;
