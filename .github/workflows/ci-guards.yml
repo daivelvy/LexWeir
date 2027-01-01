@@ -62,6 +62,7 @@ jobs:
           bash scripts/agent/claim_issue_test.sh
           bash scripts/agent/merge_pr_test.sh
           bash scripts/agent/run_worker_queue_test.sh
+          bash scripts/agent/merge_train_test.sh
 
       - name: Verify CMake LEXWEIR_GUARDS_ONLY Target Graph & Full CTest Suite
         run: |
