@@ -2,9 +2,11 @@
 
 #include "control_plane_client.hpp"
 #include "studio_types.hpp"
+#include "traffic_viewmodel.hpp"
 
 #include <QObject>
 #include <QString>
+#include <QTimer>
 #include <QVariant>
 #include <QVariantList>
 #include <QVariantMap>
@@ -25,7 +27,14 @@ class StudioController : public QObject {
   Q_PROPERTY(QString connectionError READ connectionError NOTIFY stateChanged)
   Q_PROPERTY(bool gatewayRunning READ gatewayRunning NOTIFY stateChanged)
   Q_PROPERTY(bool killSwitchActive READ killSwitchActive NOTIFY stateChanged)
+  Q_PROPERTY(bool auditOnly READ auditOnly NOTIFY stateChanged)
+  Q_PROPERTY(bool auditOnlyLocked READ auditOnlyLocked NOTIFY stateChanged)
+  Q_PROPERTY(int auditOnlyRemainingSec READ auditOnlyRemainingSec NOTIFY stateChanged)
+  Q_PROPERTY(QString auditOnlyRemainingText READ auditOnlyRemainingText NOTIFY stateChanged)
   Q_PROPERTY(quint64 activeRev READ activeRev NOTIFY stateChanged)
+  Q_PROPERTY(quint64 gatewayOverheadP99Us READ gatewayOverheadP99Us NOTIFY stateChanged)
+  Q_PROPERTY(quint64 droppedTraceCount READ droppedTraceCount NOTIFY stateChanged)
+  Q_PROPERTY(QObject* traffic READ trafficViewModelObject CONSTANT)
   Q_PROPERTY(QString listenHost READ listenHost NOTIFY stateChanged)
   Q_PROPERTY(int listenPort READ listenPort NOTIFY stateChanged)
   Q_PROPERTY(int listenWorkers READ listenWorkers NOTIFY stateChanged)
@@ -88,7 +97,32 @@ class StudioController : public QObject {
   [[nodiscard]] QString connectionError() const { return connectionError_; }
   [[nodiscard]] bool gatewayRunning() const noexcept { return gatewayRunning_; }
   [[nodiscard]] bool killSwitchActive() const noexcept { return killSwitchActive_; }
+  [[nodiscard]] bool auditOnly() const noexcept { return auditOnly_; }
+  [[nodiscard]] bool auditOnlyLocked() const noexcept {
+    return enterpriseMode() ||
+           fieldLockLevel(QStringLiteral("audit_only")) ==
+               lexweir::policy::FieldPermissionLevel::kLocked;
+  }
+  [[nodiscard]] int auditOnlyRemainingSec() const noexcept {
+    return auditOnlyRemainingSec_;
+  }
+  [[nodiscard]] QString auditOnlyRemainingText() const;
   [[nodiscard]] quint64 activeRev() const noexcept { return activeRev_; }
+  [[nodiscard]] quint64 gatewayOverheadP99Us() const noexcept {
+    return gatewayOverheadP99Us_;
+  }
+  [[nodiscard]] quint64 droppedTraceCount() const noexcept {
+    return droppedTraceCount_;
+  }
+  [[nodiscard]] TrafficViewModel* trafficViewModel() noexcept {
+    return trafficVm_.get();
+  }
+  [[nodiscard]] const TrafficViewModel* trafficViewModel() const noexcept {
+    return trafficVm_.get();
+  }
+  [[nodiscard]] QObject* trafficViewModelObject() noexcept {
+    return trafficVm_.get();
+  }
   [[nodiscard]] QString listenHost() const { return listenHost_; }
   [[nodiscard]] int listenPort() const noexcept { return listenPort_; }
   [[nodiscard]] int listenWorkers() const noexcept { return listenWorkers_; }
@@ -144,7 +178,10 @@ class StudioController : public QObject {
   Q_INVOKABLE void switchMode(const QString& mode);
   Q_INVOKABLE void refreshFromControlPlane(bool preserveLocalDraft = true);
   Q_INVOKABLE void setActivePage(const QString& page);
+  Q_INVOKABLE void navigateToAgentRoute(const QString& agentId);
+  Q_INVOKABLE void navigateToUpstreamPool(const QString& upstreamId);
   Q_INVOKABLE bool toggleKillSwitch();
+  Q_INVOKABLE bool setAuditOnlyMode(bool enabled, int durationMinutes = 15);
   Q_INVOKABLE bool toggleNoCrossTierFailover();
   Q_INVOKABLE void discardChanges();
   Q_INVOKABLE bool validateAndApplyChanges();
@@ -238,14 +275,19 @@ class StudioController : public QObject {
   std::unique_ptr<ControlPlaneClient> enterpriseClient_;
   StudioMode mode_{StudioMode::kPersonalLocal};
 
-  QString activePage_{QStringLiteral("pools")};
+  QString activePage_{QStringLiteral("traffic")};
   bool connected_{false};
   QString connectionError_;
   bool gatewayRunning_{false};
   bool killSwitchActive_{false};
   bool auditOnly_{false};
+  int auditOnlyRemainingSec_{0};
+  QTimer auditOnlyCountdownTimer_;
   bool noCrossTierFailover_{true};
   quint64 activeRev_{1};
+  quint64 gatewayOverheadP99Us_{140};
+  quint64 droppedTraceCount_{0};
+  std::unique_ptr<TrafficViewModel> trafficVm_;
   QString listenHost_{QStringLiteral("127.0.0.1")};
   int listenPort_{3425};
   int listenWorkers_{4};

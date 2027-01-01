@@ -38,6 +38,55 @@ StudioController::StudioController(
     : QObject(parent),
       personalClient_(std::move(personalClient)),
       enterpriseClient_(std::move(enterpriseClient)) {
+  auditOnlyCountdownTimer_.setInterval(1000);
+  auditOnlyCountdownTimer_.setSingleShot(false);
+  connect(&auditOnlyCountdownTimer_, &QTimer::timeout, this, [this]() {
+    if (!auditOnly_) {
+      auditOnlyCountdownTimer_.stop();
+      auditOnlyRemainingSec_ = 0;
+      return;
+    }
+    if (auditOnlyRemainingSec_ > 1) {
+      --auditOnlyRemainingSec_;
+      emit stateChanged();
+      return;
+    }
+    auditOnlyCountdownTimer_.stop();
+    auditOnlyRemainingSec_ = 0;
+    (void)setAuditOnlyMode(false, 0);
+  });
+
+  TrafficHostCallbacks cb;
+  cb.activeClient = [this]() { return activeClient(); };
+  cb.isEnterpriseMode = [this]() { return enterpriseMode(); };
+  cb.isConnected = [this]() { return connected_; };
+  cb.isAuditOnly = [this]() { return auditOnly_; };
+  cb.isAuditOnlyLocked = [this]() { return auditOnlyLocked(); };
+  cb.isUpstreamLocked = [this](const QString& upId) { return isUpstreamLocked(upId); };
+  cb.onTransportDisconnected = [this](const QString& err) {
+    connected_ = false;
+    gatewayRunning_ = false;
+    connectionError_ = err;
+    emit stateChanged();
+  };
+  cb.onSetAuditOnly = [this](bool enabled, int durationMin) {
+    return setAuditOnlyMode(enabled, durationMin);
+  };
+  cb.onToggleKillSwitch = [this]() { return toggleKillSwitch(); };
+  cb.onJumpAgentRoute = [this](const QString& agentId) {
+    navigateToAgentRoute(agentId);
+  };
+  cb.onJumpUpstreamPool = [this](const QString& upId) {
+    navigateToUpstreamPool(upId);
+  };
+  cb.onProbeUpstream = [this](const QString& upId) { return probeUpstream(upId); };
+  cb.onCopyWrapCommand = [this](const QString& agentId) {
+    copyToClipboard(buildAgentWrapCommand(agentId),
+                    QStringLiteral("Wrap 命令 (%1)").arg(agentDisplayNameForId(agentId)));
+  };
+  cb.onShowToast = [this](const QString& msg) { showToast(msg); };
+  trafficVm_ = std::make_unique<TrafficViewModel>(std::move(cb), this);
+
   refreshFromControlPlane(/*preserveLocalDraft=*/false);
   if (selectedUpstreamId_.isEmpty() && !upstreams_.empty()) {
     for (const auto& u : upstreams_) {
@@ -49,6 +98,10 @@ StudioController::StudioController(
     if (selectedUpstreamId_.isEmpty()) {
       selectedUpstreamId_ = upstreams_.front().id;
     }
+  }
+  if (trafficVm_) {
+    trafficVm_->refreshTraffic(/*clearExisting=*/true);
+    trafficVm_->setAutoPollActive(activePage_ == QLatin1String("traffic"));
   }
 }
 
@@ -117,6 +170,7 @@ lexweir::policy::FieldPermissionLevel StudioController::fieldLockLevel(
   }
   if (enterpriseMode()) {
     if (fieldPath == QLatin1String("no_cross_tier_failover") ||
+        fieldPath == QLatin1String("audit_only") ||
         fieldPath == QLatin1String("routes[].confidential_min_tier") ||
         fieldPath == QLatin1String("routes[].reasoning_effort_max")) {
       return lexweir::policy::FieldPermissionLevel::kLocked;
@@ -275,6 +329,18 @@ bool StudioController::isAgentBlocked(const QString& agentId) const {
   return enterpriseMode() && a != nullptr && a->enterpriseRestricted;
 }
 
+QString StudioController::auditOnlyRemainingText() const {
+  if (!auditOnly_) {
+    return QStringLiteral("00:00");
+  }
+  const int sec = std::max(0, auditOnlyRemainingSec_);
+  const int mins = sec / 60;
+  const int rem = sec % 60;
+  return QStringLiteral("%1:%2")
+      .arg(mins, 2, 10, QLatin1Char('0'))
+      .arg(rem, 2, 10, QLatin1Char('0'));
+}
+
 void StudioController::switchMode(const QString& mode) {
   const StudioMode target =
       (mode.trimmed().toLower() == QLatin1String("enterprise"))
@@ -284,8 +350,13 @@ void StudioController::switchMode(const QString& mode) {
     return;
   }
   mode_ = target;
+  auditOnlyCountdownTimer_.stop();
+  auditOnlyRemainingSec_ = 0;
   closeModal();
   refreshFromControlPlane(/*preserveLocalDraft=*/false);
+  if (trafficVm_) {
+    trafficVm_->handleHostModeChanged();
+  }
   if (mode_ == StudioMode::kEnterpriseManaged) {
     showToast(QStringLiteral(
         "已切换至 Enterprise · Managed 模式（已启用只读/受限字段锁定）"));
@@ -324,6 +395,10 @@ void StudioController::refreshFromControlPlane(bool preserveLocalDraft) {
       agents_ = defaultDemoAgents();
       saveCommittedBaseline();
     }
+    if (trafficVm_) {
+      trafficVm_->syncHostSnapshotMetrics(
+          gatewayOverheadP99Us_, droppedTraceCount_, /*connected=*/false);
+    }
     emit stateChanged();
     return;
   }
@@ -333,7 +408,13 @@ void StudioController::refreshFromControlPlane(bool preserveLocalDraft) {
   gatewayRunning_ = snap.gatewayRunning;
   killSwitchActive_ = snap.killSwitchActive;
   auditOnly_ = snap.auditOnly;
+  if (!auditOnly_) {
+    auditOnlyCountdownTimer_.stop();
+    auditOnlyRemainingSec_ = 0;
+  }
   activeRev_ = snap.activeRev;
+  gatewayOverheadP99Us_ = snap.gatewayOverheadP99Us;
+  droppedTraceCount_ = snap.droppedTraceCount;
   listenHost_ = snap.listenHost;
   listenPort_ = snap.listenPort;
   listenWorkers_ = std::clamp(snap.listenWorkers, 1, 256);
@@ -353,26 +434,130 @@ void StudioController::refreshFromControlPlane(bool preserveLocalDraft) {
   if (!selectedAgentId_.isEmpty() && findAgent(selectedAgentId_) == nullptr) {
     selectedAgentId_.clear();
   }
+  if (trafficVm_) {
+    trafficVm_->syncHostSnapshotMetrics(
+        gatewayOverheadP99Us_, droppedTraceCount_, /*connected=*/true);
+  }
   emit stateChanged();
 }
 
 void StudioController::setActivePage(const QString& page) {
+  const QString p = page.trimmed().toLower();
   const QString normalized =
-      (page == QLatin1String("agents")) ? QStringLiteral("agents")
-                                        : QStringLiteral("pools");
+      (p == QLatin1String("agents"))
+          ? QStringLiteral("agents")
+          : ((p == QLatin1String("pools")) ? QStringLiteral("pools")
+                                           : QStringLiteral("traffic"));
   if (activePage_ == normalized) {
     return;
   }
   activePage_ = normalized;
   if (activePage_ == QLatin1String("pools")) {
     selectedAgentId_.clear();
-  } else {
+  } else if (activePage_ == QLatin1String("agents")) {
     selectedUpstreamId_.clear();
     if (selectedAgentId_.isEmpty() && !agents_.empty()) {
       selectedAgentId_ = agents_.front().id;
     }
+  } else {
+    selectedAgentId_.clear();
+    selectedUpstreamId_.clear();
+  }
+  if (trafficVm_) {
+    trafficVm_->setAutoPollActive(activePage_ == QLatin1String("traffic"));
   }
   emit stateChanged();
+}
+
+void StudioController::navigateToAgentRoute(const QString& agentId) {
+  setActivePage(QStringLiteral("agents"));
+  if (findAgent(agentId) != nullptr) {
+    selectAgent(agentId);
+    setAgentDrawerTab(QStringLiteral("route"));
+    showToast(QStringLiteral("已定位至 %1 路由配置，可调整信任域或默认上游")
+                  .arg(agentDisplayNameForId(agentId)));
+  }
+}
+
+void StudioController::navigateToUpstreamPool(const QString& upstreamId) {
+  setActivePage(QStringLiteral("pools"));
+  if (findUpstream(upstreamId) != nullptr) {
+    selectUpstream(upstreamId);
+    showToast(QStringLiteral("已定位至上游节点 %1，可调整权重或检查健康状态")
+                  .arg(upstreamId));
+  }
+}
+
+bool StudioController::setAuditOnlyMode(bool enabled, int durationMinutes) {
+  if (auditOnlyLocked()) {
+    showToast(QStringLiteral(
+        "🔒 Enterprise · Managed 已锁定 audit_only=false（由策略 [%1] 强制开启强阻断）")
+                  .arg(policyBundleName_.isEmpty() ? QStringLiteral("corp-sec-v4")
+                                                   : policyBundleName_));
+    return false;
+  }
+  if (!connected_) {
+    showToast(QStringLiteral("ControlPlane 已断连，离线快照不可切换 Audit-Only"));
+    return false;
+  }
+  ControlPlaneClient* client = activeClient();
+  if (client == nullptr) {
+    return false;
+  }
+
+  // Publish audit_only change against committed baseline so any unsaved local
+  // policy draft edits (upstreams/routes) are neither prematurely published nor lost.
+  const auto& baseUpstreams = committedUpstreams_.empty() ? upstreams_ : committedUpstreams_;
+  const auto& baseAgents = committedAgents_.empty() ? agents_ : committedAgents_;
+  const QString yamlText = serializePolicyDraftYaml(listenHost_,
+                                                    listenPort_,
+                                                    enabled,
+                                                    committedNoCrossTierFailover_,
+                                                    baseUpstreams,
+                                                    baseAgents,
+                                                    listenWorkers_);
+  const PublishOutcome pub = client->publishPolicy(yamlText, activeRev_);
+  if (!pub.ok) {
+    if (pub.transportError) {
+      connected_ = false;
+      gatewayRunning_ = false;
+      connectionError_ = pub.errorMessage;
+      if (trafficVm_) {
+        trafficVm_->syncHostSnapshotMetrics(
+            gatewayOverheadP99Us_, droppedTraceCount_, /*connected=*/false);
+      }
+      emit stateChanged();
+      showToast(QStringLiteral("ControlPlane 断连（本地草稿已保留）：%1")
+                    .arg(pub.errorMessage));
+      return false;
+    }
+    showToast(QStringLiteral("切换 Audit-Only 失败：%1").arg(pub.errorMessage));
+    return false;
+  }
+
+  connected_ = true;
+  connectionError_.clear();
+  auditOnly_ = enabled;
+  activeRev_ = pub.publishedRev;
+  if (auditOnly_) {
+    const int mins = std::clamp(durationMinutes > 0 ? durationMinutes : 15, 1, 120);
+    auditOnlyRemainingSec_ = mins * 60;
+    auditOnlyCountdownTimer_.start();
+  } else {
+    auditOnlyCountdownTimer_.stop();
+    auditOnlyRemainingSec_ = 0;
+  }
+  if (trafficVm_) {
+    trafficVm_->handleHostStateChanged();
+  }
+  emit stateChanged();
+  showToast(auditOnly_
+                ? QStringLiteral("⚠️ 已临时开启 Audit-Only（%1 分钟试运行，仅记录不阻断 · rev #%2）")
+                      .arg(auditOnlyRemainingSec_ / 60)
+                      .arg(activeRev_)
+                : QStringLiteral("🛡️ 已恢复 Fail-Closed 强阻断模式 (rev #%1)")
+                      .arg(activeRev_));
+  return true;
 }
 
 bool StudioController::toggleKillSwitch() {
@@ -393,6 +578,10 @@ bool StudioController::toggleKillSwitch() {
           err)) {
     connected_ = false;
     connectionError_ = err;
+    if (trafficVm_) {
+      trafficVm_->syncHostSnapshotMetrics(
+          gatewayOverheadP99Us_, droppedTraceCount_, /*connected=*/false);
+    }
     emit stateChanged();
     showToast(QStringLiteral("Kill Switch 切换失败：%1").arg(err));
     return false;
@@ -402,6 +591,9 @@ bool StudioController::toggleKillSwitch() {
   connectionError_.clear();
   killSwitchActive_ = appliedActive;
   activeRev_ = rev;
+  if (trafficVm_) {
+    trafficVm_->handleHostStateChanged();
+  }
   emit stateChanged();
   showToast(killSwitchActive_
                 ? QStringLiteral("紧急断流已激活：所有流量 fail-closed 返回 503")
@@ -491,6 +683,10 @@ bool StudioController::validateAndApplyChanges() {
     if (pub.transportError) {
       connected_ = false;
       connectionError_ = pub.errorMessage;
+      if (trafficVm_) {
+        trafficVm_->syncHostSnapshotMetrics(
+            gatewayOverheadP99Us_, droppedTraceCount_, /*connected=*/false);
+      }
       emit stateChanged();
       showToast(QStringLiteral("ControlPlane 断连（本地草稿已保留）：%1")
                     .arg(pub.errorMessage));
@@ -518,6 +714,10 @@ bool StudioController::validateAndApplyChanges() {
   dirtyCount_ = 0;
   saveCommittedBaseline();
   closeModal();
+  if (trafficVm_) {
+    trafficVm_->syncHostSnapshotMetrics(
+        gatewayOverheadP99Us_, droppedTraceCount_, /*connected=*/true);
+  }
   emit stateChanged();
   showToast(QStringLiteral("✓ 校验通过，已通过 SIGHUP 原子切换至 RCU 快照 rev #%1")
                 .arg(activeRev_));

@@ -6,6 +6,8 @@ Rectangle {
     id: sidebar
     color: Theme.bgSidebar
 
+    readonly property var trafficVmRef: studio ? studio.traffic : null
+
     Rectangle {
         anchors.top: parent.top
         anchors.bottom: parent.bottom
@@ -20,7 +22,7 @@ Rectangle {
         spacing: 4
 
         Text {
-            text: "MVP 1.0 控制面"
+            text: "MVP 1.1 实时观测面"
             color: Theme.textMuted
             font.pixelSize: 11
             font.weight: Font.DemiBold
@@ -29,7 +31,127 @@ Rectangle {
             bottomPadding: 4
         }
 
-        // Nav 1: Pools & Trust Tiers
+        // Active Nav: Real-Time Security Traffic Waterfall
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 34
+            radius: 8
+            color: (studio && studio.activePage === "traffic")
+                   ? Theme.accentSoft
+                   : (trafficHover.containsMouse ? Theme.bgSurface : "transparent")
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                spacing: 6
+
+                Text {
+                    text: "📡 实时安检流量"
+                    color: (studio && studio.activePage === "traffic") ? Theme.accentText : Theme.textSecondary
+                    font.pixelSize: 12
+                    font.weight: (studio && studio.activePage === "traffic") ? Font.DemiBold : Font.Medium
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                }
+
+                Rectangle {
+                    readonly property int blk: trafficVmRef ? trafficVmRef.blockedCount : 0
+                    radius: 9
+                    color: blk > 0 ? Theme.redSoft : Theme.greenSoft
+                    implicitWidth: trafficBadgeText.implicitWidth + 12
+                    implicitHeight: 18
+                    Text {
+                        id: trafficBadgeText
+                        anchors.centerIn: parent
+                        text: parent.blk > 0 ? (parent.blk + " 拦截") : "Live"
+                        color: parent.blk > 0 ? Theme.red : Theme.green
+                        font.pixelSize: 10
+                        font.weight: Font.DemiBold
+                    }
+                }
+            }
+
+            MouseArea {
+                id: trafficHover
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: studio.setActivePage("traffic")
+            }
+        }
+
+        // Parallel MVP 1.1 Placeholders (Out of Scope for Issue #62)
+        Repeater {
+            model: [
+                {
+                    label: "📊 额度续航与成本",
+                    hint: "由并行 MVP 1.1 任务交付：Token 构成拆解、四级分流占比与 429 接管韧性"
+                },
+                {
+                    label: "📜 审计与防泄密战报",
+                    hint: "由并行 MVP 1.1 任务交付：HMAC-SHA256 不可篡改审计回放与合规举证导出"
+                },
+                {
+                    label: "🧪 策略演练沙盒",
+                    hint: "由并行 MVP 1.1 任务交付：60 秒红蓝对抗自检与 X-Ray 脱敏沙盒"
+                }
+            ]
+
+            delegate: Rectangle {
+                required property var modelData
+                Layout.fillWidth: true
+                Layout.preferredHeight: 32
+                radius: 8
+                opacity: 0.54
+                color: futureHover.containsMouse ? Theme.bgSurface : "transparent"
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    Text {
+                        text: modelData.label
+                        color: Theme.textSecondary
+                        font.pixelSize: 12
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                    }
+                    Rectangle {
+                        radius: 9
+                        color: Theme.bgSurface2
+                        implicitWidth: 28
+                        implicitHeight: 17
+                        Text {
+                            anchors.centerIn: parent
+                            text: "v1.1"
+                            color: Theme.textMuted
+                            font.pixelSize: 10
+                        }
+                    }
+                }
+
+                MouseArea {
+                    id: futureHover
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: studio.showToast(modelData.hint)
+                }
+            }
+        }
+
+        Text {
+            text: "MVP 1.0 控制面"
+            color: Theme.textMuted
+            font.pixelSize: 11
+            font.weight: Font.DemiBold
+            leftPadding: 10
+            topPadding: 12
+            bottomPadding: 4
+        }
+
+        // Nav: Pools & Trust Tiers
         Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: 34
@@ -77,7 +199,7 @@ Rectangle {
             }
         }
 
-        // Nav 2: Agents & Routing
+        // Nav: Agents & Routing
         Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: 34
@@ -140,76 +262,6 @@ Rectangle {
             }
         }
 
-        // MVP 1.1 Placeholder Entries (Out of Scope for MVP 1.0)
-        Text {
-            text: "MVP 1.1 预留观测面"
-            color: Theme.textMuted
-            font.pixelSize: 11
-            font.weight: Font.DemiBold
-            leftPadding: 10
-            topPadding: 14
-            bottomPadding: 4
-        }
-
-        Repeater {
-            model: [
-                {
-                    label: "📡 实时安检流量",
-                    hint: "MVP 1.1 规划：实时安检流量瀑布流（读取 RocksDB cf_traffic_redacted）"
-                },
-                {
-                    label: "📜 审计回放",
-                    hint: "MVP 1.1 规划：不可篡改审计回放（读取 RocksDB cf_audit_meta）"
-                },
-                {
-                    label: "🧪 策略演练沙盒",
-                    hint: "MVP 1.1 规划：策略演练沙盒（实时预览 __LEXW_SEC_XXXX_ 脱敏与路由命中）"
-                }
-            ]
-
-            delegate: Rectangle {
-                required property var modelData
-                Layout.fillWidth: true
-                Layout.preferredHeight: 32
-                radius: 8
-                opacity: 0.56
-                color: futureHover.containsMouse ? Theme.bgSurface : "transparent"
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 10
-                    anchors.rightMargin: 10
-                    Text {
-                        text: modelData.label
-                        color: Theme.textSecondary
-                        font.pixelSize: 12
-                        Layout.fillWidth: true
-                        elide: Text.ElideRight
-                    }
-                    Rectangle {
-                        radius: 9
-                        color: Theme.bgSurface2
-                        implicitWidth: 28
-                        implicitHeight: 17
-                        Text {
-                            anchors.centerIn: parent
-                            text: "v1.1"
-                            color: Theme.textMuted
-                            font.pixelSize: 10
-                        }
-                    }
-                }
-
-                MouseArea {
-                    id: futureHover
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: studio.showToast(modelData.hint)
-                }
-            }
-        }
-
         Item { Layout.fillHeight: true }
 
         // Bottom Storage / Backend Info Card
@@ -250,7 +302,9 @@ Rectangle {
                     Layout.fillWidth: true
                 }
                 Text {
-                    text: studio ? studio.storageDetail : "Data Plane: RCU 只读快照"
+                    text: trafficVmRef
+                          ? (trafficVmRef.fifoUsageText + " · 0 明文")
+                          : (studio ? studio.storageDetail : "Data Plane: RCU 只读快照")
                     color: Theme.textMuted
                     font.pixelSize: 11
                     elide: Text.ElideRight

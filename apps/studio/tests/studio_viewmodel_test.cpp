@@ -1,11 +1,14 @@
 #include "mock_control_plane_client.hpp"
 #include "policy/policy_loader.hpp"
 #include "studio_controller.hpp"
+#include "studio_tray_controller.hpp"
 #include "studio_types.hpp"
+#include "traffic_viewmodel.hpp"
 #include "uds_control_plane_client.hpp"
 
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -39,6 +42,11 @@ class StudioViewModelTest : public QObject {
   void testDisconnectedAndValidationErrorPreserveLocalDraft();
   void testWriteOnlyCredentialClipboardImport();
   void testYamlQuotingAndBlankHostValidation();
+  void testDecisionMetroMapAllSixPathsAndRemediationActions();
+  void testTrafficRingBuffer2000CapAndThrottleBatching();
+  void testTrafficFiltersSessionGroupingAndEnterpriseAuditOnlyLock();
+  void testTrafficDisconnectPreservesOfflineSnapshotAndLocalDraft();
+  void testTrayPulseControllerStateAndActions();
   void testRealLocalUdsClientLoopbackRoundTrip();
   void testQmlMainWindowInstantiationHeadless();
 };
@@ -537,6 +545,456 @@ void StudioViewModelTest::testYamlQuotingAndBlankHostValidation() {
            QStringLiteral("model#v2"));
 }
 
+void StudioViewModelTest::testDecisionMetroMapAllSixPathsAndRemediationActions() {
+  auto assertStationStates = [](const std::vector<MetroStation>& stations,
+                                const QStringList& expected) {
+    QCOMPARE(static_cast<int>(stations.size()), 6);
+    QCOMPARE(expected.size(), 6);
+    for (int i = 0; i < 6; ++i) {
+      QCOMPARE(stations[static_cast<std::size_t>(i)].step, i + 1);
+      QCOMPARE(stations[static_cast<std::size_t>(i)].state, expected[i]);
+    }
+  };
+
+  // Path 1: 200 OK (clean passthrough, no clamping)
+  {
+    TrafficTraceItem t;
+    t.seq = 101;
+    t.policyRev = 14;
+    t.allowed = true;
+    t.httpStatus = 200;
+    t.agent = QStringLiteral("claude");
+    t.ingressProto = QStringLiteral("anthropic_messages");
+    t.egressProto = QStringLiteral("anthropic_messages");
+    t.toolMode = QStringLiteral("native");
+    t.effectiveAuthMode = QStringLiteral("replace");
+    t.upstreamId = QStringLiteral("anthropic_zdr_prod");
+    t.trustTier = QStringLiteral("enterprise_zdr");
+    t.modelIn = QStringLiteral("claude-3-7-sonnet");
+    t.modelOut = QStringLiteral("claude-3-7-sonnet");
+    t.effortIn = QStringLiteral("high");
+    t.effortOut = QStringLiteral("high");
+    t.gatewayOverheadUs = 110;
+    t.ttftMs = 420;
+    t.totalMs = 1280;
+
+    const auto stations = buildDecisionMetroMap(t);
+    assertStationStates(
+        stations, {QStringLiteral("ok"), QStringLiteral("ok"), QStringLiteral("ok"),
+                   QStringLiteral("ok"), QStringLiteral("ok"), QStringLiteral("ok")});
+    const auto actions = buildRemediationActions(t, false, true, false, false, false);
+    QVERIFY(!actions.empty());
+    QCOMPARE(actions[0].id, QStringLiteral("probe_upstream"));
+    QVERIFY(actions[0].enabled);
+  }
+
+  // Path 2: 429 Same-Tier Failover (with effort clamping xhigh -> high)
+  {
+    TrafficTraceItem t;
+    t.seq = 102;
+    t.policyRev = 14;
+    t.allowed = true;
+    t.httpStatus = 200;
+    t.agent = QStringLiteral("claude");
+    t.ingressProto = QStringLiteral("anthropic_messages");
+    t.egressProto = QStringLiteral("openai_chat");
+    t.upstreamId = QStringLiteral("openai_zdr_backup");
+    t.trustTier = QStringLiteral("enterprise_zdr");
+    t.failedOver = true;
+    t.sameTierFailover = true;
+    t.failoverFromUpstream = QStringLiteral("anthropic_zdr_prod");
+    t.modelIn = QStringLiteral("claude-3-7-sonnet");
+    t.modelOut = QStringLiteral("o3-mini-zdr");
+    t.effortIn = QStringLiteral("xhigh");
+    t.effortOut = QStringLiteral("high");
+    t.gatewayOverheadUs = 168;
+    t.ttftMs = 920;
+    t.totalMs = 3140;
+
+    const auto stations = buildDecisionMetroMap(t);
+    assertStationStates(
+        stations, {QStringLiteral("ok"), QStringLiteral("ok"), QStringLiteral("warn"),
+                   QStringLiteral("warn"), QStringLiteral("ok"), QStringLiteral("ok")});
+    QVERIFY(stations[2].description.contains(QStringLiteral("anthropic_zdr_prod")));
+    QVERIFY(stations[2].description.contains(QStringLiteral("openai_zdr_backup")));
+
+    const auto actions = buildRemediationActions(t, false, true, false, false, false);
+    QCOMPARE(static_cast<int>(actions.size()), 2);
+    QCOMPARE(actions[0].id, QStringLiteral("jump_pool_weight"));
+    QCOMPARE(actions[0].targetUpstreamId, QStringLiteral("anthropic_zdr_prod"));
+    QCOMPARE(actions[1].id, QStringLiteral("probe_upstream"));
+    QCOMPARE(actions[1].targetUpstreamId, QStringLiteral("openai_zdr_backup"));
+  }
+
+  // Path 3: 400 confidential_blocked_cross_tier — MUST stop RED at Station 3,
+  // with Stations 4/5/6 strictly 'skip' (zero bytes sent to upstream).
+  {
+    TrafficTraceItem t;
+    t.seq = 103;
+    t.policyRev = 14;
+    t.allowed = false;
+    t.rejectHttpStatus = 400;
+    t.httpStatus = 400;
+    t.rejectCode = QStringLiteral("confidential_blocked_cross_tier");
+    t.blockedCrossTier = true;
+    t.confidentialRuleKind = QStringLiteral("env_prod");
+    t.agent = QStringLiteral("claude");
+    t.upstreamId = QStringLiteral("personal_claude_max");
+    t.trustTier = QStringLiteral("personal_paid");
+    t.gatewayOverheadUs = 132;
+
+    const auto stations = buildDecisionMetroMap(t);
+    assertStationStates(
+        stations, {QStringLiteral("ok"), QStringLiteral("warn"), QStringLiteral("err"),
+                   QStringLiteral("skip"), QStringLiteral("skip"), QStringLiteral("skip")});
+    QVERIFY(stations[5].tag.contains(QStringLiteral("0 Bytes")));
+
+    const auto actionsPersonal = buildRemediationActions(t, false, true, false, false, false);
+    QCOMPARE(static_cast<int>(actionsPersonal.size()), 2);
+    QCOMPARE(actionsPersonal[0].id, QStringLiteral("enable_audit_only_15m"));
+    QVERIFY(actionsPersonal[0].enabled);
+    QVERIFY(!actionsPersonal[0].locked);
+    QCOMPARE(actionsPersonal[1].id, QStringLiteral("jump_agent_route"));
+    QCOMPARE(actionsPersonal[1].targetAgentId, QStringLiteral("claude"));
+
+    const auto actionsEnt = buildRemediationActions(t, true, true, false, true, false);
+    QCOMPARE(actionsEnt[0].id, QStringLiteral("enable_audit_only_15m"));
+    QVERIFY(actionsEnt[0].locked);
+    QVERIFY(!actionsEnt[0].enabled);
+  }
+
+  // Path 4: 403 dns_rebinding_blocked — MUST stop RED at Station 2, Stations 3..6 'skip'.
+  {
+    TrafficTraceItem t;
+    t.seq = 104;
+    t.policyRev = 14;
+    t.allowed = false;
+    t.rejectHttpStatus = 403;
+    t.httpStatus = 403;
+    t.rejectCode = QStringLiteral("dns_rebinding_blocked");
+    t.agent = QStringLiteral("gemini");
+    t.gatewayOverheadUs = 41;
+
+    const auto stations = buildDecisionMetroMap(t);
+    assertStationStates(
+        stations, {QStringLiteral("ok"), QStringLiteral("err"), QStringLiteral("skip"),
+                   QStringLiteral("skip"), QStringLiteral("skip"), QStringLiteral("skip")});
+    const auto actions = buildRemediationActions(t, false, true, false, false, false);
+    QCOMPARE(static_cast<int>(actions.size()), 1);
+    QCOMPARE(actions[0].id, QStringLiteral("jump_agent_route"));
+  }
+
+  // Path 5: 503 gateway_killed — MUST stop RED at Station 2, Stations 3..6 'skip'.
+  {
+    TrafficTraceItem t;
+    t.seq = 105;
+    t.policyRev = 14;
+    t.allowed = false;
+    t.rejectHttpStatus = 503;
+    t.httpStatus = 503;
+    t.rejectCode = QStringLiteral("gateway_killed");
+    t.agent = QStringLiteral("claude");
+    t.gatewayOverheadUs = 19;
+
+    const auto stations = buildDecisionMetroMap(t);
+    assertStationStates(
+        stations, {QStringLiteral("ok"), QStringLiteral("err"), QStringLiteral("skip"),
+                   QStringLiteral("skip"), QStringLiteral("skip"), QStringLiteral("skip")});
+    const auto actions = buildRemediationActions(t, false, true, false, false, false);
+    QCOMPARE(static_cast<int>(actions.size()), 1);
+    QCOMPARE(actions[0].id, QStringLiteral("resume_gateway"));
+  }
+
+  // Path 6: Audit-Only — allowed=true, auditLoggedConfidential=true -> Stations 2 & 3 'warn', 6 'ok'.
+  {
+    TrafficTraceItem t;
+    t.seq = 106;
+    t.policyRev = 13;
+    t.allowed = true;
+    t.httpStatus = 200;
+    t.auditLoggedConfidential = true;
+    t.confidentialRuleKind = QStringLiteral("protected_path");
+    t.agent = QStringLiteral("claude");
+    t.upstreamId = QStringLiteral("personal_claude_max");
+    t.trustTier = QStringLiteral("personal_paid");
+    t.modelIn = QStringLiteral("claude-3-7-sonnet");
+    t.modelOut = QStringLiteral("claude-3-7-sonnet");
+    t.effortIn = QStringLiteral("medium");
+    t.effortOut = QStringLiteral("medium");
+    t.gatewayOverheadUs = 138;
+    t.ttftMs = 1350;
+    t.totalMs = 4120;
+
+    const auto stations = buildDecisionMetroMap(t);
+    assertStationStates(
+        stations, {QStringLiteral("ok"), QStringLiteral("warn"), QStringLiteral("warn"),
+                   QStringLiteral("ok"), QStringLiteral("ok"), QStringLiteral("ok")});
+    const auto actions = buildRemediationActions(t, false, true, true, false, false);
+    QCOMPARE(static_cast<int>(actions.size()), 2);
+    QCOMPARE(actions[0].id, QStringLiteral("disable_audit_only"));
+    QCOMPARE(actions[1].id, QStringLiteral("jump_agent_route"));
+  }
+
+  // End-to-end remediation execution through StudioController + TrafficViewModel
+  auto personal = std::make_unique<MockControlPlaneClient>(StudioMode::kPersonalLocal);
+  auto enterprise =
+      std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
+  StudioController ctrl(std::move(personal), std::move(enterprise));
+  TrafficViewModel* vm = ctrl.trafficViewModel();
+  QVERIFY(vm != nullptr);
+
+  // Selected initial trace is seq 9842 (400 confidential_blocked_cross_tier)
+  QCOMPARE(vm->selectedSeq(), quint64{9842});
+  QCOMPARE(vm->metroStations().size(), 6);
+  QCOMPARE(vm->metroStations()[2].toMap().value(QStringLiteral("state")).toString(),
+           QStringLiteral("err"));
+  QCOMPARE(vm->metroStations()[3].toMap().value(QStringLiteral("state")).toString(),
+           QStringLiteral("skip"));
+
+  // One-click Audit-Only 15m in Personal mode succeeds
+  QVERIFY(vm->executeRemediationAction(QStringLiteral("enable_audit_only_15m")));
+  QVERIFY(ctrl.auditOnly());
+  QCOMPARE(ctrl.activeRev(), quint64{15});
+
+  // One-click jump to Claude route navigates to Agents page & selects claude
+  QVERIFY(vm->executeRemediationAction(QStringLiteral("jump_agent_route")));
+  QCOMPARE(ctrl.activePage(), QStringLiteral("agents"));
+  QCOMPARE(ctrl.selectedAgentId(), QStringLiteral("claude"));
+
+  // Select 429 Failover trace (seq 9841) -> jump_pool_weight navigates to anthropic_zdr_prod
+  ctrl.setActivePage(QStringLiteral("traffic"));
+  vm->selectTraceBySeq(9841);
+  QVERIFY(vm->executeRemediationAction(QStringLiteral("jump_pool_weight")));
+  QCOMPARE(ctrl.activePage(), QStringLiteral("pools"));
+  QCOMPARE(ctrl.selectedUpstreamId(), QStringLiteral("anthropic_zdr_prod"));
+}
+
+void StudioViewModelTest::testTrafficRingBuffer2000CapAndThrottleBatching() {
+  auto personal = std::make_unique<MockControlPlaneClient>(StudioMode::kPersonalLocal);
+  auto enterprise =
+      std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
+  StudioController ctrl(std::move(personal), std::move(enterprise));
+  TrafficViewModel* vm = ctrl.trafficViewModel();
+  QVERIFY(vm != nullptr);
+  QCOMPARE(vm->maxBufferCapacity(), 2000);
+
+  const int flushesBefore = vm->coalescedFlushCount();
+  const int initialBuffered = vm->bufferedCount();
+  QVERIFY(initialBuffered > 0);
+
+  // Enqueue 5 rapid bursts totaling 2,350 traces (seq 10001..12350).
+  // The 100ms coalescing throttle MUST batch all 5 bursts into 1 flush and
+  // strictly cap the in-memory ring buffer at 2,000 entries (evicting oldest).
+  for (int burst = 0; burst < 5; ++burst) {
+    std::vector<TrafficTraceItem> batch;
+    batch.reserve(470);
+    for (int i = 0; i < 470; ++i) {
+      TrafficTraceItem t;
+      t.seq = static_cast<quint64>(10001 + burst * 470 + i);
+      t.timestampUnixMs = 1798807000000LL + static_cast<qint64>(t.seq);
+      t.policyRev = 14;
+      t.allowed = true;
+      t.httpStatus = 200;
+      t.agent = QStringLiteral("zcode");
+      t.upstreamId = QStringLiteral("local_gemini_web");
+      t.trustTier = QStringLiteral("web_session_sidecar");
+      t.gatewayOverheadUs = 120;
+      t.ttftMs = 300;
+      t.totalMs = 900;
+      batch.push_back(std::move(t));
+    }
+    vm->enqueueIncomingTraces(std::move(batch));
+  }
+
+  // Immediately after enqueue (before 100ms timer fires), buffer is still unchanged.
+  QCOMPARE(vm->coalescedFlushCount(), flushesBefore);
+  QCOMPARE(vm->bufferedCount(), initialBuffered);
+
+  // Wait for the single 100ms coalescing frame flush.
+  QTRY_COMPARE_WITH_TIMEOUT(vm->coalescedFlushCount(), flushesBefore + 1, 1000);
+  QCOMPARE(vm->bufferedCount(), 2000);
+  QCOMPARE(vm->ringBuffer().size(), std::size_t{2000});
+  QCOMPARE(vm->ringBuffer().front().seq, quint64{12350});
+  QCOMPARE(vm->ringBuffer().back().seq, quint64{10351});
+}
+
+void StudioViewModelTest::testTrafficFiltersSessionGroupingAndEnterpriseAuditOnlyLock() {
+  auto personal = std::make_unique<MockControlPlaneClient>(StudioMode::kPersonalLocal);
+  auto enterprise =
+      std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
+  StudioController ctrl(std::move(personal), std::move(enterprise));
+  TrafficViewModel* vm = ctrl.trafficViewModel();
+  QVERIFY(vm != nullptr);
+
+  // Initial demo fixture has 7 traces (including 1 synthetic self-test: seq 9836).
+  QCOMPARE(vm->visibleTraceCount(), 7);
+  QCOMPARE(vm->blockedCount(), 3);  // 9842, 9838, 9836
+
+  // Hide synthetic self-test toggle removes seq 9836.
+  vm->setHideSynthetic(true);
+  QCOMPARE(vm->visibleTraceCount(), 6);
+  QCOMPARE(vm->blockedCount(), 2);
+
+  // Quick filter pills: blocked / failover_429 / confidential / slow (>2s)
+  vm->setStatusFilter(QStringLiteral("blocked"));
+  QCOMPARE(vm->visibleTraceCount(), 2);  // 9842, 9838
+
+  vm->setStatusFilter(QStringLiteral("failover_429"));
+  QCOMPARE(vm->visibleTraceCount(), 1);  // 9841
+
+  vm->setStatusFilter(QStringLiteral("confidential"));
+  QCOMPARE(vm->visibleTraceCount(), 5);  // 9842(env_prod), 9841(vault x2), 9840(vault x1), 9839(comment), 9837(audit+vault)
+
+  vm->setStatusFilter(QStringLiteral("slow"));
+  QCOMPARE(vm->visibleTraceCount(), 3);  // 9841(3140ms), 9840(2890ms), 9837(4120ms)
+
+  // Agent filter combined with status=all
+  vm->setStatusFilter(QStringLiteral("all"));
+  vm->setAgentFilter(QStringLiteral("claude"));
+  QCOMPARE(vm->visibleTraceCount(), 3);  // 9842, 9841, 9837
+
+  // Session grouping & collapse/expand
+  vm->setAgentFilter(QStringLiteral("all"));
+  vm->setGroupBySession(true);
+  // 6 non-synthetic traces across 4 sessions: sess_claude_01(3), sess_zcode_02(1), sess_codex_03(1), sess_gemini_04(1)
+  QCOMPARE(vm->sessionCount(), 4);
+  QCOMPARE(vm->visibleRowCount(), 4 + 6);
+  const QVariantList summaries = vm->sessionSummaries();
+  QCOMPARE(summaries.size(), 4);
+  QCOMPARE(summaries[0].toMap().value(QStringLiteral("sessionId")).toString(),
+           QStringLiteral("sess_claude_01"));
+  QCOMPARE(summaries[0].toMap().value(QStringLiteral("turnCount")).toInt(), 3);
+  QCOMPARE(summaries[0].toMap().value(QStringLiteral("blockedCount")).toInt(), 1);
+
+  // Collapse sess_claude_01 hides its 3 child rows while keeping header
+  vm->toggleSessionCollapsed(QStringLiteral("sess_claude_01"));
+  QCOMPARE(vm->visibleRowCount(), 4 + 3);
+  // Expand restores all rows
+  vm->toggleSessionCollapsed(QStringLiteral("sess_claude_01"));
+  QCOMPARE(vm->visibleRowCount(), 4 + 6);
+
+  // Enterprise · Managed mode locks Audit-Only strictly (write-protected)
+  ctrl.switchMode(QStringLiteral("enterprise"));
+  QVERIFY(ctrl.enterpriseMode());
+  QVERIFY(ctrl.auditOnlyLocked());
+  QCOMPARE(ctrl.fieldLockState(QStringLiteral("audit_only")), QStringLiteral("locked"));
+  QVERIFY(!ctrl.setAuditOnlyMode(true, 15));
+  QVERIFY(!ctrl.auditOnly());
+
+  // Selected 400 block trace MUST mark Audit-Only button locked & disabled
+  vm->selectTraceBySeq(9842);
+  const QVariantList entActions = vm->remediationActions();
+  QVERIFY(!entActions.isEmpty());
+  const QVariantMap auditBtn = entActions[0].toMap();
+  QCOMPARE(auditBtn.value(QStringLiteral("id")).toString(),
+           QStringLiteral("enable_audit_only_15m"));
+  QVERIFY(auditBtn.value(QStringLiteral("locked")).toBool());
+  QVERIFY(!auditBtn.value(QStringLiteral("enabled")).toBool());
+  QVERIFY(!vm->executeRemediationAction(QStringLiteral("enable_audit_only_15m")));
+  QVERIFY(!ctrl.auditOnly());
+}
+
+void StudioViewModelTest::testTrafficDisconnectPreservesOfflineSnapshotAndLocalDraft() {
+  auto personal = std::make_unique<MockControlPlaneClient>(StudioMode::kPersonalLocal);
+  auto* personalRaw = personal.get();
+  auto enterprise =
+      std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
+  StudioController ctrl(std::move(personal), std::move(enterprise));
+  TrafficViewModel* vm = ctrl.trafficViewModel();
+  QVERIFY(vm != nullptr);
+
+  const int preDisconnectCount = vm->bufferedCount();
+  QVERIFY(preDisconnectCount >= 6);
+
+  // Edit an unpublished local policy draft
+  QVERIFY(ctrl.updateUpstreamField(
+      QStringLiteral("local_gemini_web"), QStringLiteral("weight"), 888));
+  QCOMPARE(ctrl.dirtyCount(), 1);
+
+  // Simulate lexweird disconnect
+  personalRaw->setDisconnected(true, QStringLiteral("lexweird UDS socket closed"));
+  ctrl.refreshFromControlPlane(/*preserveLocalDraft=*/true);
+  vm->refreshTraffic(/*clearExisting=*/false);
+
+  // Offline snapshot preserves all fetched traces & metro map readability
+  QVERIFY(!ctrl.connected());
+  QVERIFY(vm->offlineSnapshot());
+  QCOMPARE(vm->bufferedCount(), preDisconnectCount);
+  QVERIFY(vm->visibleTraceCount() > 0);
+  QCOMPARE(vm->metroStations().size(), 6);
+
+  // Every remediation action MUST automatically disable in offline snapshot state
+  const QVariantList offlineActions = vm->remediationActions();
+  QVERIFY(!offlineActions.isEmpty());
+  for (const QVariant& av : offlineActions) {
+    QVERIFY(!av.toMap().value(QStringLiteral("enabled")).toBool());
+  }
+  QVERIFY(!vm->executeRemediationAction(QStringLiteral("enable_audit_only_15m")));
+  QVERIFY(!vm->executeRemediationAction(QStringLiteral("jump_agent_route")));
+
+  // Unpublished local policy draft MUST remain completely intact
+  QCOMPARE(ctrl.dirtyCount(), 1);
+  ctrl.selectUpstream(QStringLiteral("local_gemini_web"));
+  QCOMPARE(ctrl.selectedUpstream().value(QStringLiteral("weight")).toInt(), 888);
+}
+
+void StudioViewModelTest::testTrayPulseControllerStateAndActions() {
+  auto personal = std::make_unique<MockControlPlaneClient>(StudioMode::kPersonalLocal);
+  auto* personalRaw = personal.get();
+  auto enterprise =
+      std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
+  StudioController ctrl(std::move(personal), std::move(enterprise));
+  StudioTrayController tray(&ctrl, ctrl.trafficViewModel());
+
+  // Initial Personal state: active tier is enterprise_zdr (newest allowed trace 9841)
+  QCOMPARE(tray.pulseState(), QStringLiteral("running"));
+  QCOMPARE(tray.activeTrustTier(), QStringLiteral("enterprise_zdr"));
+  QCOMPARE(tray.pulseColorHex(), QStringLiteral("#60a5fa"));
+  QVERIFY(tray.latestBlockSummary().contains(QStringLiteral("confidential_blocked_cross_tier")));
+  QVERIFY(tray.killSwitchEnabled());
+  QVERIFY(tray.auditOnlyActionEnabled());
+  QVERIFY(tray.auditOnlyAction() != nullptr);
+  QVERIFY(tray.auditOnlyAction()->isEnabled());
+  QVERIFY(tray.killSwitchAction() != nullptr);
+  QVERIFY(tray.killSwitchAction()->isEnabled());
+
+  // Toggle Audit-Only via tray controller while keeping an unpublished draft intact
+  QVERIFY(ctrl.updateUpstreamField(
+      QStringLiteral("local_gemini_web"), QStringLiteral("weight"), 555));
+  QCOMPARE(ctrl.dirtyCount(), 1);
+  QVERIFY(tray.triggerAuditOnlyToggle());
+  QVERIFY(ctrl.auditOnly());
+  QCOMPARE(tray.pulseState(), QStringLiteral("audit_only"));
+  QCOMPARE(tray.pulseColorHex(), QStringLiteral("#fbbf24"));
+  QCOMPARE(ctrl.dirtyCount(), 1);  // Unsaved draft preserved
+
+  // 1-second Kill Switch via tray controller
+  QVERIFY(tray.triggerKillSwitch());
+  QVERIFY(ctrl.killSwitchActive());
+  QCOMPARE(tray.pulseState(), QStringLiteral("killed"));
+  QCOMPARE(tray.pulseColorHex(), QStringLiteral("#f87171"));
+  QVERIFY(tray.triggerKillSwitch());
+  QVERIFY(!ctrl.killSwitchActive());
+
+  // Enterprise mode disables Audit-Only action in native QMenu and rejects trigger
+  ctrl.switchMode(QStringLiteral("enterprise"));
+  QVERIFY(tray.auditOnlyLocked());
+  QVERIFY(!tray.auditOnlyActionEnabled());
+  QVERIFY(!tray.auditOnlyAction()->isEnabled());
+  QVERIFY(!tray.triggerAuditOnlyToggle());
+  QVERIFY(!ctrl.auditOnly());
+
+  // Disconnect disables both Kill Switch and Audit-Only actions
+  ctrl.switchMode(QStringLiteral("personal"));
+  personalRaw->setDisconnected(true, QStringLiteral("daemon stopped"));
+  ctrl.refreshFromControlPlane(true);
+  QCOMPARE(tray.pulseState(), QStringLiteral("disconnected"));
+  QVERIFY(!tray.killSwitchEnabled());
+  QVERIFY(!tray.killSwitchAction()->isEnabled());
+  QVERIFY(!tray.auditOnlyActionEnabled());
+  QVERIFY(!tray.auditOnlyAction()->isEnabled());
+}
+
 void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
   QTemporaryDir tmpDir;
   QVERIFY(tmpDir.isValid());
@@ -797,6 +1255,50 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
           resp.insert(QStringLiteral("latency_ms"), 41);
           resp.insert(QStringLiteral("http_status"), 200);
           resp.insert(QStringLiteral("detail"), QStringLiteral("200 OK"));
+        } else if (op == QLatin1String("query_traffic_list")) {
+          QJsonArray items;
+          QJsonObject t1;
+          t1.insert(QStringLiteral("seq"), 502);
+          t1.insert(QStringLiteral("timestamp_unix_ms"), qint64{1798806108312LL});
+          t1.insert(QStringLiteral("policy_rev"), static_cast<qint64>(mockRev));
+          t1.insert(QStringLiteral("allowed"), false);
+          t1.insert(QStringLiteral("reject_http_status"), 400);
+          t1.insert(QStringLiteral("reject_code"), QStringLiteral("confidential_blocked_cross_tier"));
+          t1.insert(QStringLiteral("audit_logged_confidential"), false);
+          t1.insert(QStringLiteral("agent"), QStringLiteral("claude"));
+          t1.insert(QStringLiteral("ingress_proto"), QStringLiteral("anthropic_messages"));
+          t1.insert(QStringLiteral("egress_proto"), QStringLiteral("anthropic_messages"));
+          t1.insert(QStringLiteral("tool_mode"), QStringLiteral("native"));
+          t1.insert(QStringLiteral("effective_auth_mode"), QStringLiteral("replace"));
+          t1.insert(QStringLiteral("strip_client_credentials"), true);
+          t1.insert(QStringLiteral("stripped_subpath"), QStringLiteral("/v1/messages"));
+          t1.insert(QStringLiteral("forwarded_target"), QStringLiteral("/agent/claude/v1/messages"));
+          t1.insert(QStringLiteral("upstream_id"), QStringLiteral("custom_web2api"));
+          t1.insert(QStringLiteral("trust_tier"), QStringLiteral("web_session_sidecar"));
+          t1.insert(QStringLiteral("failed_over"), false);
+          t1.insert(QStringLiteral("same_tier_failover"), false);
+          t1.insert(QStringLiteral("failover_from_upstream"), QString());
+          t1.insert(QStringLiteral("blocked_cross_tier"), true);
+          t1.insert(QStringLiteral("http_status"), 400);
+          t1.insert(QStringLiteral("model_in"), QStringLiteral("claude-3-7-sonnet"));
+          t1.insert(QStringLiteral("model_out"), QStringLiteral("claude-3-7-sonnet"));
+          t1.insert(QStringLiteral("effort_in"), QStringLiteral("high"));
+          t1.insert(QStringLiteral("effort_out"), QStringLiteral("high"));
+          t1.insert(QStringLiteral("stripped_headers"),
+                    QJsonArray{QStringLiteral("x-api-key"), QStringLiteral("Authorization: SECRET_DROP_ME")});
+          t1.insert(QStringLiteral("confidential_rule_kind"), QStringLiteral("env_prod"));
+          t1.insert(QStringLiteral("synthetic_self_test"), false);
+          t1.insert(QStringLiteral("gateway_overhead_us"), 124);
+          t1.insert(QStringLiteral("ttft_ms"), 0);
+          t1.insert(QStringLiteral("total_ms"), 0);
+          items.append(t1);
+
+          resp.insert(QStringLiteral("active_rev"), static_cast<qint64>(mockRev));
+          resp.insert(QStringLiteral("total_matched"), 1);
+          resp.insert(QStringLiteral("next_after_seq"), 502);
+          resp.insert(QStringLiteral("has_more"), false);
+          resp.insert(QStringLiteral("dropped_trace_count"), 0);
+          resp.insert(QStringLiteral("items"), items);
         }
       }
       conn->write(QJsonDocument(resp).toJson(QJsonDocument::Compact) + '\n');
@@ -816,6 +1318,7 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
   quint64 revAfterApply = 0;
   bool killToggled = false;
   bool probeOk = false;
+  TrafficQueryOutcome udsTraffic;
   ControlPlaneSnapshot partialSnap;
 
   QThread worker;
@@ -837,6 +1340,12 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
     revAfterApply = ctrl.activeRev();
     killToggled = ctrl.toggleKillSwitch();
     probeOk = ctrl.probeUpstream(QStringLiteral("custom_web2api"));
+
+    LocalUdsControlPlaneClient trafficClient(sockPath, tokPath, 1500);
+    TrafficQueryParams qp;
+    qp.statusFilter = QStringLiteral("blocked");
+    qp.limit = 20;
+    udsTraffic = trafficClient.queryTrafficList(qp);
 
     // Verify fail-closed rejection when daemon returns partial status projection.
     simulatePartialProjection = true;
@@ -917,6 +1426,13 @@ void StudioViewModelTest::testRealLocalUdsClientLoopbackRoundTrip() {
   QCOMPARE(QString::fromStdString(claudeRoute->default_upstream_id),
            QStringLiteral("anth_prod"));
 
+  // Real Op 7 query_traffic_list round-trip over UDS (zero-plaintext header name guard)
+  QVERIFY(udsTraffic.ok);
+  QCOMPARE(udsTraffic.items.size(), std::size_t{1});
+  QCOMPARE(udsTraffic.items[0].seq, quint64{502});
+  QCOMPARE(udsTraffic.items[0].rejectCode, QStringLiteral("confidential_blocked_cross_tier"));
+  QCOMPARE(udsTraffic.items[0].strippedHeaders, QStringList{QStringLiteral("x-api-key")});
+
   // Partial status projection MUST fail closed instead of hydrating defaults.
   QVERIFY(!partialSnap.connected);
   QVERIFY(!partialSnap.errorMessage.isEmpty());
@@ -928,12 +1444,15 @@ void StudioViewModelTest::testQmlMainWindowInstantiationHeadless() {
   auto enterprise =
       std::make_unique<MockControlPlaneClient>(StudioMode::kEnterpriseManaged);
   StudioController ctrl(std::move(personal), std::move(enterprise));
+  StudioTrayController tray(&ctrl, ctrl.trafficViewModel());
 
   QQmlApplicationEngine engine;
   QList<QQmlError> warnings;
   QObject::connect(&engine, &QQmlApplicationEngine::warnings,
                    [&](const QList<QQmlError>& w) { warnings.append(w); });
   engine.rootContext()->setContextProperty(QStringLiteral("studio"), &ctrl);
+  engine.rootContext()->setContextProperty(QStringLiteral("trafficVm"), ctrl.trafficViewModel());
+  engine.rootContext()->setContextProperty(QStringLiteral("trayPulse"), &tray);
   engine.load(QUrl(QStringLiteral("qrc:/qt/qml/LexWeir/Studio/Main.qml")));
 
   QVERIFY2(warnings.isEmpty(),
@@ -959,29 +1478,45 @@ void StudioViewModelTest::testQmlMainWindowInstantiationHeadless() {
     }
   };
 
-  // Normal state: Pools & Trust Tiers (Personal · Local)
-  maybeGrab(QStringLiteral("01-pools-normal.png"));
-
-  // Normal state: Agents & Routing (with Live Route Preview drawer)
-  ctrl.setActivePage(QStringLiteral("agents"));
+  // Normal state: Real-Time Traffic Waterfall + 465px Decision Metro Map (1120x720)
+  ctrl.setActivePage(QStringLiteral("traffic"));
   QCoreApplication::processEvents();
-  maybeGrab(QStringLiteral("02-agents-normal.png"));
+  maybeGrab(QStringLiteral("01-traffic-normal-metro.png"));
 
-  // Enterprise · Managed locked/constrained state
+  // Tray Pulse Popover state
+  win->setProperty("trayPopoverVisible", true);
+  QCoreApplication::processEvents();
+  maybeGrab(QStringLiteral("02-tray-pulse-popover.png"));
+  win->setProperty("trayPopoverVisible", false);
+
+  // Empty traffic state (filter with zero matches)
+  ctrl.trafficViewModel()->setAgentFilter(QStringLiteral("default"));
+  QCoreApplication::processEvents();
+  maybeGrab(QStringLiteral("03-traffic-empty.png"));
+  ctrl.trafficViewModel()->setAgentFilter(QStringLiteral("all"));
+
+  // Enterprise · Managed locked state on Traffic page
   ctrl.switchMode(QStringLiteral("enterprise"));
-  ctrl.setActivePage(QStringLiteral("pools"));
+  ctrl.setActivePage(QStringLiteral("traffic"));
   QCoreApplication::processEvents();
-  maybeGrab(QStringLiteral("03-enterprise-locked.png"));
+  maybeGrab(QStringLiteral("04-traffic-enterprise-locked.png"));
 
-  // Empty & Error states: Personal mode -> delete upstreams (empty lane + dangling error) + disconnected banner
+  // Disconnected offline snapshot state on Traffic page
   ctrl.switchMode(QStringLiteral("personal"));
-  ctrl.deleteUpstream(QStringLiteral("corp_vllm_internal"));
-  ctrl.deleteUpstream(QStringLiteral("external_web2api_high"));
+  ctrl.setActivePage(QStringLiteral("traffic"));
   personalRaw->setDisconnected(true, QStringLiteral("lexweird socket offline"));
   ctrl.refreshFromControlPlane(/*preserveLocalDraft=*/true);
-  ctrl.validateAndApplyChanges();
+  ctrl.trafficViewModel()->refreshTraffic(/*clearExisting=*/false);
   QCoreApplication::processEvents();
-  maybeGrab(QStringLiteral("04-empty-and-error-modal.png"));
+  maybeGrab(QStringLiteral("05-traffic-disconnected-offline.png"));
+
+  // Pools & Agents regression check
+  personalRaw->setDisconnected(false);
+  ctrl.refreshFromControlPlane(/*preserveLocalDraft=*/true);
+  ctrl.setActivePage(QStringLiteral("pools"));
+  QCoreApplication::processEvents();
+  ctrl.setActivePage(QStringLiteral("agents"));
+  QCoreApplication::processEvents();
 
   QVERIFY2(warnings.isEmpty(),
            qPrintable(warnings.isEmpty() ? QString() : warnings.first().toString()));

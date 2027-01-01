@@ -13,6 +13,8 @@ ApplicationWindow {
     color: Theme.bgApp
     title: "LexWeir Studio — " + (studio ? studio.modeLabel : "Control Plane")
 
+    property bool trayPopoverVisible: false
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -20,9 +22,11 @@ ApplicationWindow {
         TopBar {
             Layout.fillWidth: true
             Layout.preferredHeight: 48
+            trayPopoverOpen: root.trayPopoverVisible
+            onToggleTrayPopoverRequested: root.trayPopoverVisible = !root.trayPopoverVisible
         }
 
-        // Disconnected degraded banner (keeps local draft intact)
+        // Disconnected degraded banner (keeps local draft & offline traffic snapshot intact)
         Rectangle {
             visible: studio && !studio.connected
             Layout.fillWidth: true
@@ -45,7 +49,7 @@ ApplicationWindow {
                 spacing: 10
 
                 Text {
-                    text: "⚠️ ControlPlane Disconnected — " + (studio ? studio.connectionError : "") + "（本地草稿已安全保留，不会丢失）"
+                    text: "⚠️ ControlPlane Disconnected — " + (studio ? studio.connectionError : "") + "（离线流量快照与本地草稿已保留，写操作已安全置灰）"
                     color: Theme.amber
                     font.pixelSize: 12
                     elide: Text.ElideRight
@@ -54,7 +58,12 @@ ApplicationWindow {
 
                 Button {
                     text: "重试连接"
-                    onClicked: studio.refreshFromControlPlane(true)
+                    onClicked: {
+                        studio.refreshFromControlPlane(true)
+                        if (studio && studio.traffic) {
+                            studio.traffic.refreshTraffic(false)
+                        }
+                    }
                     contentItem: Text {
                         text: parent.text
                         color: Theme.textPrimary
@@ -125,32 +134,96 @@ ApplicationWindow {
             }
         }
 
+        // Audit-Only 15m Trial Window Banner
+        Rectangle {
+            visible: studio && studio.auditOnly && !studio.killSwitchActive
+            Layout.fillWidth: true
+            Layout.preferredHeight: visible ? 36 : 0
+            color: Theme.amberSoft
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 1
+                color: Theme.amberBorder
+            }
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 16
+                anchors.rightMargin: 16
+                spacing: 12
+
+                Text {
+                    text: "⚠️ Audit-Only 试运行已开启 — 命中 @confidential / .env.prod 的低信任请求将仅记录不阻断（倒计时 " + (studio ? studio.auditOnlyRemainingText : "15:00") + "）。"
+                    color: "#fde68a"
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+
+                Button {
+                    enabled: studio && studio.connected && !studio.auditOnlyLocked
+                    text: "立即恢复强阻断 (Fail-Closed)"
+                    onClicked: studio.setAuditOnlyMode(false, 0)
+                    contentItem: Text {
+                        text: parent.text
+                        color: Theme.amber
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        radius: 6
+                        color: parent.hovered ? "#38fbbf24" : Theme.amberSoft
+                        border.color: Theme.amberBorder
+                        implicitWidth: 166
+                        implicitHeight: 24
+                    }
+                }
+            }
+        }
+
         // Main Workspace: Left Sidebar + Page Canvas + Right Slide-out Drawer
+        // Width math at 1120px minimum window: Sidebar(216) + Canvas(>=439) + TrafficDrawer(465) = 1120px (0 clipping)
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 0
 
             Sidebar {
-                Layout.preferredWidth: 224
+                Layout.preferredWidth: 216
                 Layout.fillHeight: true
             }
 
             Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.minimumWidth: 460
+                Layout.minimumWidth: 420
                 clip: true
+
+                TrafficPage {
+                    anchors.fill: parent
+                    visible: !studio || studio.activePage === "traffic"
+                }
 
                 PoolsPage {
                     anchors.fill: parent
-                    visible: !studio || studio.activePage === "pools"
+                    visible: studio && studio.activePage === "pools"
                 }
 
                 AgentsPage {
                     anchors.fill: parent
                     visible: studio && studio.activePage === "agents"
                 }
+            }
+
+            TrafficDrawer {
+                visible: !studio || studio.activePage === "traffic"
+                Layout.preferredWidth: visible ? 465 : 0
+                Layout.fillHeight: true
             }
 
             UpstreamDrawer {
@@ -165,6 +238,17 @@ ApplicationWindow {
                 Layout.fillHeight: true
             }
         }
+    }
+
+    // Floating Ambient System Tray Pulse Popover
+    TrayPulsePopover {
+        visible: root.trayPopoverVisible
+        anchors.top: parent.top
+        anchors.topMargin: 54
+        anchors.right: parent.right
+        anchors.rightMargin: 14
+        z: 70
+        onCloseRequested: root.trayPopoverVisible = false
     }
 
     StudioModal {

@@ -6,6 +6,12 @@ Rectangle {
     id: topbar
     color: Theme.bgSidebar
 
+    property bool trayPopoverOpen: false
+    signal toggleTrayPopoverRequested()
+
+    readonly property var trafficVmRef: studio ? studio.traffic : null
+    readonly property var trayRef: (typeof trayPulse !== "undefined" && trayPulse) ? trayPulse : null
+
     Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
@@ -18,7 +24,7 @@ Rectangle {
         anchors.fill: parent
         anchors.leftMargin: 14
         anchors.rightMargin: 14
-        spacing: 10
+        spacing: 8
 
         // Brand Mark
         RowLayout {
@@ -52,22 +58,24 @@ Rectangle {
         Rectangle {
             radius: 14
             implicitHeight: 28
-            implicitWidth: statusRow.implicitWidth + 20
+            implicitWidth: statusRow.implicitWidth + 18
             color: {
                 if (!studio || !studio.connected) return Theme.amberSoft
                 if (studio.killSwitchActive) return Theme.redSoft
+                if (studio.auditOnly) return Theme.amberSoft
                 return Theme.bgSurface
             }
             border.color: {
                 if (!studio || !studio.connected) return Theme.amberBorder
                 if (studio.killSwitchActive) return Theme.redBorder
+                if (studio.auditOnly) return Theme.amberBorder
                 return Theme.border
             }
 
             RowLayout {
                 id: statusRow
                 anchors.centerIn: parent
-                spacing: 7
+                spacing: 6
 
                 Rectangle {
                     width: 8
@@ -76,15 +84,17 @@ Rectangle {
                     color: {
                         if (!studio || !studio.connected) return Theme.amber
                         if (studio.killSwitchActive) return Theme.red
+                        if (studio.auditOnly) return Theme.amber
                         return Theme.green
                     }
                 }
 
                 Text {
-                    font.pixelSize: 12
+                    font.pixelSize: 11
                     color: {
                         if (!studio || !studio.connected) return Theme.amber
                         if (studio.killSwitchActive) return Theme.red
+                        if (studio.auditOnly) return Theme.amber
                         return Theme.textSecondary
                     }
                     text: {
@@ -94,9 +104,29 @@ Rectangle {
                         if (studio.killSwitchActive) {
                             return "Killed (Fail-Closed · 503)"
                         }
-                        return "Running · " + studio.listenHost + ":" + studio.listenPort + " · rev #" + studio.activeRev
+                        var prefix = studio.auditOnly ? "Audit-Only" : "Running"
+                        return prefix + " · " + studio.listenHost + ":" + studio.listenPort + " · rev #" + studio.activeRev
                     }
                 }
+            }
+        }
+
+        // Engineering Micro-Badge: p99 overhead · 0-heap
+        Rectangle {
+            visible: topbar.width >= 1180
+            radius: 12
+            implicitHeight: 24
+            implicitWidth: perfText.implicitWidth + 14
+            color: "#1434d399"
+            border.color: "#4034d399"
+
+            Text {
+                id: perfText
+                anchors.centerIn: parent
+                text: "⚡ p99 " + (trafficVmRef ? trafficVmRef.p99LatencyText : "0.14ms") + " · 0-heap"
+                color: Theme.green
+                font.family: Theme.fontMono
+                font.pixelSize: 11
             }
         }
 
@@ -118,7 +148,7 @@ Rectangle {
                     onClicked: studio.switchMode("personal")
                     contentItem: Text {
                         text: parent.text
-                        font.pixelSize: 12
+                        font.pixelSize: 11
                         font.weight: (studio && !studio.enterpriseMode) ? Font.DemiBold : Font.Normal
                         color: (studio && !studio.enterpriseMode) ? Theme.textPrimary : Theme.textSecondary
                         horizontalAlignment: Text.AlignHCenter
@@ -127,7 +157,7 @@ Rectangle {
                     background: Rectangle {
                         radius: 6
                         implicitHeight: 24
-                        implicitWidth: 112
+                        implicitWidth: 104
                         color: (studio && !studio.enterpriseMode) ? Theme.bgSurface2 : "transparent"
                     }
                 }
@@ -137,7 +167,7 @@ Rectangle {
                     onClicked: studio.switchMode("enterprise")
                     contentItem: Text {
                         text: parent.text
-                        font.pixelSize: 12
+                        font.pixelSize: 11
                         font.weight: (studio && studio.enterpriseMode) ? Font.DemiBold : Font.Normal
                         color: (studio && studio.enterpriseMode) ? Theme.indigoText : Theme.textSecondary
                         horizontalAlignment: Text.AlignHCenter
@@ -146,7 +176,7 @@ Rectangle {
                     background: Rectangle {
                         radius: 6
                         implicitHeight: 24
-                        implicitWidth: 158
+                        implicitWidth: 150
                         color: (studio && studio.enterpriseMode) ? Theme.indigoSoft : "transparent"
                         border.color: (studio && studio.enterpriseMode) ? Theme.indigoBorder : "transparent"
                     }
@@ -171,9 +201,9 @@ Rectangle {
                 spacing: 6
 
                 Text {
-                    text: "未发布草稿 (" + (studio ? studio.dirtyCount : 0) + ")"
+                    text: "草稿 (" + (studio ? studio.dirtyCount : 0) + ")"
                     color: Theme.amber
-                    font.pixelSize: 12
+                    font.pixelSize: 11
                     font.weight: Font.Medium
                 }
 
@@ -183,25 +213,25 @@ Rectangle {
                     contentItem: Text {
                         text: parent.text
                         color: Theme.textSecondary
-                        font.pixelSize: 12
+                        font.pixelSize: 11
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
                     }
                     background: Rectangle {
                         radius: 5
                         implicitHeight: 22
-                        implicitWidth: 44
+                        implicitWidth: 40
                         color: parent.hovered ? Theme.bgSurface2 : "transparent"
                     }
                 }
 
                 Button {
-                    text: "校验并应用 (SIGHUP)"
+                    text: "校验并应用"
                     onClicked: studio.validateAndApplyChanges()
                     contentItem: Text {
                         text: parent.text
                         color: "#091124"
-                        font.pixelSize: 12
+                        font.pixelSize: 11
                         font.weight: Font.DemiBold
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
@@ -209,21 +239,52 @@ Rectangle {
                     background: Rectangle {
                         radius: 5
                         implicitHeight: 22
-                        implicitWidth: 132
+                        implicitWidth: 78
                         color: parent.hovered ? "#739eff" : Theme.accent
                     }
                 }
             }
         }
 
-        // Kill Switch Emergency Button
+        // System Tray Pulse Popover Trigger
         Button {
-            text: (studio && studio.killSwitchActive) ? "⏻ 已断流 (点击恢复)" : "⏻ Kill Switch"
+            id: trayBtn
+            onClicked: topbar.toggleTrayPopoverRequested()
+            contentItem: RowLayout {
+                spacing: 5
+                Rectangle {
+                    width: 8
+                    height: 8
+                    radius: 4
+                    color: trayRef ? trayRef.pulseColorHex : Theme.green
+                }
+                Text {
+                    text: "托盘微件"
+                    color: topbar.trayPopoverOpen ? Theme.accentText : Theme.textPrimary
+                    font.pixelSize: 11
+                    font.weight: Font.Medium
+                    verticalAlignment: Text.AlignVCenter
+                }
+            }
+            background: Rectangle {
+                radius: 6
+                implicitHeight: 28
+                implicitWidth: 84
+                color: topbar.trayPopoverOpen
+                       ? Theme.accentSoft
+                       : (parent.hovered ? Theme.bgHover : Theme.bgSurface2)
+                border.color: topbar.trayPopoverOpen ? Theme.accent : Theme.borderStrong
+            }
+        }
+
+        // Kill Switch Emergency Button (1-second Fail-Closed; never blocked by traffic loading)
+        Button {
+            text: (studio && studio.killSwitchActive) ? "⏻ 已断流 (恢复)" : "⏻ Kill Switch"
             onClicked: studio.toggleKillSwitch()
             contentItem: Text {
                 text: parent.text
                 color: (studio && studio.killSwitchActive) ? "#ffffff" : Theme.red
-                font.pixelSize: 12
+                font.pixelSize: 11
                 font.weight: (studio && studio.killSwitchActive) ? Font.DemiBold : Font.Medium
                 horizontalAlignment: Text.AlignHCenter
                 verticalAlignment: Text.AlignVCenter
@@ -231,7 +292,7 @@ Rectangle {
             background: Rectangle {
                 radius: 6
                 implicitHeight: 28
-                implicitWidth: (studio && studio.killSwitchActive) ? 136 : 104
+                implicitWidth: (studio && studio.killSwitchActive) ? 116 : 98
                 color: (studio && studio.killSwitchActive)
                        ? Theme.redSolid
                        : (parent.hovered ? "#3df87171" : Theme.redSoft)
