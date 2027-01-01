@@ -27,6 +27,31 @@ inline constexpr std::uint64_t kAllMvp11CapabilitiesMask =
     kCapabilityCostAndQuotaMetrics | kCapabilityRedactedTrafficPipeline |
     kCapabilitySyntheticSelfTestFilter;
 
+// MVP 1.2 capability negotiation bits (Op 9..19 & SPSC zero-plaintext bridge).
+// Legacy clients/servers negotiate via bitwise AND and fail gracefully with
+// ControlPlaneErrorCode::kUnsupportedCapability instead of crashing.
+inline constexpr std::uint64_t kCapabilitySpscRedactionBridge = 1ULL << 5;
+inline constexpr std::uint64_t kCapabilityTrafficXRayDetail = 1ULL << 6;
+inline constexpr std::uint64_t kCapabilitySandboxXRay = 1ULL << 7;
+inline constexpr std::uint64_t kCapabilityAuditChainVerify = 1ULL << 8;
+inline constexpr std::uint64_t kCapabilityComplianceBundleExport = 1ULL << 9;
+inline constexpr std::uint64_t kCapabilityPolicyBlastRadius = 1ULL << 10;
+inline constexpr std::uint64_t kCapabilityFleetDriftReconcile = 1ULL << 11;
+inline constexpr std::uint64_t kCapabilitySanitizedReproBundle = 1ULL << 12;
+
+// Default capabilities active once the MVP 1.2 contract, SPSC bridge & X-Ray detail
+// storage are enabled (feature handlers Op 10..19 advertise their bits when wired).
+inline constexpr std::uint64_t kMvp12BridgeCapabilitiesMask =
+    kAllMvp11CapabilitiesMask | kCapabilitySpscRedactionBridge |
+    kCapabilityTrafficXRayDetail;
+
+inline constexpr std::uint64_t kAllMvp12CapabilitiesMask =
+    kAllMvp11CapabilitiesMask | kCapabilitySpscRedactionBridge |
+    kCapabilityTrafficXRayDetail | kCapabilitySandboxXRay |
+    kCapabilityAuditChainVerify | kCapabilityComplianceBundleExport |
+    kCapabilityPolicyBlastRadius | kCapabilityFleetDriftReconcile |
+    kCapabilitySanitizedReproBundle;
+
 enum class ControlPlaneOp : std::uint8_t {
   kStatusQuery = 1,
   kValidateDraft = 2,
@@ -36,6 +61,18 @@ enum class ControlPlaneOp : std::uint8_t {
   kListFieldPermissions = 6,
   kQueryTrafficList = 7,
   kQueryCostAndQuotaMetrics = 8,
+  // MVP 1.2 ControlPlane IPC extensions (Op 9..19)
+  kQueryTrafficXRayDetail = 9,
+  kRunSandboxXRay = 10,
+  kQueryAuditChain = 11,
+  kVerifyAuditChain = 12,
+  kExportComplianceBundle = 13,
+  kSimulatePolicyBlastRadius = 14,
+  kQueryFleetDriftStatus = 15,
+  kSendReconcileInvite = 16,
+  kRespondReconcileInvite = 17,
+  kExportSanitizedReproBundle = 18,
+  kReplaySanitizedReproBundle = 19,
 };
 
 [[nodiscard]] constexpr std::string_view control_plane_op_label(
@@ -57,8 +94,161 @@ enum class ControlPlaneOp : std::uint8_t {
       return "query_traffic_list";
     case ControlPlaneOp::kQueryCostAndQuotaMetrics:
       return "query_cost_and_quota_metrics";
+    case ControlPlaneOp::kQueryTrafficXRayDetail:
+      return "query_traffic_xray_detail";
+    case ControlPlaneOp::kRunSandboxXRay:
+      return "run_sandbox_xray";
+    case ControlPlaneOp::kQueryAuditChain:
+      return "query_audit_chain";
+    case ControlPlaneOp::kVerifyAuditChain:
+      return "verify_audit_chain";
+    case ControlPlaneOp::kExportComplianceBundle:
+      return "export_compliance_bundle";
+    case ControlPlaneOp::kSimulatePolicyBlastRadius:
+      return "simulate_policy_blast_radius";
+    case ControlPlaneOp::kQueryFleetDriftStatus:
+      return "query_fleet_drift_status";
+    case ControlPlaneOp::kSendReconcileInvite:
+      return "send_reconcile_invite";
+    case ControlPlaneOp::kRespondReconcileInvite:
+      return "respond_reconcile_invite";
+    case ControlPlaneOp::kExportSanitizedReproBundle:
+      return "export_sanitized_repro_bundle";
+    case ControlPlaneOp::kReplaySanitizedReproBundle:
+      return "replay_sanitized_repro_bundle";
   }
   return "unknown";
+}
+
+[[nodiscard]] constexpr bool parse_control_plane_op(
+    std::string_view label,
+    ControlPlaneOp& op_out) noexcept {
+  if (label == "status_query") {
+    op_out = ControlPlaneOp::kStatusQuery;
+    return true;
+  }
+  if (label == "validate_draft") {
+    op_out = ControlPlaneOp::kValidateDraft;
+    return true;
+  }
+  if (label == "publish_policy") {
+    op_out = ControlPlaneOp::kPublishPolicy;
+    return true;
+  }
+  if (label == "set_kill_switch") {
+    op_out = ControlPlaneOp::kSetKillSwitch;
+    return true;
+  }
+  if (label == "probe_upstream") {
+    op_out = ControlPlaneOp::kProbeUpstream;
+    return true;
+  }
+  if (label == "list_field_permissions") {
+    op_out = ControlPlaneOp::kListFieldPermissions;
+    return true;
+  }
+  if (label == "query_traffic_list") {
+    op_out = ControlPlaneOp::kQueryTrafficList;
+    return true;
+  }
+  if (label == "query_cost_and_quota_metrics") {
+    op_out = ControlPlaneOp::kQueryCostAndQuotaMetrics;
+    return true;
+  }
+  if (label == "query_traffic_xray_detail") {
+    op_out = ControlPlaneOp::kQueryTrafficXRayDetail;
+    return true;
+  }
+  if (label == "run_sandbox_xray") {
+    op_out = ControlPlaneOp::kRunSandboxXRay;
+    return true;
+  }
+  if (label == "query_audit_chain") {
+    op_out = ControlPlaneOp::kQueryAuditChain;
+    return true;
+  }
+  if (label == "verify_audit_chain") {
+    op_out = ControlPlaneOp::kVerifyAuditChain;
+    return true;
+  }
+  if (label == "export_compliance_bundle") {
+    op_out = ControlPlaneOp::kExportComplianceBundle;
+    return true;
+  }
+  if (label == "simulate_policy_blast_radius") {
+    op_out = ControlPlaneOp::kSimulatePolicyBlastRadius;
+    return true;
+  }
+  if (label == "query_fleet_drift_status") {
+    op_out = ControlPlaneOp::kQueryFleetDriftStatus;
+    return true;
+  }
+  if (label == "send_reconcile_invite") {
+    op_out = ControlPlaneOp::kSendReconcileInvite;
+    return true;
+  }
+  if (label == "respond_reconcile_invite") {
+    op_out = ControlPlaneOp::kRespondReconcileInvite;
+    return true;
+  }
+  if (label == "export_sanitized_repro_bundle") {
+    op_out = ControlPlaneOp::kExportSanitizedReproBundle;
+    return true;
+  }
+  if (label == "replay_sanitized_repro_bundle") {
+    op_out = ControlPlaneOp::kReplaySanitizedReproBundle;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] constexpr std::uint64_t required_capability_for_op(
+    ControlPlaneOp op) noexcept {
+  switch (op) {
+    case ControlPlaneOp::kStatusQuery:
+    case ControlPlaneOp::kValidateDraft:
+    case ControlPlaneOp::kPublishPolicy:
+    case ControlPlaneOp::kSetKillSwitch:
+    case ControlPlaneOp::kProbeUpstream:
+    case ControlPlaneOp::kListFieldPermissions:
+      return kCapabilityCoreControlPlane;
+    case ControlPlaneOp::kQueryTrafficList:
+      return kCapabilityTrafficListQuery;
+    case ControlPlaneOp::kQueryCostAndQuotaMetrics:
+      return kCapabilityCostAndQuotaMetrics;
+    case ControlPlaneOp::kQueryTrafficXRayDetail:
+      return kCapabilityTrafficXRayDetail;
+    case ControlPlaneOp::kRunSandboxXRay:
+      return kCapabilitySandboxXRay;
+    case ControlPlaneOp::kQueryAuditChain:
+    case ControlPlaneOp::kVerifyAuditChain:
+      return kCapabilityAuditChainVerify;
+    case ControlPlaneOp::kExportComplianceBundle:
+      return kCapabilityComplianceBundleExport;
+    case ControlPlaneOp::kSimulatePolicyBlastRadius:
+      return kCapabilityPolicyBlastRadius;
+    case ControlPlaneOp::kQueryFleetDriftStatus:
+    case ControlPlaneOp::kSendReconcileInvite:
+    case ControlPlaneOp::kRespondReconcileInvite:
+      return kCapabilityFleetDriftReconcile;
+    case ControlPlaneOp::kExportSanitizedReproBundle:
+    case ControlPlaneOp::kReplaySanitizedReproBundle:
+      return kCapabilitySanitizedReproBundle;
+  }
+  return 0ULL;
+}
+
+[[nodiscard]] constexpr std::uint64_t negotiate_capabilities_mask(
+    std::uint64_t client_mask,
+    std::uint64_t server_mask) noexcept {
+  return client_mask & server_mask;
+}
+
+[[nodiscard]] constexpr bool is_op_supported(
+    std::uint64_t capabilities_mask,
+    ControlPlaneOp op) noexcept {
+  const std::uint64_t required = required_capability_for_op(op);
+  return required != 0ULL && ((capabilities_mask & required) == required);
 }
 
 enum class ControlPlaneErrorCode : std::uint16_t {
@@ -73,7 +263,12 @@ enum class ControlPlaneErrorCode : std::uint16_t {
   kProbeFailed = 8,
   kGatewayKilled = 9,
   kInternalError = 10,
-  kRedactionViolation = 11,
+  // MVP 1.2 locked error codes (11..13)
+  kAuditChainBroken = 11,
+  kPlaintextLeakBlocked = 12,
+  kUnsupportedCapability = 13,
+  // Preserved MVP 1.1 label compatibility
+  kRedactionViolation = 14,
 };
 
 [[nodiscard]] constexpr std::string_view control_plane_error_label(
@@ -101,6 +296,12 @@ enum class ControlPlaneErrorCode : std::uint16_t {
       return "gateway_killed";
     case ControlPlaneErrorCode::kInternalError:
       return "internal_error";
+    case ControlPlaneErrorCode::kAuditChainBroken:
+      return "audit_chain_broken";
+    case ControlPlaneErrorCode::kPlaintextLeakBlocked:
+      return "plaintext_leak_blocked";
+    case ControlPlaneErrorCode::kUnsupportedCapability:
+      return "unsupported_capability";
     case ControlPlaneErrorCode::kRedactionViolation:
       return "redaction_violation";
   }
@@ -173,7 +374,7 @@ struct ControlStatusResponse {
   std::uint64_t policy_blocked_requests{0};
   std::uint64_t policy_audited_requests{0};
   std::uint64_t kill_switch_rejected_requests{0};
-  std::uint64_t supported_capabilities_mask{kAllMvp11CapabilitiesMask};
+  std::uint64_t supported_capabilities_mask{kMvp12BridgeCapabilitiesMask};
   std::uint64_t gateway_overhead_p99_us{0};
   std::uint64_t dropped_trace_count{0};
   std::vector<UpstreamPoolStatusEntry> upstreams;
@@ -505,7 +706,393 @@ template <std::size_t N>
   return out;
 }
 
-// Per-request redacted traffic summary persisted in cf_traffic_redacted and returned by Op 7.
+// -----------------------------------------------------------------------------
+// MVP 1.2 Zero-Plaintext Redaction, Restoration, Wipe, Slimming, Audit & Fleet
+// ControlPlane DTOs (Ops 9..19)
+// Pure C++20 header contract: zero I/O, zero L1A/L2/RocksDB/Qt dependencies.
+// -----------------------------------------------------------------------------
+
+inline constexpr std::size_t kVaultSlotIdLength = 16;  // "__LEXW_SEC_XXXX_"
+
+// Mirrors L1A pipeline::SecretDetectorKind (locked via static_assert in L3/L4).
+enum class VaultDetectorKind : std::uint8_t {
+  kProviderApiKey = 0,
+  kJwtToken = 1,
+  kPemPrivateKey = 2,
+  kConnectionStringCredential = 3,
+  kBearerToken = 4,
+  kGenericAssignment = 5,
+  kManualRegistration = 6,
+};
+
+[[nodiscard]] constexpr std::string_view vault_detector_kind_label(
+    VaultDetectorKind kind) noexcept {
+  switch (kind) {
+    case VaultDetectorKind::kProviderApiKey:
+      return "provider_api_key";
+    case VaultDetectorKind::kJwtToken:
+      return "jwt_token";
+    case VaultDetectorKind::kPemPrivateKey:
+      return "pem_private_key";
+    case VaultDetectorKind::kConnectionStringCredential:
+      return "connection_string_credential";
+    case VaultDetectorKind::kBearerToken:
+      return "bearer_token";
+    case VaultDetectorKind::kGenericAssignment:
+      return "generic_assignment";
+    case VaultDetectorKind::kManualRegistration:
+      return "manual_registration";
+  }
+  return "unknown";
+}
+
+[[nodiscard]] constexpr bool parse_vault_detector_kind(
+    std::string_view label,
+    VaultDetectorKind& out) noexcept {
+  if (label == "provider_api_key") {
+    out = VaultDetectorKind::kProviderApiKey;
+    return true;
+  }
+  if (label == "jwt_token") {
+    out = VaultDetectorKind::kJwtToken;
+    return true;
+  }
+  if (label == "pem_private_key") {
+    out = VaultDetectorKind::kPemPrivateKey;
+    return true;
+  }
+  if (label == "connection_string_credential") {
+    out = VaultDetectorKind::kConnectionStringCredential;
+    return true;
+  }
+  if (label == "bearer_token") {
+    out = VaultDetectorKind::kBearerToken;
+    return true;
+  }
+  if (label == "generic_assignment") {
+    out = VaultDetectorKind::kGenericAssignment;
+    return true;
+  }
+  if (label == "manual_registration") {
+    out = VaultDetectorKind::kManualRegistration;
+    return true;
+  }
+  return false;
+}
+
+// Mirrors L1A pipeline::CharsetClass (locked via static_assert in L3/L4).
+enum class VaultCharsetClass : std::uint8_t {
+  kHex = 0,
+  kBase64 = 1,
+  kMixed = 2,
+};
+
+[[nodiscard]] constexpr std::string_view vault_charset_class_label(
+    VaultCharsetClass cls) noexcept {
+  switch (cls) {
+    case VaultCharsetClass::kHex:
+      return "hex";
+    case VaultCharsetClass::kBase64:
+      return "base64";
+    case VaultCharsetClass::kMixed:
+      return "mixed";
+  }
+  return "mixed";
+}
+
+[[nodiscard]] constexpr bool parse_vault_charset_class(
+    std::string_view label,
+    VaultCharsetClass& out) noexcept {
+  if (label == "hex") {
+    out = VaultCharsetClass::kHex;
+    return true;
+  }
+  if (label == "base64") {
+    out = VaultCharsetClass::kBase64;
+    return true;
+  }
+  if (label == "mixed") {
+    out = VaultCharsetClass::kMixed;
+    return true;
+  }
+  return false;
+}
+
+// Mirrors L1A pipeline::SlimmingFallbackReason (locked via static_assert in L3/L4).
+enum class SlimmingFallbackCode : std::uint8_t {
+  kNone = 0,
+  kParseError = 1,
+  kTimeout = 2,
+  kBudgetExceeded = 3,
+  kOutputNotSmaller = 4,
+  kDisabled = 5,
+};
+
+[[nodiscard]] constexpr std::string_view slimming_fallback_code_label(
+    SlimmingFallbackCode code) noexcept {
+  switch (code) {
+    case SlimmingFallbackCode::kNone:
+      return "none";
+    case SlimmingFallbackCode::kParseError:
+      return "parse_error";
+    case SlimmingFallbackCode::kTimeout:
+      return "timeout";
+    case SlimmingFallbackCode::kBudgetExceeded:
+      return "budget_exceeded";
+    case SlimmingFallbackCode::kOutputNotSmaller:
+      return "output_not_smaller";
+    case SlimmingFallbackCode::kDisabled:
+      return "disabled";
+  }
+  return "unknown";
+}
+
+[[nodiscard]] constexpr bool parse_slimming_fallback_code(
+    std::string_view label,
+    SlimmingFallbackCode& out) noexcept {
+  if (label == "none" || label.empty()) {
+    out = SlimmingFallbackCode::kNone;
+    return true;
+  }
+  if (label == "parse_error") {
+    out = SlimmingFallbackCode::kParseError;
+    return true;
+  }
+  if (label == "timeout") {
+    out = SlimmingFallbackCode::kTimeout;
+    return true;
+  }
+  if (label == "budget_exceeded") {
+    out = SlimmingFallbackCode::kBudgetExceeded;
+    return true;
+  }
+  if (label == "output_not_smaller") {
+    out = SlimmingFallbackCode::kOutputNotSmaller;
+    return true;
+  }
+  if (label == "disabled") {
+    out = SlimmingFallbackCode::kDisabled;
+    return true;
+  }
+  return false;
+}
+
+// Mirrors L2 audit::AuditVerifyFailure (locked via static_assert in L4).
+enum class AuditChainVerifyStatus : std::uint8_t {
+  kOk = 0,
+  kInvalidKey = 1,
+  kMalformedJson = 2,
+  kInvalidField = 3,
+  kNonCanonicalFormat = 4,
+  kPrevHmacMismatch = 5,
+  kSequenceMismatch = 6,
+  kHmacMismatch = 7,
+};
+
+[[nodiscard]] constexpr std::string_view audit_chain_verify_status_label(
+    AuditChainVerifyStatus code) noexcept {
+  switch (code) {
+    case AuditChainVerifyStatus::kOk:
+      return "ok";
+    case AuditChainVerifyStatus::kInvalidKey:
+      return "invalid_key";
+    case AuditChainVerifyStatus::kMalformedJson:
+      return "malformed_json";
+    case AuditChainVerifyStatus::kInvalidField:
+      return "invalid_field";
+    case AuditChainVerifyStatus::kNonCanonicalFormat:
+      return "non_canonical_format";
+    case AuditChainVerifyStatus::kPrevHmacMismatch:
+      return "prev_hmac_mismatch";
+    case AuditChainVerifyStatus::kSequenceMismatch:
+      return "sequence_mismatch";
+    case AuditChainVerifyStatus::kHmacMismatch:
+      return "hmac_mismatch";
+  }
+  return "unknown";
+}
+
+// Validates fixed 16-byte `__LEXW_SEC_XXXX_` slot IDs.
+[[nodiscard]] constexpr bool is_valid_vault_slot_id(
+    std::string_view slot_id) noexcept {
+  if (slot_id.size() != kVaultSlotIdLength) {
+    return false;
+  }
+  constexpr std::string_view kPrefix = "__LEXW_SEC_";
+  for (std::size_t i = 0; i < kPrefix.size(); ++i) {
+    if (slot_id[i] != kPrefix[i]) {
+      return false;
+    }
+  }
+  for (std::size_t i = 11; i < 15; ++i) {
+    const char c = slot_id[i];
+    const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                     (c >= 'A' && c <= 'F');
+    if (!hex) {
+      return false;
+    }
+  }
+  return slot_id[15] == '_';
+}
+
+// Canonical zero-plaintext secret masking rule:
+//   - plaintext.size() <= 8 -> strictly "****"
+//   - plaintext.size() > 8  -> "****" + last 4 printable non-whitespace ASCII bytes
+//                              (falls back to "****" if tail has control/whitespace bytes)
+[[nodiscard]] inline std::string format_masked_secret_preview(
+    std::string_view plaintext) {
+  if (plaintext.size() <= 8) {
+    return "****";
+  }
+  const std::string_view tail = plaintext.substr(plaintext.size() - 4);
+  for (unsigned char c : tail) {
+    if (c < 0x21 || c > 0x7E) {
+      return "****";
+    }
+  }
+  std::string out;
+  out.reserve(8);
+  out.append("****");
+  out.append(tail);
+  return out;
+}
+
+// Enforces canonical masked_preview invariants:
+//   - MUST be either exact "****" (4B) or "****" + 4 printable non-whitespace ASCII chars (8B).
+//   - If original_byte_len > 0 && original_byte_len <= 8, MUST be exact "****".
+//   - Never accepts unmasked prefixes (sk-, ghp_, AKIA, PEM, etc.) or >8B previews.
+[[nodiscard]] constexpr bool is_valid_masked_preview(
+    std::string_view preview,
+    std::uint32_t original_byte_len = 0) noexcept {
+  if (preview.size() != 4 && preview.size() != 8) {
+    return false;
+  }
+  if (preview[0] != '*' || preview[1] != '*' || preview[2] != '*' ||
+      preview[3] != '*') {
+    return false;
+  }
+  if (original_byte_len > 0 && original_byte_len <= 8) {
+    return preview.size() == 4;
+  }
+  if (preview.size() == 4) {
+    return true;
+  }
+  for (std::size_t i = 4; i < 8; ++i) {
+    const unsigned char c = static_cast<unsigned char>(preview[i]);
+    if (c < 0x21 || c > 0x7E) {
+      return false;
+    }
+  }
+  return true;
+}
+
+namespace detail {
+template <typename T>
+concept HasPlaintextMember = requires(const T& v) { v.plaintext; };
+template <typename T>
+concept HasRawSecretMember = requires(const T& v) { v.raw_secret; };
+template <typename T>
+concept HasSecretValueMember = requires(const T& v) { v.secret_value; };
+}  // namespace detail
+
+// Zero-plaintext SecretVault slot summary (compile-time locked against plaintext fields).
+struct VaultSlotSummary {
+  std::string slot_id;  // "__LEXW_SEC_XXXX_"
+  VaultDetectorKind detector_kind{VaultDetectorKind::kGenericAssignment};
+  VaultCharsetClass charset_class{VaultCharsetClass::kMixed};
+  double shannon_entropy{0.0};
+  std::string masked_preview;  // Strictly "****" (<=8B) or "****XXXX" (>8B)
+  std::uint32_t original_byte_len{0};
+  std::uint32_t occurrences{0};
+};
+
+static_assert(!detail::HasPlaintextMember<VaultSlotSummary>,
+              "VaultSlotSummary MUST NEVER declare a `plaintext` field.");
+static_assert(!detail::HasRawSecretMember<VaultSlotSummary>,
+              "VaultSlotSummary MUST NEVER declare a `raw_secret` field.");
+static_assert(!detail::HasSecretValueMember<VaultSlotSummary>,
+              "VaultSlotSummary MUST NEVER declare a `secret_value` field.");
+
+// 4-channel dual-layer SSE HoldBackRestorer statistics (zero plaintext).
+struct HoldBackRestorerStats {
+  std::uint64_t total_restored{0};
+  std::uint64_t anthropic_text_delta_restored{0};
+  std::uint64_t anthropic_input_json_delta_restored{0};
+  std::uint64_t openai_delta_content_restored{0};
+  std::uint64_t openai_function_arguments_restored{0};
+  std::uint64_t unknown_placeholders_passthrough{0};
+  std::uint64_t holdback_flushes{0};
+  std::uint32_t max_hold_bytes_observed{0};
+};
+
+// Verifiable SessionArena physical wipe receipt (`core::secure_zero`).
+struct SessionWipeReceipt {
+  bool wiped{false};
+  std::uint32_t slots_wiped{0};
+  std::uint64_t plaintext_bytes_wiped{0};
+  std::uint64_t arena_inline_bytes_wiped{0};
+  std::uint64_t spillover_blocks_wiped{0};
+  std::int64_t wiped_at_unix_ms{0};
+};
+
+// Context Slimming attribution summary (Log Compactor + strictly Opt-In AST Folding).
+struct SlimmingTraceSummary {
+  std::uint64_t tokens_before_estimate{0};
+  std::uint64_t tokens_after_estimate{0};
+  std::uint64_t tokens_saved_log_compactor{0};
+  std::uint64_t tokens_saved_ast_folding{0};
+  std::uint32_t log_lines_compacted{0};
+  std::uint32_t ast_functions_folded{0};
+  bool log_compactor_applied{false};
+  bool ast_folding_applied{false};
+  bool failed_open{false};
+  SlimmingFallbackCode fallback_reason{SlimmingFallbackCode::kNone};
+};
+
+// HMAC-SHA256 audit chain verification DTO (shared by Op 12/13).
+struct AuditVerifyResult {
+  bool chain_intact{false};
+  std::uint64_t verified_records{0};
+  std::uint64_t first_chain_seq{0};
+  std::uint64_t last_chain_seq{0};
+  std::string first_entry_hmac_hex;
+  std::string last_entry_hmac_hex;
+  std::uint64_t broken_chain_seq{0};
+  std::uint64_t broken_line_number{0};
+  AuditChainVerifyStatus failure_code{AuditChainVerifyStatus::kOk};
+  std::string failure_reason;
+  std::string expected_prev_hmac_hex;
+  std::string actual_prev_hmac_hex;
+  std::string expected_entry_hmac_hex;
+  std::string actual_entry_hmac_hex;
+};
+
+// Policy Blast Radius simulation DTOs (Op 14).
+struct BlastRadiusSampleItem {
+  std::uint64_t trace_seq{0};
+  AgentId agent{AgentId::kUnknown};
+  std::string previous_upstream_id;
+  std::string proposed_upstream_id;
+  UpstreamTrustTier previous_tier{UpstreamTrustTier::kPersonalPaid};
+  UpstreamTrustTier proposed_tier{UpstreamTrustTier::kPersonalPaid};
+  bool previously_allowed{true};
+  bool proposed_allowed{true};
+  std::string proposed_reject_code;
+};
+
+struct BlastRadiusReport {
+  std::uint64_t base_policy_rev{0};
+  std::uint64_t evaluated_traces{0};
+  std::uint64_t newly_blocked_count{0};
+  std::uint64_t newly_allowed_count{0};
+  std::uint64_t rerouted_count{0};
+  std::uint64_t tier_changed_count{0};
+  std::uint64_t unchanged_count{0};
+  std::uint32_t impacted_ratio_bps{0};  // 0..10000
+  std::vector<BlastRadiusSampleItem> samples;
+};
+
+// Per-request redacted traffic summary persisted in cf_traffic_redacted and returned by Op 7/9.
 struct TrafficTraceSummary {
   std::uint64_t seq{0};
   std::int64_t timestamp_unix_ms{0};
@@ -564,6 +1151,15 @@ struct TrafficTraceSummary {
   std::uint64_t current_turn_bytes{0};
 
   std::uint32_t shimmed_tool_calls{0};
+
+  // MVP 1.2 SecretVault / HoldBackRestorer / SessionArena wipe / ContextSlimming summaries
+  // (strictly zero plaintext; VaultSlotSummary is compile-time locked against plaintext).
+  std::vector<VaultSlotSummary> vault_slots;
+  std::uint32_t vault_slots_total{0};
+  std::uint32_t vault_slots_truncated{0};
+  HoldBackRestorerStats restorer_stats{};
+  SessionWipeReceipt wipe_receipt{};
+  SlimmingTraceSummary slimming_summary{};
 };
 
 // 7. Redacted traffic trace list query with agent/status/synthetic filters & cursor pagination
@@ -712,6 +1308,258 @@ struct CostAndQuotaMetricsResponse {
   std::vector<TierDistributionEntry> tier_distribution;
   std::vector<AgentPromptBreakdownEntry> agent_breakdowns;
   std::vector<MetricsGroupEntry> groups;
+};
+
+// -----------------------------------------------------------------------------
+// MVP 1.2 Request / Response Wire DTOs (Ops 9..19)
+// Locked here so downstream MVP 1.2 feature & Studio worktrees build in parallel.
+// -----------------------------------------------------------------------------
+
+// 9. Query detailed redacted X-Ray summary for one persisted traffic trace
+struct TrafficXRayDetailRequest {
+  std::uint64_t seq{0};
+};
+
+struct TrafficXRayDetailResponse {
+  std::uint32_t protocol_version{kControlPlaneProtocolVersion};
+  bool ok{false};
+  ControlPlaneErrorCode error_code{ControlPlaneErrorCode::kOk};
+  std::string error_message;
+  std::uint64_t active_rev{0};
+  TrafficTraceSummary summary{};
+};
+
+// 10. Local Sandbox X-Ray dry-run (never persists or echoes raw plaintext secrets)
+struct SandboxXRayRequest {
+  AgentId agent{AgentId::kZCode};
+  std::string sample_text;
+  bool enable_log_compactor{true};
+  bool enable_ast_folding{false};
+  std::string focus_symbol;
+};
+
+struct SandboxXRayResponse {
+  std::uint32_t protocol_version{kControlPlaneProtocolVersion};
+  bool ok{false};
+  ControlPlaneErrorCode error_code{ControlPlaneErrorCode::kOk};
+  std::string error_message;
+  std::uint64_t active_rev{0};
+  std::string redacted_preview;  // Contains __LEXW_SEC_XXXX_ placeholders only
+  std::vector<VaultSlotSummary> vault_slots;
+  HoldBackRestorerStats restorer_stats{};
+  SessionWipeReceipt wipe_receipt{};
+  SlimmingTraceSummary slimming_summary{};
+};
+
+// 11. Query HMAC-SHA256 audit chain metadata records from cf_audit_meta
+struct AuditChainItemSummary {
+  std::uint64_t chain_seq{0};
+  std::uint64_t timestamp_unix_ms{0};
+  std::string agent;
+  std::string decision;
+  std::string reason_code;
+  UpstreamTrustTier routed_tier{UpstreamTrustTier::kPersonalPaid};
+  std::string upstream_id;
+  std::uint64_t policy_rev{0};
+  std::uint64_t gateway_overhead_us{0};
+  std::uint32_t secrets_vaulted_count{0};
+  std::uint32_t tokens_saved_estimate{0};
+  std::uint16_t http_status{0};
+  std::string request_sha256_hex;
+  std::string prev_hmac_hex;
+  std::string entry_hmac_hex;
+};
+
+struct AuditChainQueryRequest {
+  std::uint64_t start_seq{1};
+  std::uint32_t limit{50};
+  AgentId agent_filter{AgentId::kUnknown};
+};
+
+struct AuditChainQueryResponse {
+  std::uint32_t protocol_version{kControlPlaneProtocolVersion};
+  bool ok{false};
+  ControlPlaneErrorCode error_code{ControlPlaneErrorCode::kOk};
+  std::string error_message;
+  std::uint64_t active_rev{0};
+  std::uint64_t next_seq{0};
+  bool has_more{false};
+  std::uint64_t last_chain_seq{0};
+  std::string last_entry_hmac_hex;
+  std::vector<AuditChainItemSummary> items;
+};
+
+// 12. Verify HMAC-SHA256 audit chain integrity
+struct VerifyAuditChainRequest {
+  std::uint64_t start_seq{1};
+  std::uint32_t max_entries{0};  // 0 = full chain
+};
+
+struct VerifyAuditChainResponse {
+  std::uint32_t protocol_version{kControlPlaneProtocolVersion};
+  bool ok{false};
+  ControlPlaneErrorCode error_code{ControlPlaneErrorCode::kOk};
+  std::string error_message;
+  std::uint64_t active_rev{0};
+  AuditVerifyResult result{};
+};
+
+// 13. Export tamper-evident compliance evidence bundle (metadata-only)
+struct ExportComplianceBundleRequest {
+  MetricsTimeWindow window{MetricsTimeWindow::kLast7Days};
+  std::uint64_t start_seq{1};
+  std::uint64_t end_seq{0};  // 0 = through latest chain tip
+  bool include_redacted_traffic{true};
+  std::string output_path;
+};
+
+struct ExportComplianceBundleResponse {
+  std::uint32_t protocol_version{kControlPlaneProtocolVersion};
+  bool ok{false};
+  ControlPlaneErrorCode error_code{ControlPlaneErrorCode::kOk};
+  std::string error_message;
+  std::uint64_t active_rev{0};
+  std::string output_path;
+  std::string bundle_sha256_hex;
+  std::uint64_t entry_count{0};
+  AuditVerifyResult verify_result{};
+};
+
+// 14. Simulate policy blast radius against historical redacted traces
+struct SimulatePolicyBlastRadiusRequest {
+  std::string candidate_yaml_text;
+  MetricsTimeWindow window{MetricsTimeWindow::kLast24Hours};
+  std::uint32_t sample_limit{50};
+  bool hide_synthetic{true};
+};
+
+struct SimulatePolicyBlastRadiusResponse {
+  std::uint32_t protocol_version{kControlPlaneProtocolVersion};
+  bool ok{false};
+  ControlPlaneErrorCode error_code{ControlPlaneErrorCode::kOk};
+  std::string error_message;
+  std::uint64_t active_rev{0};
+  BlastRadiusReport report{};
+};
+
+// 15..17. Fleet drift observability & reconciliation invite handshake
+enum class FleetDriftState : std::uint8_t {
+  kAligned = 0,
+  kDrifted = 1,
+  kInvitePending = 2,
+  kOffline = 3,
+};
+
+[[nodiscard]] constexpr std::string_view fleet_drift_state_label(
+    FleetDriftState st) noexcept {
+  switch (st) {
+    case FleetDriftState::kAligned:
+      return "aligned";
+    case FleetDriftState::kDrifted:
+      return "drifted";
+    case FleetDriftState::kInvitePending:
+      return "invite_pending";
+    case FleetDriftState::kOffline:
+      return "offline";
+  }
+  return "unknown";
+}
+
+struct FleetNodeDriftEntry {
+  std::string node_id;
+  std::string display_name;
+  std::uint64_t expected_policy_rev{0};
+  std::uint64_t observed_policy_rev{0};
+  std::string expected_policy_sha256;
+  std::string observed_policy_sha256;
+  FleetDriftState state{FleetDriftState::kAligned};
+  std::int64_t last_seen_unix_ms{0};
+};
+
+struct FleetDriftStatusRequest {
+  bool include_aligned{true};
+};
+
+struct FleetDriftStatusResponse {
+  std::uint32_t protocol_version{kControlPlaneProtocolVersion};
+  bool ok{false};
+  ControlPlaneErrorCode error_code{ControlPlaneErrorCode::kOk};
+  std::string error_message;
+  std::uint64_t active_rev{0};
+  std::uint64_t total_nodes{0};
+  std::uint64_t drifted_nodes{0};
+  std::vector<FleetNodeDriftEntry> nodes;
+};
+
+struct SendReconcileInviteRequest {
+  std::string node_id;
+  std::uint64_t target_policy_rev{0};
+  std::string reason;
+};
+
+struct SendReconcileInviteResponse {
+  std::uint32_t protocol_version{kControlPlaneProtocolVersion};
+  bool ok{false};
+  ControlPlaneErrorCode error_code{ControlPlaneErrorCode::kOk};
+  std::string error_message;
+  std::uint64_t active_rev{0};
+  std::string invite_id;
+  std::string status;  // "pending" | "accepted" | "rejected"
+};
+
+struct RespondReconcileInviteRequest {
+  std::string invite_id;
+  bool accept{false};
+  std::string note;
+};
+
+struct RespondReconcileInviteResponse {
+  std::uint32_t protocol_version{kControlPlaneProtocolVersion};
+  bool ok{false};
+  ControlPlaneErrorCode error_code{ControlPlaneErrorCode::kOk};
+  std::string error_message;
+  std::uint64_t active_rev{0};
+  std::string invite_id;
+  std::string status;
+  std::uint64_t reconciled_rev{0};
+};
+
+// 18..19. Sanitized zero-plaintext reproduction bundle export & offline replay
+struct ExportSanitizedReproBundleRequest {
+  std::uint64_t trace_seq{0};
+  bool include_slimming_trace{true};
+};
+
+struct ExportSanitizedReproBundleResponse {
+  std::uint32_t protocol_version{kControlPlaneProtocolVersion};
+  bool ok{false};
+  ControlPlaneErrorCode error_code{ControlPlaneErrorCode::kOk};
+  std::string error_message;
+  std::uint64_t active_rev{0};
+  std::string bundle_id;
+  std::string bundle_sha256_hex;
+  std::uint32_t vault_slot_count{0};
+  std::string sanitized_payload_json;
+};
+
+struct ReplaySanitizedReproBundleRequest {
+  std::string bundle_id;
+  std::string sanitized_payload_json;
+  std::string candidate_yaml_text;
+};
+
+struct ReplaySanitizedReproBundleResponse {
+  std::uint32_t protocol_version{kControlPlaneProtocolVersion};
+  bool ok{false};
+  ControlPlaneErrorCode error_code{ControlPlaneErrorCode::kOk};
+  std::string error_message;
+  std::uint64_t active_rev{0};
+  bool allowed{false};
+  std::string reject_code;
+  std::string routed_upstream_id;
+  UpstreamTrustTier routed_tier{UpstreamTrustTier::kPersonalPaid};
+  HoldBackRestorerStats restorer_stats{};
+  SlimmingTraceSummary slimming_summary{};
 };
 
 }  // namespace lexweir::policy

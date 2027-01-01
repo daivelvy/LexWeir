@@ -26,6 +26,16 @@ enum class RestoreChannel : std::uint8_t {
 
 inline constexpr std::size_t kRestoreChannelCount = 4;
 
+// Zero-plaintext, zero-heap per-channel restoration counters emitted to L3/L4
+// observability & ControlPlane X-Ray v2 IPC layers.
+struct RestorerChannelTelemetry {
+  std::uint64_t total_restored{0};
+  std::array<std::uint64_t, kRestoreChannelCount> per_channel_restored{};
+  std::uint64_t unknown_placeholders_passthrough{0};
+  std::uint64_t holdback_flushes{0};
+  std::uint32_t max_hold_bytes_observed{0};
+};
+
 // Per-channel fixed 24-byte holdback state (0 heap allocations).
 struct ChannelHoldState {
   static constexpr std::size_t kHoldBufCapacity = 24;
@@ -103,6 +113,21 @@ class HoldBackRestorer final : public PipelineHook {
     return restored_placeholders_;
   }
 
+  [[nodiscard]] std::uint64_t channel_restored_count(
+      RestoreChannel ch) const noexcept {
+    return channel_restored_counts_[static_cast<std::size_t>(ch)];
+  }
+
+  [[nodiscard]] RestorerChannelTelemetry telemetry() const noexcept {
+    RestorerChannelTelemetry t{};
+    t.total_restored = restored_placeholders_;
+    t.per_channel_restored = channel_restored_counts_;
+    t.unknown_placeholders_passthrough = unknown_placeholders_passthrough_;
+    t.holdback_flushes = holdback_flushes_;
+    t.max_hold_bytes_observed = max_hold_bytes_observed_;
+    return t;
+  }
+
   [[nodiscard]] std::size_t channel_hold_len(RestoreChannel ch) const noexcept {
     return channels_[static_cast<std::size_t>(ch)].hold_len;
   }
@@ -159,6 +184,10 @@ class HoldBackRestorer final : public PipelineHook {
   // Layer 2: 4 independent 24B hold_buf_ channel states
   std::array<ChannelHoldState, kRestoreChannelCount> channels_{};
   std::uint64_t restored_placeholders_{0};
+  std::array<std::uint64_t, kRestoreChannelCount> channel_restored_counts_{};
+  std::uint64_t unknown_placeholders_passthrough_{0};
+  std::uint64_t holdback_flushes_{0};
+  std::uint32_t max_hold_bytes_observed_{0};
 
   simdjson::dom::parser parser_{};
   simdjson::dom::document doc_{};

@@ -1795,6 +1795,190 @@ routes:
   EXPECT_EQ(popped, 4);
 }
 
+TEST(GatewayE2ETest,
+     RedactionAndSlimmingBridgeToSpscCapturesVaultRestorerWipeAndSlimming) {
+  using namespace lexweir::net;
+  using namespace lexweir::policy;
+
+  static constexpr std::string_view kYaml = R"(
+listen:
+  host: 127.0.0.1
+  port: 3425
+  workers: 1
+upstreams:
+  - id: paid_openai
+    host: 127.0.0.1
+    port: 9305
+    tls: false
+    protocol: openai_chat
+    trust_tier: personal_paid
+    auth_mode: passthrough
+routes:
+  - agent: zcode
+    default_upstream: paid_openai
+)";
+  const auto loaded = parse_gateway_policy_yaml(kYaml, 7);
+  ASSERT_TRUE(loaded.ok) << loaded.error_message;
+  RcuGatewayPolicyManager policy_mgr(loaded.policy);
+
+  GatewayServer gateway(policy_mgr);
+  gateway.set_trace_emission_enabled(true);
+  gateway.set_redaction_bridge_config(
+      RedactionBridgeConfig{.enable_secret_vault = true,
+                            .enable_log_compactor = true,
+                            .enable_ast_folding = false});
+
+  static constexpr std::string_view kApiCanary =
+      "sk-live-R9xK4mP2qW7nV5bC8zL3jH6fD1tY0gA4eS";
+  static constexpr std::string_view kDbPassCanary =
+      "P9xK4mQ2wZ7nV5bR8cL3jH6f";
+
+  // Build >4KB repetitive compiler log so LogCompactor triggers cleanly alongside SecretVault.
+  std::string big_log = "[INFO] Build started\n";
+  for (int i = 0; i < 120; ++i) {
+    big_log.append("[INFO] Compiling object unit_");
+    big_log.append(std::to_string(i));
+    big_log.append(" with default optimization flags -O2 -Wall -Wextra\n");
+  }
+  big_log.append("error: undefined reference to `billing_sign`\n");
+  big_log.append("API_KEY=");
+  big_log.append(kApiCanary);
+  big_log.append(" DB=postgres://svc:");
+  big_log.append(kDbPassCanary);
+  big_log.append("@db.internal:5432/prod\n");
+
+  std::string escaped_log;
+  escaped_log.reserve(big_log.size() + 256);
+  for (char ch : big_log) {
+    if (ch == '\n') {
+      escaped_log.append("\\n");
+    } else if (ch == '"') {
+      escaped_log.append("\\\"");
+    } else if (ch == '\\') {
+      escaped_log.append("\\\\");
+    } else {
+      escaped_log.push_back(ch);
+    }
+  }
+  const std::string req_body =
+      std::string(R"({"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":")") +
+      escaped_log + R"("}]})";
+
+  int up_pair[2]{-1, -1};
+  int cli_pair[2]{-1, -1};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, up_pair), 0);
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, cli_pair), 0);
+
+  std::string upstream_received_body;
+  std::thread upstream([&]() {
+    configure_stream_fd_nonblocking_nosigpipe(up_pair[1]);
+    HttpRequestParser rp;
+    std::array<std::byte, 8192> buf{};
+    while (!rp.message_complete()) {
+      const auto rd = read_some_raw_fd(up_pair[1], buf, 5000);
+      if (rd.status != StreamIoStatus::kOk) {
+        break;
+      }
+      (void)rp.feed(std::span<const std::byte>(buf.data(), rd.bytes_transferred));
+    }
+    upstream_received_body = rp.request().body;
+
+    // Echo placeholders split across chunks on BOTH OpenAI delta.content and
+    // delta.tool_calls[].function.arguments channels!
+    const std::string sse =
+        "data: {\"id\":\"cmpl_x\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Use __LEXW_SEC_0001_ and __LEXW_SEC_0002_\"},\"finish_reason\":null}]}\n\n"
+        "data: {\"id\":\"cmpl_x\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"key\\\":\\\"__LEXW_SEC_0001_\\\"}\"}}]},\"finish_reason\":null}]}\n\n"
+        "data: [DONE]\n\n";
+
+    const std::string head =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+        "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    (void)send_all(up_pair[1], head);
+    // Split in 11-byte slices to force HoldBackRestorer cross-chunk placeholder holding!
+    for (std::size_t off = 0; off < sse.size(); off += 11) {
+      const std::size_t len = std::min<std::size_t>(11, sse.size() - off);
+      (void)send_all(up_pair[1], chunk_frame(sse.substr(off, len)));
+    }
+    (void)send_all(up_pair[1], "0\r\n\r\n");
+    ::close(up_pair[1]);
+  });
+
+  std::uint16_t status = 0;
+  std::string client_resp_body;
+  std::thread client([&]() {
+    const std::string raw_req =
+        "POST /agent/zcode/v1/chat/completions HTTP/1.1\r\n"
+        "Host: 127.0.0.1:3425\r\n"
+        "Content-Type: application/json\r\n"
+        "Connection: close\r\n"
+        "Content-Length: " +
+        std::to_string(req_body.size()) + "\r\n\r\n" + req_body;
+    (void)send_all(cli_pair[0], raw_req);
+    client_resp_body = read_full_http_response_body(cli_pair[0], &status);
+    ::close(cli_pair[0]);
+  });
+
+  UpstreamPool pool([&](const UpstreamTargetSpec&, int) { return up_pair[0]; });
+  lexweir::core::SessionArena sa;
+  lexweir::core::ChunkArena ca;
+  gateway.serve_client_connection_spsc(cli_pair[1], pool, sa, ca);
+  ::close(cli_pair[1]);
+  client.join();
+  upstream.join();
+
+  EXPECT_EQ(status, 200u);
+  // Upstream MUST NOT see plaintext secrets; only placeholders + compacted log!
+  EXPECT_TRUE(upstream_received_body.find(kApiCanary) == std::string::npos);
+  EXPECT_TRUE(upstream_received_body.find(kDbPassCanary) == std::string::npos);
+  EXPECT_TRUE(upstream_received_body.find("__LEXW_SEC_0001_") != std::string::npos);
+  EXPECT_TRUE(upstream_received_body.find("__LEXW_SEC_0002_") != std::string::npos);
+  EXPECT_TRUE(upstream_received_body.size() < req_body.size());
+
+  // Downstream Coding Agent MUST receive restored plaintext in SSE stream!
+  EXPECT_TRUE(client_resp_body.find(kApiCanary) != std::string::npos) << client_resp_body;
+  EXPECT_TRUE(client_resp_body.find(kDbPassCanary) != std::string::npos) << client_resp_body;
+
+  // SessionArena MUST be physically scrubbed (zero residual canary bytes).
+  const auto inline_view = sa.raw_inline_view();
+  const std::string_view raw_arena(
+      reinterpret_cast<const char*>(inline_view.data()), inline_view.size());
+  EXPECT_TRUE(raw_arena.find("R9xK4mP2qW7nV5bC") == std::string_view::npos);
+  EXPECT_TRUE(raw_arena.find("P9xK4mQ2wZ7nV5bR") == std::string_view::npos);
+
+  // SPSC trace event MUST carry complete zero-plaintext MVP 1.2 summaries!
+  RedactedTraceEvent ev{};
+  ASSERT_TRUE(gateway.pop_trace_event(ev));
+  EXPECT_EQ(ev.seq, 1u);
+  EXPECT_EQ(ev.policy_rev, 7u);
+  EXPECT_EQ(ev.vault_slots_count, 2u);
+  EXPECT_EQ(ev.vault_slots_total, 2u);
+  EXPECT_EQ(ev.vault_slots_truncated, 0u);
+  for (std::uint32_t i = 0; i < ev.vault_slots_count; ++i) {
+    const std::string_view sid(ev.vault_slots[i].slot_id.data(),
+                               ev.vault_slots[i].slot_id_len);
+    const std::string_view mask(ev.vault_slots[i].masked_preview.data(),
+                                ev.vault_slots[i].masked_preview_len);
+    EXPECT_TRUE(is_valid_vault_slot_id(sid)) << sid;
+    EXPECT_TRUE(is_valid_masked_preview(mask, ev.vault_slots[i].original_byte_len))
+        << mask;
+    EXPECT_TRUE(mask.find("sk-live") == std::string_view::npos);
+  }
+  EXPECT_EQ(ev.restorer_stats.total_restored, 3u);
+  EXPECT_EQ(ev.restorer_stats.openai_delta_content_restored, 2u);
+  EXPECT_EQ(ev.restorer_stats.openai_function_arguments_restored, 1u);
+  EXPECT_TRUE(ev.wipe_receipt.wiped);
+  EXPECT_EQ(ev.wipe_receipt.slots_wiped, 2u);
+  EXPECT_TRUE(ev.wipe_receipt.plaintext_bytes_wiped >= kApiCanary.size());
+  EXPECT_EQ(ev.wipe_receipt.arena_inline_bytes_wiped,
+            lexweir::core::SessionArena::kInlineBytes);
+  EXPECT_TRUE(ev.slimming_summary.log_compactor_applied);
+  EXPECT_FALSE(ev.slimming_summary.ast_folding_applied);
+  EXPECT_TRUE(ev.slimming_summary.tokens_saved_log_compactor > 0u);
+  EXPECT_TRUE(ev.slimming_summary.log_lines_compacted > 0u);
+}
+
 int main() {
   return lexweir::guards::harness::run_all_tests();
 }

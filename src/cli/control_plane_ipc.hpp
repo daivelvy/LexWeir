@@ -73,6 +73,15 @@ class ControlPlaneIpcServer {
   // Optional test hooks (default to real OS getpeereid/SO_PEERCRED and ::kill(pid, SIGHUP)).
   void set_peer_uid_resolver_for_test(PeerUidResolver resolver);
   void set_sighup_notifier_for_test(SighupNotifier notifier);
+  void set_supported_capabilities_mask_for_test(std::uint64_t mask) noexcept {
+    supported_capabilities_mask_.store(mask, std::memory_order_release);
+  }
+  [[nodiscard]] std::uint64_t supported_capabilities_mask() const noexcept {
+    return supported_capabilities_mask_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::uint64_t blocked_plaintext_write_count() const noexcept {
+    return blocked_plaintext_writes_.load(std::memory_order_relaxed);
+  }
 
   [[nodiscard]] bool start(const ControlPlaneEndpointConfig& config,
                            std::string& error_out);
@@ -103,9 +112,12 @@ class ControlPlaneIpcServer {
   void handle_client_fd(int client_fd) noexcept;
   [[nodiscard]] bool verify_session_token(std::string_view candidate) const noexcept;
 
-  [[nodiscard]] std::string handle_status_query(bool include_upstreams,
-                                                bool include_field_permissions,
-                                                bool include_routes = true);
+  [[nodiscard]] std::string handle_status_query(
+      bool include_upstreams,
+      bool include_field_permissions,
+      bool include_routes = true,
+      bool has_client_capabilities_mask = false,
+      std::uint64_t client_capabilities_mask = 0);
   [[nodiscard]] std::string handle_validate_draft(std::string_view yaml_text);
   [[nodiscard]] std::string handle_publish_policy(std::string_view yaml_text,
                                                   std::uint64_t expected_rev);
@@ -116,6 +128,7 @@ class ControlPlaneIpcServer {
   [[nodiscard]] std::string handle_list_field_permissions();
   [[nodiscard]] std::string handle_query_traffic_list(
       const policy::TrafficListQueryRequest& req);
+  [[nodiscard]] std::string handle_query_traffic_xray_detail(std::uint64_t seq);
   [[nodiscard]] std::string handle_query_cost_and_quota_metrics(
       const policy::CostAndQuotaMetricsRequest& req);
   [[nodiscard]] std::string handle_put_credential(std::string_view id,
@@ -157,7 +170,10 @@ class ControlPlaneIpcServer {
   std::mutex trace_cv_mu_;
   std::condition_variable trace_stop_cv_;
   std::thread trace_writer_thread_;
+  std::atomic<std::uint64_t> supported_capabilities_mask_{
+      policy::kMvp12BridgeCapabilitiesMask};
   std::atomic<std::uint64_t> rejected_trace_writes_{0};
+  std::atomic<std::uint64_t> blocked_plaintext_writes_{0};
 };
 
 // Lightweight UDS IPC client for CLI commands, Studio integration, and E2E tests.
