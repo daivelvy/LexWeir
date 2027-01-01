@@ -19,6 +19,7 @@ class LocalUdsControlPlaneClient final : public ControlPlaneClient {
   [[nodiscard]] StudioMode mode() const noexcept override {
     return StudioMode::kPersonalLocal;
   }
+  [[nodiscard]] bool isMockBackend() const noexcept override { return false; }
   [[nodiscard]] QString transportDescription() const override;
 
   [[nodiscard]] ControlPlaneSnapshot fetchSnapshot() override;
