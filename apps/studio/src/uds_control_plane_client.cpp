@@ -633,4 +633,124 @@ HostingActionOutcome LocalUdsControlPlaneClient::restoreAgentHosting(
   return out;
 }
 
+TrafficListOutcome LocalUdsControlPlaneClient::queryTrafficList(
+    const TrafficListQueryFilter& filter) {
+  QVariantMap req;
+  req.insert(QStringLiteral("op"), QStringLiteral("query_traffic_list"));
+  if (!filter.agent.trimmed().isEmpty() &&
+      filter.agent != QLatin1String("all")) {
+    req.insert(QStringLiteral("agent"), filter.agent.trimmed());
+  }
+  if (!filter.statusFilter.trimmed().isEmpty()) {
+    req.insert(QStringLiteral("status_filter"), filter.statusFilter.trimmed());
+  }
+  req.insert(QStringLiteral("hide_synthetic"), filter.hideSynthetic);
+  if (filter.afterSeq > 0) {
+    req.insert(QStringLiteral("after_seq"),
+               static_cast<qulonglong>(filter.afterSeq));
+  }
+  req.insert(QStringLiteral("limit"), std::clamp(filter.limit, 1, 500));
+
+  TrafficListOutcome out;
+  QVariantMap resp;
+  bool transportErr = false;
+  QString err;
+  if (!sendRequest(req, resp, transportErr, err)) {
+    out.ok = false;
+    out.transportError = transportErr;
+    out.errorMessage = err;
+    return out;
+  }
+  if (!resp.value(QStringLiteral("ok")).toBool()) {
+    out.ok = false;
+    out.errorMessage = resp.value(QStringLiteral("error_message")).toString();
+    return out;
+  }
+
+  out.ok = true;
+  out.activeRev = resp.value(QStringLiteral("active_rev")).toULongLong();
+  out.totalMatched = resp.value(QStringLiteral("total_matched")).toULongLong();
+  out.nextAfterSeq = resp.value(QStringLiteral("next_after_seq")).toULongLong();
+  out.hasMore = resp.value(QStringLiteral("has_more")).toBool();
+  out.droppedTraceCount =
+      resp.value(QStringLiteral("dropped_trace_count")).toULongLong();
+
+  const QVariantList rawItems = resp.value(QStringLiteral("items")).toList();
+  out.items.reserve(static_cast<std::size_t>(rawItems.size()));
+  for (const QVariant& iv : rawItems) {
+    const QVariantMap im = iv.toMap();
+    RedactedTrafficItem t;
+    t.seq = im.value(QStringLiteral("seq")).toULongLong();
+    t.timestampUnixMs = im.value(QStringLiteral("timestamp_unix_ms")).toLongLong();
+    t.policyRev = im.value(QStringLiteral("policy_rev")).toULongLong();
+    t.allowed = im.value(QStringLiteral("allowed"), true).toBool();
+    t.rejectHttpStatus = im.value(QStringLiteral("reject_http_status")).toInt();
+    t.rejectCode = im.value(QStringLiteral("reject_code")).toString();
+    t.auditLoggedConfidential =
+        im.value(QStringLiteral("audit_logged_confidential")).toBool();
+    t.agent = im.value(QStringLiteral("agent")).toString();
+    t.ingressProto =
+        im.value(QStringLiteral("ingress_proto"), QStringLiteral("openai_chat"))
+            .toString();
+    t.egressProto =
+        im.value(QStringLiteral("egress_proto"), QStringLiteral("openai_chat"))
+            .toString();
+    t.toolMode =
+        im.value(QStringLiteral("tool_mode"), QStringLiteral("native")).toString();
+    t.effectiveAuthMode =
+        im.value(QStringLiteral("effective_auth_mode"), QStringLiteral("replace"))
+            .toString();
+    t.stripClientCredentials =
+        im.value(QStringLiteral("strip_client_credentials")).toBool();
+    t.strippedSubpath = im.value(QStringLiteral("stripped_subpath")).toString();
+    t.forwardedTarget = im.value(QStringLiteral("forwarded_target")).toString();
+    t.upstreamId = im.value(QStringLiteral("upstream_id")).toString();
+    t.trustTier =
+        im.value(QStringLiteral("trust_tier"), QStringLiteral("personal_paid"))
+            .toString();
+    t.failedOver = im.value(QStringLiteral("failed_over")).toBool();
+    t.sameTierFailover = im.value(QStringLiteral("same_tier_failover")).toBool();
+    t.failoverFromUpstream =
+        im.value(QStringLiteral("failover_from_upstream")).toString();
+    t.blockedCrossTier = im.value(QStringLiteral("blocked_cross_tier")).toBool();
+    t.httpStatus = im.value(QStringLiteral("http_status")).toInt();
+    t.modelIn = im.value(QStringLiteral("model_in")).toString();
+    t.modelOut = im.value(QStringLiteral("model_out")).toString();
+    t.effortIn = im.value(QStringLiteral("effort_in")).toString();
+    t.effortOut = im.value(QStringLiteral("effort_out")).toString();
+    for (const QVariant& hv : im.value(QStringLiteral("stripped_headers")).toList()) {
+      const QString rawName = hv.toString().trimmed();
+      // Defense-in-depth: retain header NAME only (strip anything after ':').
+      const qsizetype colon = rawName.indexOf(QLatin1Char(':'));
+      const QString cleanName =
+          (colon >= 0) ? rawName.left(colon).trimmed() : rawName;
+      if (!cleanName.isEmpty()) {
+        t.strippedHeaders.append(cleanName);
+      }
+    }
+    t.confidentialRuleKind =
+        im.value(QStringLiteral("confidential_rule_kind"), QStringLiteral("none"))
+            .toString();
+    t.syntheticSelfTest = im.value(QStringLiteral("synthetic_self_test")).toBool();
+    t.gatewayOverheadUs =
+        im.value(QStringLiteral("gateway_overhead_us")).toULongLong();
+    t.ttftMs = im.value(QStringLiteral("ttft_ms")).toULongLong();
+    t.totalMs = im.value(QStringLiteral("total_ms")).toULongLong();
+    t.promptTokens = im.value(QStringLiteral("prompt_tokens")).toULongLong();
+    t.completionTokens =
+        im.value(QStringLiteral("completion_tokens")).toULongLong();
+    t.reasoningTokens = im.value(QStringLiteral("reasoning_tokens")).toULongLong();
+    t.cacheReadTokens = im.value(QStringLiteral("cache_read_tokens")).toULongLong();
+    t.totalTokens = im.value(QStringLiteral("total_tokens")).toULongLong();
+    t.systemBytes = im.value(QStringLiteral("system_bytes")).toULongLong();
+    t.toolsBytes = im.value(QStringLiteral("tools_bytes")).toULongLong();
+    t.historyBytes = im.value(QStringLiteral("history_bytes")).toULongLong();
+    t.currentTurnBytes =
+        im.value(QStringLiteral("current_turn_bytes")).toULongLong();
+    t.shimmedToolCalls = im.value(QStringLiteral("shimmed_tool_calls")).toUInt();
+    out.items.push_back(std::move(t));
+  }
+  return out;
+}
+
 }  // namespace lexweir::studio

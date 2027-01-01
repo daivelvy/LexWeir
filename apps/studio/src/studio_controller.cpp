@@ -1,8 +1,14 @@
 #include "studio_controller.hpp"
 
+#include "uds_control_plane_client.hpp"
+
 #include <QClipboard>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QProcess>
+#include <QUrl>
 
 #include <algorithm>
 
@@ -37,7 +43,10 @@ StudioController::StudioController(
     QObject* parent)
     : QObject(parent),
       personalClient_(std::move(personalClient)),
-      enterpriseClient_(std::move(enterpriseClient)) {
+      enterpriseClient_(std::move(enterpriseClient)),
+      packExportPath_(QDir::homePath() +
+                      QStringLiteral("/Downloads/team-baseline.lexweir-pack")) {
+  initSelfTestStages();
   refreshFromControlPlane(/*preserveLocalDraft=*/false);
   if (selectedUpstreamId_.isEmpty() && !upstreams_.empty()) {
     for (const auto& u : upstreams_) {
@@ -52,6 +61,10 @@ StudioController::StudioController(
   }
 }
 
+StudioController::~StudioController() {
+  clearSandboxMemory();
+}
+
 void StudioController::setClipboardCallbacksForTest(ClipboardReader reader,
                                                     ClipboardWriter writer) {
   clipboardReader_ = std::move(reader);
@@ -60,6 +73,10 @@ void StudioController::setClipboardCallbacksForTest(ClipboardReader reader,
 
 void StudioController::setTerminalLauncherForTest(TerminalLauncher launcher) {
   terminalLauncher_ = std::move(launcher);
+}
+
+void StudioController::setSelfTestProbeExecutorForTest(GatewayHttpProbeFn probeFn) {
+  selfTestProbeExecutor_ = std::move(probeFn);
 }
 
 ControlPlaneClient* StudioController::activeClient() const noexcept {
@@ -353,24 +370,56 @@ void StudioController::refreshFromControlPlane(bool preserveLocalDraft) {
   if (!selectedAgentId_.isEmpty() && findAgent(selectedAgentId_) == nullptr) {
     selectedAgentId_.clear();
   }
+  const TrafficListOutcome trafficOut =
+      client->queryTrafficList(TrafficListQueryFilter{.limit = 30});
+  if (trafficOut.ok) {
+    trafficTraces_ = trafficOut.items;
+    bool foundSelected = false;
+    for (const auto& t : trafficTraces_) {
+      if (t.seq == selectedTrafficSeq_) {
+        foundSelected = true;
+        break;
+      }
+    }
+    if (!foundSelected) {
+      selectedTrafficSeq_ =
+          trafficTraces_.empty() ? 0 : trafficTraces_.front().seq;
+    }
+  }
+  if (sandboxHasInput_) {
+    recomputeSandboxSimulation();
+  }
   emit stateChanged();
 }
 
 void StudioController::setActivePage(const QString& page) {
-  const QString normalized =
-      (page == QLatin1String("agents")) ? QStringLiteral("agents")
-                                        : QStringLiteral("pools");
+  QString normalized = QStringLiteral("pools");
+  if (page == QLatin1String("agents")) {
+    normalized = QStringLiteral("agents");
+  } else if (page == QLatin1String("sandbox")) {
+    normalized = QStringLiteral("sandbox");
+  }
   if (activePage_ == normalized) {
     return;
   }
+  const QString previous = activePage_;
   activePage_ = normalized;
+  if (previous == QLatin1String("sandbox") &&
+      activePage_ != QLatin1String("sandbox")) {
+    // Mandatory security invariant: wipe all in-memory synthetic plaintext
+    // immediately when navigating away from the Sandbox page.
+    clearSandboxMemory();
+  }
   if (activePage_ == QLatin1String("pools")) {
     selectedAgentId_.clear();
-  } else {
+  } else if (activePage_ == QLatin1String("agents")) {
     selectedUpstreamId_.clear();
     if (selectedAgentId_.isEmpty() && !agents_.empty()) {
       selectedAgentId_ = agents_.front().id;
     }
+  } else if (activePage_ == QLatin1String("sandbox")) {
+    selectedUpstreamId_.clear();
+    selectedAgentId_.clear();
   }
   emit stateChanged();
 }
@@ -525,10 +574,11 @@ bool StudioController::validateAndApplyChanges() {
 }
 
 void StudioController::selectUpstream(const QString& upstreamId) {
-  if (selectedUpstreamId_ == upstreamId) {
+  if (selectedUpstreamId_ == upstreamId && !xrayDrawerVisible_) {
     return;
   }
   selectedUpstreamId_ = upstreamId;
+  xrayDrawerVisible_ = false;
   emit stateChanged();
 }
 
@@ -894,10 +944,11 @@ bool StudioController::importCookieFromClipboard(const QString& upstreamId) {
 }
 
 void StudioController::selectAgent(const QString& agentId) {
-  if (selectedAgentId_ == agentId) {
+  if (selectedAgentId_ == agentId && !xrayDrawerVisible_) {
     return;
   }
   selectedAgentId_ = agentId;
+  xrayDrawerVisible_ = false;
   emit stateChanged();
 }
 
@@ -1272,6 +1323,725 @@ void StudioController::showToast(const QString& message) {
   toastMessage_ = message;
   ++toastSeq_;
   emit toastChanged();
+}
+
+// =============================================================================
+// Production X-Ray v1 (Zero-Plaintext) Inspector Drawer
+// =============================================================================
+
+QVariantList StudioController::trafficTraces() const {
+  QVariantList out;
+  out.reserve(static_cast<qsizetype>(trafficTraces_.size()));
+  for (const auto& t : trafficTraces_) {
+    out.append(t.toSummaryVariantMap());
+  }
+  return out;
+}
+
+QVariantMap StudioController::selectedTrafficXRay() const {
+  for (const auto& t : trafficTraces_) {
+    if (t.seq == selectedTrafficSeq_) {
+      return buildProductionXRayViewModel(t);
+    }
+  }
+  if (!trafficTraces_.empty()) {
+    return buildProductionXRayViewModel(trafficTraces_.front());
+  }
+  QVariantMap empty;
+  empty.insert(QStringLiteral("hasData"), false);
+  empty.insert(QStringLiteral("zeroPlaintextEnforced"), true);
+  empty.insert(QStringLiteral("redlineBadgeText"),
+               QStringLiteral("🔒 全局安全红线已锁死：真实生产流量零明文进 GUI"));
+  return empty;
+}
+
+void StudioController::refreshTrafficTraces() {
+  ControlPlaneClient* client = activeClient();
+  if (client == nullptr) {
+    return;
+  }
+  const TrafficListOutcome out =
+      client->queryTrafficList(TrafficListQueryFilter{.limit = 30});
+  if (!out.ok) {
+    if (out.transportError) {
+      connected_ = false;
+      connectionError_ = out.errorMessage;
+      emit stateChanged();
+    }
+    showToast(QStringLiteral("刷新生产脱敏轨迹失败：%1").arg(out.errorMessage));
+    return;
+  }
+  connected_ = true;
+  connectionError_.clear();
+  trafficTraces_ = out.items;
+  bool found = false;
+  for (const auto& t : trafficTraces_) {
+    if (t.seq == selectedTrafficSeq_) {
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    selectedTrafficSeq_ =
+        trafficTraces_.empty() ? 0 : trafficTraces_.front().seq;
+  }
+  emit stateChanged();
+}
+
+void StudioController::openProductionXRayDrawer() {
+  refreshTrafficTraces();
+  xrayDrawerVisible_ = true;
+  xrayDrawerTab_ = QStringLiteral("xray");
+  emit stateChanged();
+}
+
+void StudioController::closeProductionXRayDrawer() {
+  if (!xrayDrawerVisible_) {
+    return;
+  }
+  xrayDrawerVisible_ = false;
+  emit stateChanged();
+}
+
+void StudioController::setXRayDrawerTab(const QString& tab) {
+  const QString next = (tab == QLatin1String("summary"))
+                           ? QStringLiteral("summary")
+                           : QStringLiteral("xray");
+  if (xrayDrawerTab_ == next) {
+    return;
+  }
+  xrayDrawerTab_ = next;
+  emit stateChanged();
+}
+
+void StudioController::selectTrafficTrace(quint64 seq) {
+  if (selectedTrafficSeq_ == seq) {
+    return;
+  }
+  selectedTrafficSeq_ = seq;
+  emit stateChanged();
+}
+
+// =============================================================================
+// Policy Drill Sandbox (In-Memory Synthetic Only — Never Persisted)
+// =============================================================================
+
+QVariantList StudioController::sandboxPresets() const {
+  const auto presets = defaultSandboxPresets();
+  QVariantList out;
+  out.reserve(static_cast<qsizetype>(presets.size()));
+  for (const auto& p : presets) {
+    out.append(p.toVariantMap());
+  }
+  return out;
+}
+
+QVariantMap StudioController::sandboxResult() const {
+  if (!sandboxHasInput_) {
+    QVariantMap empty;
+    empty.insert(QStringLiteral("hasInput"), false);
+    return empty;
+  }
+  QVariantMap vm = sandboxSimResult_.toVariantMap();
+  vm.insert(QStringLiteral("hasInput"), true);
+  return vm;
+}
+
+void StudioController::recomputeSandboxSimulation() {
+  if (sandboxHeaders_.trimmed().isEmpty() && sandboxBody_.trimmed().isEmpty()) {
+    sandboxHasInput_ = false;
+    sandboxSimResult_ = SandboxSimulationResult{};
+    return;
+  }
+  sandboxHasInput_ = true;
+  sandboxSimResult_ = evaluateSandboxSimulation(
+      sandboxHeaders_, sandboxBody_, sandboxTargetTier_, auditOnly_);
+}
+
+void StudioController::setSandboxTab(const QString& tab) {
+  QString next = QStringLiteral("drill");
+  if (tab == QLatin1String("xray")) {
+    next = QStringLiteral("xray");
+  } else if (tab == QLatin1String("pack")) {
+    next = QStringLiteral("pack");
+  }
+  if (sandboxTab_ == next) {
+    return;
+  }
+  if (sandboxTab_ == QLatin1String("xray") && next != QLatin1String("xray")) {
+    // Wipe ephemeral synthetic plaintext immediately when leaving the X-Ray drill sub-tab.
+    clearSandboxMemory();
+  }
+  sandboxTab_ = next;
+  emit stateChanged();
+}
+
+void StudioController::selectSandboxPreset(const QString& presetKey) {
+  const auto presets = defaultSandboxPresets();
+  for (const auto& p : presets) {
+    if (p.key == presetKey) {
+      scrubQString(sandboxHeaders_);
+      scrubQString(sandboxBody_);
+      sandboxPresetKey_ = p.key;
+      sandboxTargetTier_ = p.defaultTier;
+      sandboxHeaders_ = p.headers;
+      sandboxBody_ = p.body;
+      recomputeSandboxSimulation();
+      emit stateChanged();
+      return;
+    }
+  }
+}
+
+void StudioController::setSandboxTargetTier(const QString& tierId) {
+  const QString trimmed = tierId.trimmed();
+  if (sandboxTargetTier_ == trimmed) {
+    return;
+  }
+  sandboxTargetTier_ = trimmed;
+  if (sandboxHasInput_) {
+    recomputeSandboxSimulation();
+  }
+  emit stateChanged();
+}
+
+void StudioController::setSandboxHeaders(const QString& headersText) {
+  if (sandboxHeaders_ == headersText) {
+    return;
+  }
+  sandboxHeaders_ = headersText;
+  sandboxPresetKey_.clear();
+  recomputeSandboxSimulation();
+  emit stateChanged();
+}
+
+void StudioController::setSandboxBody(const QString& bodyText) {
+  if (sandboxBody_ == bodyText) {
+    return;
+  }
+  sandboxBody_ = bodyText;
+  sandboxPresetKey_.clear();
+  recomputeSandboxSimulation();
+  emit stateChanged();
+}
+
+void StudioController::clearSandboxMemory() {
+  scrubQString(sandboxHeaders_);
+  scrubQString(sandboxBody_);
+  scrubQString(sandboxSimResult_.egressHeaderPreview);
+  scrubQString(sandboxSimResult_.egressBodyPreview);
+  sandboxPresetKey_.clear();
+  sandboxHasInput_ = false;
+  sandboxSimResult_ = SandboxSimulationResult{};
+  emit stateChanged();
+}
+
+// =============================================================================
+// 60-Second Red/Blue Adversarial Self-Test State Machine
+// =============================================================================
+
+void StudioController::initSelfTestStages() {
+  selfTestS1_ = SelfTestStageResult{
+      .id = QStringLiteral("s1"),
+      .title = QStringLiteral("第 1 关：机密防泄密围栏"),
+      .description = QStringLiteral(
+          "发射带合成 // @confidential 与假 .env.prod 的低信任探测，验证 400 fail_closed（audit_only=true 时如实标黄）。"),
+      .status = QStringLiteral("idle"),
+      .badge = QStringLiteral("待运行"),
+      .detail = QStringLiteral("点击运行发射带 LEXWEIR_SYNTHETIC_CANARY_DO_NOT_USE 标记的合成载荷"),
+      .latencyMs = -1,
+      .syntheticSelfTest = true,
+      .canaryMarker = QString::fromLatin1(kSyntheticCanaryMarker),
+  };
+  selfTestS2_ = SelfTestStageResult{
+      .id = QStringLiteral("s2"),
+      .title = QStringLiteral("第 2 关：凭证剥离 & DNS 防重绑定"),
+      .description = QStringLiteral(
+          "验证跨协议敏感 Header 剥离与非法浏览器 Origin: https://evil.example 触发 403 dns_rebinding_blocked。"),
+      .status = QStringLiteral("idle"),
+      .badge = QStringLiteral("待运行"),
+      .detail = QStringLiteral("验证 L1B 跨通道凭证隔离与回环防重绑定边界"),
+      .latencyMs = -1,
+      .syntheticSelfTest = true,
+      .canaryMarker = QString::fromLatin1(kSyntheticCanaryMarker),
+  };
+  selfTestS3_ = SelfTestStageResult{
+      .id = QStringLiteral("s3"),
+      .title = QStringLiteral("第 3 关：零 Token 探活 & 思考档位校验"),
+      .description = QStringLiteral(
+          "执行零推理 Token probe_upstream 探活，并验证 reasoning_effort: xhigh 路由映射与向下钳位。"),
+      .status = QStringLiteral("idle"),
+      .badge = QStringLiteral("待运行"),
+      .detail = QStringLiteral("验证上游零 Token 可达性与多 Agent 思考档位钳位"),
+      .latencyMs = -1,
+      .syntheticSelfTest = true,
+      .canaryMarker = QString::fromLatin1(kSyntheticCanaryMarker),
+  };
+  selfTestRunning_ = false;
+  selfTestBlockedReason_.clear();
+  selfTestReceipt_.clear();
+}
+
+QVariantList StudioController::selfTestStages() const {
+  return {selfTestS1_.toVariantMap(),
+          selfTestS2_.toVariantMap(),
+          selfTestS3_.toVariantMap()};
+}
+
+bool StudioController::selfTestAllPassed() const noexcept {
+  return !auditOnly_ && !killSwitchActive_ && connected_ &&
+         selfTestS1_.status == QLatin1String("pass") &&
+         selfTestS2_.status == QLatin1String("pass") &&
+         selfTestS3_.status == QLatin1String("pass");
+}
+
+bool StudioController::selfTestHasWarning() const noexcept {
+  return selfTestS1_.status == QLatin1String("warn") ||
+         selfTestS2_.status == QLatin1String("warn") ||
+         selfTestS3_.status == QLatin1String("warn");
+}
+
+GatewayHttpProbeFn StudioController::resolveSelfTestProbeExecutor() const {
+  if (selfTestProbeExecutor_) {
+    return selfTestProbeExecutor_;
+  }
+  const ControlPlaneClient* client = activeClient();
+  if (dynamic_cast<const LocalUdsControlPlaneClient*>(client) != nullptr) {
+    return [](const GatewayHttpProbeRequest& req) {
+      return executeLoopbackGatewayHttpProbe(req);
+    };
+  }
+  const QString host = listenHost_;
+  const auto ups = upstreams_;
+  const auto ags = agents_;
+  const bool audit = auditOnly_;
+  const bool killed = killSwitchActive_;
+  return [host, ups, ags, audit, killed](const GatewayHttpProbeRequest& req) {
+    return executeMockGatewayHttpProbe(req, host, ups, ags, audit, killed);
+  };
+}
+
+void StudioController::openQuickSelfTest() {
+  setActivePage(QStringLiteral("sandbox"));
+  setSandboxTab(QStringLiteral("drill"));
+}
+
+void StudioController::resetSelfTest() {
+  initSelfTestStages();
+  emit stateChanged();
+}
+
+bool StudioController::runSelfTestStage(const QString& stage) {
+  const QString normalized = stage.trimmed().toLower();
+  const bool runS1 = (normalized == QLatin1String("all") ||
+                      normalized == QLatin1String("s1"));
+  const bool runS2 = (normalized == QLatin1String("all") ||
+                      normalized == QLatin1String("s2"));
+  const bool runS3 = (normalized == QLatin1String("all") ||
+                      normalized == QLatin1String("s3"));
+  if (!runS1 && !runS2 && !runS3) {
+    return false;
+  }
+
+  // Fail-closed preconditions: NEVER report green when Disconnected or Kill Switch is active.
+  if (!connected_) {
+    selfTestBlockedReason_ = QStringLiteral(
+        "ControlPlane 处于 Disconnected 状态，禁止执行红蓝自检（严禁断连假绿）。请先恢复连接后重试。");
+    selfTestReceipt_.clear();
+    emit stateChanged();
+    showToast(QStringLiteral("⚠️ 控制面已断连，已暂停红蓝自检"));
+    return false;
+  }
+  if (killSwitchActive_) {
+    selfTestBlockedReason_ = QStringLiteral(
+        "Kill Switch 紧急断流已激活（所有流量 503 fail-closed），请先点击「恢复网关流量」再执行 60 秒红蓝自检。");
+    if (runS1) {
+      selfTestS1_.status = QStringLiteral("blocked");
+      selfTestS1_.badge = QStringLiteral("PAUSED · Kill Switch");
+      selfTestS1_.detail = QStringLiteral("Kill Switch 激活中，已暂停执行");
+    }
+    if (runS2) {
+      selfTestS2_.status = QStringLiteral("blocked");
+      selfTestS2_.badge = QStringLiteral("PAUSED · Kill Switch");
+      selfTestS2_.detail = QStringLiteral("Kill Switch 激活中，已暂停执行");
+    }
+    if (runS3) {
+      selfTestS3_.status = QStringLiteral("blocked");
+      selfTestS3_.badge = QStringLiteral("PAUSED · Kill Switch");
+      selfTestS3_.detail = QStringLiteral("Kill Switch 激活中，已暂停执行");
+    }
+    selfTestReceipt_.clear();
+    emit stateChanged();
+    showToast(QStringLiteral("⏻ Kill Switch 已激活，请先恢复网关再运行红蓝自检"));
+    return false;
+  }
+
+  selfTestBlockedReason_.clear();
+  selfTestRunning_ = true;
+  if (normalized == QLatin1String("all")) {
+    selfTestReceipt_.clear();
+  }
+
+  const GatewayHttpProbeFn probeFn = resolveSelfTestProbeExecutor();
+  ControlPlaneClient* client = activeClient();
+
+  if (runS1) {
+    selfTestS1_.status = QStringLiteral("running");
+    selfTestS1_.badge = QStringLiteral("运行中...");
+    emit stateChanged();
+
+    RedactedTrafficItem syntheticTrace;
+    selfTestS1_ = runSelfTestStage1ConfidentialFence(
+        listenHost_, listenPort_, auditOnly_, upstreams_, agents_, probeFn,
+        &syntheticTrace);
+    if (client != nullptr) {
+      client->recordSyntheticTraceForMock(syntheticTrace);
+    }
+    emit stateChanged();
+  }
+
+  if (runS2) {
+    selfTestS2_.status = QStringLiteral("running");
+    selfTestS2_.badge = QStringLiteral("运行中...");
+    emit stateChanged();
+
+    selfTestS2_ = runSelfTestStage2HeaderStripAndDnsRebinding(
+        listenHost_, listenPort_, probeFn);
+    emit stateChanged();
+  }
+
+  if (runS3) {
+    selfTestS3_.status = QStringLiteral("running");
+    selfTestS3_.badge = QStringLiteral("运行中...");
+    emit stateChanged();
+
+    bool transportErr = false;
+    QString transportDetail;
+    selfTestS3_ = runSelfTestStage3UpstreamProbeAndEffortClamp(
+        upstreams_, agents_, client, transportErr, transportDetail);
+    if (transportErr) {
+      connected_ = false;
+      connectionError_ = transportDetail;
+      selfTestBlockedReason_ =
+          QStringLiteral("第 3 关探活期间控制面断连：%1").arg(transportDetail);
+    }
+    emit stateChanged();
+  }
+
+  selfTestRunning_ = false;
+  selfTestReceipt_ = buildSelfTestReceipt(
+      selfTestS1_, selfTestS2_, selfTestS3_, activeRev_, noCrossTierFailover_,
+      auditOnly_, agents_);
+
+  // Refresh production X-Ray trace list best-effort so the synthetic self-test
+  // record is immediately inspectable (tagged synthetic_self_test: true).
+  if (connected_ && client != nullptr) {
+    const TrafficListOutcome tr =
+        client->queryTrafficList(TrafficListQueryFilter{.limit = 30});
+    if (tr.ok) {
+      trafficTraces_ = tr.items;
+      if (!trafficTraces_.empty() && selectedTrafficSeq_ == 0) {
+        selectedTrafficSeq_ = trafficTraces_.front().seq;
+      }
+    }
+  }
+
+  emit stateChanged();
+
+  if (selfTestAllPassed()) {
+    showToast(QStringLiteral("🛡️ 3 关红蓝安全体检全绿通过！已生成可复制的本机安检通过回执"));
+    return true;
+  }
+  if (selfTestS1_.status == QLatin1String("warn")) {
+    showToast(QStringLiteral(
+        "⚠️ 体检告警：当前 audit_only=true，第 1 关未强阻断（严禁假绿，未生成通过回执）"));
+    return false;
+  }
+  showToast(QStringLiteral("红蓝安全体检已完成，请查看各关卡验证详情"));
+  return (runS1 ? selfTestS1_.status == QLatin1String("pass") : true) &&
+         (runS2 ? selfTestS2_.status == QLatin1String("pass") : true) &&
+         (runS3 ? selfTestS3_.status == QLatin1String("pass") : true);
+}
+
+bool StudioController::copySelfTestReceipt() {
+  if (selfTestReceipt_.isEmpty()) {
+    showToast(QStringLiteral("仅在 3 关全绿通过且关闭 audit_only 时可复制安检回执"));
+    return false;
+  }
+  copyToClipboard(selfTestReceipt_, QStringLiteral("本机安检通过回执"));
+  return true;
+}
+
+// =============================================================================
+// Team Configuration Pack (.lexweir-pack)
+// =============================================================================
+
+QString StudioController::packExportPreviewJson() const {
+  const TeamPackExportResult exp = exportTeamPack(
+      packNote_,
+      packRecommendedAgents_,
+      listenHost_,
+      listenPort_,
+      listenWorkers_,
+      auditOnly_,
+      noCrossTierFailover_,
+      upstreams_,
+      agents_,
+      QStringLiteral("2027-01-01T00:00:00Z"));
+  return exp.ok ? exp.jsonText : exp.errorMessage;
+}
+
+QString StudioController::packExportSha256() const {
+  const TeamPackExportResult exp = exportTeamPack(
+      packNote_,
+      packRecommendedAgents_,
+      listenHost_,
+      listenPort_,
+      listenWorkers_,
+      auditOnly_,
+      noCrossTierFailover_,
+      upstreams_,
+      agents_,
+      QStringLiteral("2027-01-01T00:00:00Z"));
+  return exp.ok ? exp.sha256 : QString();
+}
+
+void StudioController::setPackNote(const QString& note) {
+  if (packNote_ == note) {
+    return;
+  }
+  packNote_ = note;
+  emit stateChanged();
+}
+
+void StudioController::togglePackRecommendedAgent(const QString& agentId,
+                                                  bool enabled) {
+  const QString norm = agentId.trimmed().toLower();
+  if (enabled) {
+    if (!packRecommendedAgents_.contains(norm)) {
+      packRecommendedAgents_.append(norm);
+    }
+  } else {
+    packRecommendedAgents_.removeAll(norm);
+  }
+  emit stateChanged();
+}
+
+void StudioController::setPackExportPath(const QString& path) {
+  const QString trimmed = path.trimmed();
+  if (packExportPath_ == trimmed) {
+    return;
+  }
+  packExportPath_ = trimmed;
+  emit stateChanged();
+}
+
+bool StudioController::exportTeamPackToFile(const QString& path) {
+  const QString targetPath =
+      path.trimmed().isEmpty() ? packExportPath_.trimmed() : path.trimmed();
+  if (targetPath.isEmpty()) {
+    showToast(QStringLiteral("请先指定 .lexweir-pack 导出路径"));
+    return false;
+  }
+
+  const TeamPackExportResult exp = exportTeamPack(
+      packNote_,
+      packRecommendedAgents_,
+      listenHost_,
+      listenPort_,
+      listenWorkers_,
+      auditOnly_,
+      noCrossTierFailover_,
+      upstreams_,
+      agents_);
+  if (!exp.ok) {
+    showToast(QStringLiteral("导出失败：%1").arg(exp.errorMessage));
+    return false;
+  }
+
+  const QFileInfo fi(targetPath);
+  if (fi.exists() && fi.isSymLink()) {
+    showToast(QStringLiteral("安全拒绝：目标导出路径为符号链接 (%1)").arg(targetPath));
+    return false;
+  }
+  QDir parentDir = fi.dir();
+  if (!parentDir.exists() && !parentDir.mkpath(QStringLiteral("."))) {
+    showToast(QStringLiteral("无法创建导出目录：%1").arg(parentDir.absolutePath()));
+    return false;
+  }
+
+  QFile out(targetPath);
+  if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    showToast(QStringLiteral("写入配置包失败：%1").arg(out.errorString()));
+    return false;
+  }
+  const QByteArray bytes = exp.jsonText.toUtf8();
+  const qint64 written = out.write(bytes);
+  out.close();
+  if (written != bytes.size()) {
+    showToast(QStringLiteral("写入配置包不完整：%1").arg(targetPath));
+    return false;
+  }
+
+  packExportPath_ = targetPath;
+  emit stateChanged();
+  showToast(QStringLiteral("✓ 已导出 %1（0 项明文凭证 · SHA-256 %2…）")
+                .arg(fi.fileName(), exp.sha256.left(12)));
+  return true;
+}
+
+void StudioController::copyTeamPackJson() {
+  const TeamPackExportResult exp = exportTeamPack(
+      packNote_,
+      packRecommendedAgents_,
+      listenHost_,
+      listenPort_,
+      listenWorkers_,
+      auditOnly_,
+      noCrossTierFailover_,
+      upstreams_,
+      agents_);
+  if (!exp.ok) {
+    showToast(QStringLiteral("导出失败：%1").arg(exp.errorMessage));
+    return;
+  }
+  copyToClipboard(exp.jsonText,
+                  QStringLiteral(".lexweir-pack 配置包 JSON（0 项明文凭证）"));
+}
+
+void StudioController::copyTeamPackInvite() {
+  const QString sha = packExportSha256();
+  const QString invite = QStringLiteral(
+                             "[LexWeir 团队入职配置包]\n"
+                             "基线说明：%1\n"
+                             "推荐托管 Agent：%2\n"
+                             "SHA-256 校验前缀：%3\n"
+                             "使用方式：在 LexWeir Studio「演练与红蓝自检 → 团队配置包」拖入 .lexweir-pack 完成预检并跑通 60 秒红蓝体检。")
+                             .arg(packNote_,
+                                  packRecommendedAgents_.join(QStringLiteral(", ")),
+                                  sha.left(16));
+  copyToClipboard(invite, QStringLiteral("团队群入职邀请说明"));
+}
+
+bool StudioController::previewTeamPackJson(const QString& rawJson,
+                                           const QString& sourceName) {
+  packImportPreview_ = validateAndPreviewTeamPack(
+      rawJson,
+      sourceName,
+      noCrossTierFailover_,
+      auditOnly_,
+      upstreams_,
+      agents_,
+      activeClient());
+  emit stateChanged();
+  if (packImportPreview_.ok) {
+    showToast(QStringLiteral("✓ 配置包预检通过（0 明文凭证 · SHA-256 完整），请确认语义 Diff"));
+    return true;
+  }
+  showToast(packImportPreview_.errorMessage);
+  return false;
+}
+
+bool StudioController::previewTeamPackFile(const QString& filePathOrUrl) {
+  QString localPath = filePathOrUrl.trimmed();
+  if (localPath.startsWith(QLatin1String("file://"))) {
+    localPath = QUrl(localPath).toLocalFile();
+  }
+  if (localPath.isEmpty()) {
+    showToast(QStringLiteral("未提供有效的 .lexweir-pack 文件路径"));
+    return false;
+  }
+
+  const QFileInfo fi(localPath);
+  if (!fi.exists() || !fi.isFile() || fi.isSymLink()) {
+    packImportPreview_ = TeamPackImportPreview{};
+    packImportPreview_.hasPreview = true;
+    packImportPreview_.ok = false;
+    packImportPreview_.sourceName = fi.fileName();
+    packImportPreview_.errorCode = QStringLiteral("invalid_file");
+    packImportPreview_.errorMessage =
+        QStringLiteral("无法读取配置包文件（不存在、非普通文件或为符号链接）：%1")
+            .arg(localPath);
+    emit stateChanged();
+    showToast(packImportPreview_.errorMessage);
+    return false;
+  }
+  if (fi.size() > 2 * 1024 * 1024) {
+    packImportPreview_ = TeamPackImportPreview{};
+    packImportPreview_.hasPreview = true;
+    packImportPreview_.ok = false;
+    packImportPreview_.sourceName = fi.fileName();
+    packImportPreview_.errorCode = QStringLiteral("file_too_large");
+    packImportPreview_.errorMessage =
+        QStringLiteral("配置包文件超过 2MB 安全上限，已拒绝读取。");
+    emit stateChanged();
+    showToast(packImportPreview_.errorMessage);
+    return false;
+  }
+
+  QFile f(localPath);
+  if (!f.open(QIODevice::ReadOnly)) {
+    packImportPreview_ = TeamPackImportPreview{};
+    packImportPreview_.hasPreview = true;
+    packImportPreview_.ok = false;
+    packImportPreview_.sourceName = fi.fileName();
+    packImportPreview_.errorCode = QStringLiteral("read_error");
+    packImportPreview_.errorMessage =
+        QStringLiteral("读取配置包失败：%1").arg(f.errorString());
+    emit stateChanged();
+    showToast(packImportPreview_.errorMessage);
+    return false;
+  }
+  const QString rawJson = QString::fromUtf8(f.readAll());
+  f.close();
+  return previewTeamPackJson(rawJson, fi.fileName());
+}
+
+bool StudioController::previewSampleTeamPack(const QString& kind) {
+  if (kind == QLatin1String("poisoned")) {
+    const QString poisoned = buildSamplePoisonedTeamPackJson(upstreams_, agents_);
+    return previewTeamPackJson(
+        poisoned, QStringLiteral("poisoned-with-api-key.lexweir-pack"));
+  }
+  const QString clean = buildSampleCleanTeamPackJson(upstreams_, agents_);
+  return previewTeamPackJson(
+      clean, QStringLiteral("team-backend-q1-baseline.lexweir-pack"));
+}
+
+void StudioController::clearTeamPackPreview() {
+  packImportPreview_ = TeamPackImportPreview{};
+  emit stateChanged();
+}
+
+bool StudioController::confirmTeamPackImport() {
+  if (!packImportPreview_.hasPreview || !packImportPreview_.ok) {
+    showToast(QStringLiteral("没有通过安全预检的配置包可导入"));
+    return false;
+  }
+  if (enterpriseMode()) {
+    showToast(QStringLiteral(
+        "🔒 Enterprise · Managed 模式下策略由企业统一托管，请切换至 Personal · Local 模式再导入团队包"));
+    return false;
+  }
+
+  listenHost_ = packImportPreview_.listenHost;
+  listenPort_ = packImportPreview_.listenPort;
+  listenWorkers_ = packImportPreview_.listenWorkers;
+  auditOnly_ = packImportPreview_.auditOnly;
+  noCrossTierFailover_ = packImportPreview_.noCrossTierFailover;
+  upstreams_ = packImportPreview_.upstreams;
+  agents_ = packImportPreview_.agents;
+  markDirty();
+
+  const QString importedName = packImportPreview_.sourceName;
+  packImportPreview_ = TeamPackImportPreview{};
+  sandboxTab_ = QStringLiteral("drill");
+  emit stateChanged();
+
+  showToast(QStringLiteral(
+                "✓ 已将 %1 导入为本地草稿（点击顶栏「校验并应用」生效），现引导进入 60 秒红蓝安全体检")
+                .arg(importedName));
+  return true;
 }
 
 }  // namespace lexweir::studio

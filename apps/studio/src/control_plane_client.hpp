@@ -51,6 +51,13 @@ class ControlPlaneClient {
 
   [[nodiscard]] virtual HostingActionOutcome restoreAgentHosting(
       const QString& agentId) = 0;
+
+  [[nodiscard]] virtual TrafficListOutcome queryTrafficList(
+      const TrafficListQueryFilter& filter = {}) = 0;
+
+  // Optional hook used only by in-memory MockControlPlaneClient to reflect
+  // synthetic self-test traces immediately in the production X-Ray drawer.
+  virtual void recordSyntheticTraceForMock(const RedactedTrafficItem& /*trace*/) {}
 };
 
 }  // namespace lexweir::studio
