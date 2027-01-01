@@ -18,6 +18,18 @@ set -euo pipefail
 # 10. Fails closed (exit 3, zero gh calls, including under --dry-run) across p0 and p2 when --body-file is
 #     written in English (< 8 Chinese characters in prose outside HTML comments, fenced code blocks, and inline
 #     code spans), even when it contains a valid `LESSONS.md: No Lesson Needed` conclusion line.
+# 11. Enforces dual-perspective review gate on --risk p2 and --risk p1-manual-qa (including under --dry-run):
+#     fails closed (exit 3, zero gh calls) when Auditor A (规格与契约审计) or Auditor B (红队安全与跨层审计)
+#     is missing, hidden inside HTML comments or fenced code blocks, or spoofed by prefix tokens (Auditor Alpha/Beta).
+# 12. Accepts Chinese-only dual-review headings (规格与契约审计 + 红队安全与跨层审计 / 红队安全与跨层断链审计)
+#     and injects both `<!-- lexweir-nightly-review: <sha> -->` and `<!-- lexweir-dual-review: <sha> -->` idempotently.
+# 13. Fails closed (exit 3, zero gh calls) when --body-file carries a stale or empty `lexweir-dual-review` SHA marker
+#     across all risks (p0/p1-defect/p1-manual-qa/p2), even with --allow-single-review or --dry-run.
+# 14. Permits single-perspective fast blocking/rework on --risk p0 and --risk p1-defect (without injecting
+#     `lexweir-dual-review`), while injecting both markers when dual-review sections are present.
+# 15. Supports `--allow-single-review` emergency compatibility override on p2/p1-manual-qa without forging
+#     `lexweir-dual-review`, and fails closed (exit 3) if a single-review draft pre-declares a matching
+#     `<!-- lexweir-dual-review: <same_sha> -->` marker.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POST_REVIEW_SRC="${SCRIPT_DIR}/post_review.sh"
@@ -35,11 +47,29 @@ BODY_BARE_LESSONS="${TMP_ROOT}/body-bare-lessons.md"
 BODY_FENCED_CONCLUSION="${TMP_ROOT}/body-fenced-conclusion.md"
 BODY_ENGLISH_ONLY="${TMP_ROOT}/body-english-only.md"
 BODY_CJK_ONLY_IN_CODE="${TMP_ROOT}/body-cjk-only-in-code.md"
+BODY_SINGLE_FAST="${TMP_ROOT}/body-single-fast.md"
+BODY_ONLY_AUDITOR_A="${TMP_ROOT}/body-only-auditor-a.md"
+BODY_ONLY_AUDITOR_B="${TMP_ROOT}/body-only-auditor-b.md"
+BODY_COMMENTED_DUAL="${TMP_ROOT}/body-commented-dual.md"
+BODY_FENCED_DUAL="${TMP_ROOT}/body-fenced-dual.md"
+BODY_WORD_BOUNDARY_TRAP="${TMP_ROOT}/body-word-boundary-trap.md"
+BODY_CN_DUAL_STD="${TMP_ROOT}/body-cn-dual-std.md"
+BODY_CN_DUAL_VARIANT="${TMP_ROOT}/body-cn-dual-variant.md"
+BODY_STALE_DUAL_MARKER="${TMP_ROOT}/body-stale-dual-marker.md"
+BODY_EMPTY_DUAL_MARKER="${TMP_ROOT}/body-empty-dual-marker.md"
+BODY_FORGED_DUAL_MARKER="${TMP_ROOT}/body-forged-dual-marker.md"
 mkdir -p "$STUB_BIN"
 
 cat >"$BODY_FILE" <<'EOF'
 ## 审核结论汇总
 全部架构守卫与合并树测试均已通过，未发现阻塞缺陷。
+
+### Auditor A（规格与契约审计）
+- 关联 Issue 验收条款、6 项 PR 证据（含 4a/4b 与 Smoke Recipe）及文档同步核验通过。
+
+### Auditor B（红队安全与跨层断链审计）
+- 跨层序列化、Arena 内存边界、FD/Socket 生命周期与测试闭环专项排查无缺陷。
+
 - **LESSONS.md 评估与结论**：`No Lesson Needed` — 常规测试固件校验，无跨平台或生命周期隐性陷阱。
 EOF
 
@@ -48,7 +78,134 @@ cat >"$BODY_WITH_MARKER" <<'EOF'
 
 ## 审核结论汇总
 当前提交已完成标记与全量回归核对。
+
+### Auditor A（规格与契约审计）
+- 规格不变量与运行时文档同步检查通过。
+
+### Auditor B（红队安全与跨层审计）
+- 5 类红队安全与跨层断链故障模式核验通过。
+
 - **LESSONS.md 评估与结论**：`Already Added in This PR` — 本 PR 差异中已完整沉淀对应的经验教训条目。
+EOF
+
+cat >"$BODY_SINGLE_FAST" <<'EOF'
+## 审核结论汇总
+预检阶段发现合并冲突或止损线命中，直接快速阻断并交由对应流程处理。
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 常规单视角预检快速阻断。
+EOF
+
+cat >"$BODY_ONLY_AUDITOR_A" <<'EOF'
+## 审核结论汇总
+已完成规格检查，未附带另一独立视角的审查段落。
+
+### Auditor A（规格与契约审计）
+- 关联 Issue 与 6 项 PR 证据均已核对通过。
+
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 单视角规格审查样本。
+EOF
+
+cat >"$BODY_ONLY_AUDITOR_B" <<'EOF'
+## 审核结论汇总
+已完成红队安全检查，未附带另一独立视角的审查段落。
+
+### Auditor B（红队安全与跨层审计）
+- 跨层序列化、内存边界与安全围栏核验通过。
+
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 单视角安全排查样本。
+EOF
+
+cat >"$BODY_COMMENTED_DUAL" <<'EOF'
+<!--
+### Auditor A（规格与契约审计）
+### Auditor B（红队安全与跨层审计）
+-->
+## 审核结论汇总
+全部架构守卫与合并树测试均已通过，但双视角段落仅隐藏在 HTML 注释中。
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 注释绕过负向用例。
+EOF
+
+cat >"$BODY_FENCED_DUAL" <<'EOF'
+## 审核结论汇总
+全部架构守卫与合并树测试均已通过，以下双视角标识仅出现在围栏代码块中：
+```markdown
+### Auditor A（规格与契约审计）
+```
+~~~text
+### Auditor B（红队安全与跨层审计）
+~~~
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 围栏代码块绕过负向用例。
+EOF
+
+cat >"$BODY_WORD_BOUNDARY_TRAP" <<'EOF'
+## 审核结论汇总
+全部架构守卫与合并树测试均已通过，仅存在混淆前缀标识符。
+- Auditor Alpha 完成了一般性阅读。
+- Auditor Beta 完成了一般性阅读。
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 词边界误匹配负向用例。
+EOF
+
+cat >"$BODY_CN_DUAL_STD" <<'EOF'
+## 审核结论汇总
+全量门禁与双盲独立中文审计均已通过。
+
+### 规格与契约审计
+- 核对关联 Issue 不变量、4a/4b 边界与 Smoke Recipe 完整一致。
+
+### 红队安全与跨层审计
+- 跨层字段投影、Arena 零堆预算、FD 生命周期与真实闭环测试排查无异常。
+
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 中文双视角标准标题测试固件。
+EOF
+
+cat >"$BODY_CN_DUAL_VARIANT" <<'EOF'
+## 审核结论汇总
+全量门禁与双盲独立中文审计均已通过。
+
+### 规格与契约审计
+- 关联 Issue 与运行时文档契约已同步更新。
+
+### 红队安全与跨层断链审计
+- 5 类红队故障模式专项核查未发现回退。
+
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 中文双视角断链标题变体测试固件。
+EOF
+
+cat >"$BODY_STALE_DUAL_MARKER" <<'EOF'
+<!-- lexweir-dual-review: olddead0001 -->
+
+## 审核结论汇总
+携带旧提交双签标记的历史评审草稿。
+
+### Auditor A（规格与契约审计）
+- 历史提交规格检查通过。
+
+### Auditor B（红队安全与跨层审计）
+- 历史提交红队安全检查通过。
+
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 旧双签标记防陈旧负向用例。
+EOF
+
+cat >"$BODY_EMPTY_DUAL_MARKER" <<'EOF'
+<!-- lexweir-dual-review:   -->
+
+## 审核结论汇总
+携带空白双签标记的异常草稿。
+
+### Auditor A（规格与契约审计）
+- 规格检查通过。
+
+### Auditor B（红队安全与跨层审计）
+- 红队安全检查通过。
+
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 空白双签标记负向用例。
+EOF
+
+cat >"$BODY_FORGED_DUAL_MARKER" <<'EOF'
+<!-- lexweir-dual-review: forgedsha01 -->
+
+## 审核结论汇总
+未执行双视角独立审计却预先伪造了同 SHA 的双签注释标记。
+- **LESSONS.md 评估与结论**：`No Lesson Needed` — 伪造双签标记负向用例。
 EOF
 
 cat >"$BODY_STALE_MARKER" <<'EOF'
@@ -250,24 +407,35 @@ assert_has_call "Case 4 (p1-defect)" "pr edit 202 --remove-label blocked:p0"
 assert_has_call "Case 4 (p1-defect)" "pr edit 202 --remove-label ready-for-manual-qa"
 assert_has_call "Case 4 (p1-defect)" "pr edit 202 --remove-label auto-reviewed:low-risk"
 
-# Case 5: clean PR + --risk p1-manual-qa adds ready-for-manual-qa, removes other 4 labels
+# Case 5: clean PR + --risk p1-manual-qa adds ready-for-manual-qa, removes other 4 labels, and injects both SHA markers
 : >"$LOG_FILE"
-PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+CAP_P1_QA="${TMP_ROOT}/captured-p1-qa.md"
+PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_CAPTURED_BODY="$CAP_P1_QA" \
   bash "$POST_REVIEW_SRC" --pr 202 --sha abcdef05 --risk p1-manual-qa --body-file "$BODY_FILE" >/dev/null
+if [[ "$(grep -Fc "<!-- lexweir-nightly-review: abcdef05 -->" "$CAP_P1_QA")" -ne 1 ]]; then
+  echo "[FAIL] Case 5 missing injected lexweir-nightly-review marker in posted body." >&2
+  exit 1
+fi
+if [[ "$(grep -Fc "<!-- lexweir-dual-review: abcdef05 -->" "$CAP_P1_QA")" -ne 1 ]]; then
+  echo "[FAIL] Case 5 missing injected lexweir-dual-review marker in posted body." >&2
+  exit 1
+fi
 assert_has_call "Case 5 (p1-manual-qa)" "pr edit 202 --add-label ready-for-manual-qa"
 assert_has_call "Case 5 (p1-manual-qa)" "pr edit 202 --remove-label needs-human-review"
 assert_has_call "Case 5 (p1-manual-qa)" "pr edit 202 --remove-label blocked:p0"
 assert_has_call "Case 5 (p1-manual-qa)" "pr edit 202 --remove-label changes-requested"
 assert_has_call "Case 5 (p1-manual-qa)" "pr edit 202 --remove-label auto-reviewed:low-risk"
 
-# Case 6: clean PR + --risk p2 succeeds, swaps labels, and avoids duplicating existing SHA marker
+# Case 6: clean PR + --risk p2 succeeds, swaps labels, injects missing dual-review marker without duplicating existing
+# nightly-review marker, and stays strictly idempotent (count == 1 for both) when re-passed an already dual-tagged body.
 : >"$LOG_FILE"
 CAP_P2="${TMP_ROOT}/captured-p2.md"
 PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_CAPTURED_BODY="$CAP_P2" \
   bash "$POST_REVIEW_SRC" --pr 202 --sha deadbeef1234 --risk p2 --body-file "$BODY_WITH_MARKER" >/dev/null
 MARKER_COUNT="$(grep -Fc "<!-- lexweir-nightly-review: deadbeef1234 -->" "$CAP_P2")"
-if [[ "$MARKER_COUNT" -ne 1 ]]; then
-  echo "[FAIL] Case 6 expected exactly 1 SHA marker, got ${MARKER_COUNT}" >&2
+DUAL_COUNT="$(grep -Fc "<!-- lexweir-dual-review: deadbeef1234 -->" "$CAP_P2")"
+if [[ "$MARKER_COUNT" -ne 1 || "$DUAL_COUNT" -ne 1 ]]; then
+  echo "[FAIL] Case 6 expected nightly=1 and dual=1 SHA markers, got nightly=${MARKER_COUNT} dual=${DUAL_COUNT}" >&2
   exit 1
 fi
 assert_has_call "Case 6 (p2)" "pr edit 202 --add-label auto-reviewed:low-risk"
@@ -275,6 +443,17 @@ assert_has_call "Case 6 (p2)" "pr edit 202 --remove-label needs-human-review"
 assert_has_call "Case 6 (p2)" "pr edit 202 --remove-label blocked:p0"
 assert_has_call "Case 6 (p2)" "pr edit 202 --remove-label changes-requested"
 assert_has_call "Case 6 (p2)" "pr edit 202 --remove-label ready-for-manual-qa"
+
+: >"$LOG_FILE"
+CAP_P2_IDEM="${TMP_ROOT}/captured-p2-idempotent.md"
+PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_CAPTURED_BODY="$CAP_P2_IDEM" \
+  bash "$POST_REVIEW_SRC" --pr 202 --sha deadbeef1234 --risk p2 --body-file "$CAP_P2" >/dev/null
+MARKER_COUNT_2="$(grep -Fc "<!-- lexweir-nightly-review: deadbeef1234 -->" "$CAP_P2_IDEM")"
+DUAL_COUNT_2="$(grep -Fc "<!-- lexweir-dual-review: deadbeef1234 -->" "$CAP_P2_IDEM")"
+if [[ "$MARKER_COUNT_2" -ne 1 || "$DUAL_COUNT_2" -ne 1 ]]; then
+  echo "[FAIL] Case 6b idempotency expected nightly=1 and dual=1 SHA markers, got nightly=${MARKER_COUNT_2} dual=${DUAL_COUNT_2}" >&2
+  exit 1
+fi
 
 # Case 7: legacy --risk p1 alias keeps needs-human-review and cleans up other state labels
 : >"$LOG_FILE"
@@ -408,4 +587,195 @@ for non_cjk_body in "$BODY_ENGLISH_ONLY" "$BODY_CJK_ONLY_IN_CODE"; do
   done
 done
 
-echo "[PASS] post_review_test.sh verified 4-state triage labels (p0/p1-defect/p1-manual-qa/p2 + legacy p1), mandatory Chinese prose guard, mandatory LESSONS.md assessment/conclusion guard (p0/p2/--dry-run), stderr-isolated gh JSON parsing & API-error diagnostics, fail-closed stop-line-hit, API/JSON & stale-SHA-marker guards across states, and SHA marker idempotency."
+# Case 11: Dual-perspective review gate MUST fail closed (exit 3, zero gh calls, including under --dry-run)
+# on --risk p2 AND --risk p1-manual-qa whenever Auditor A or Auditor B is absent, hidden inside HTML comments or
+# fenced code blocks, or spoofed by word-boundary prefix tokens (Auditor Alpha / Auditor Beta).
+for missing_dual_body in \
+  "$BODY_SINGLE_FAST" \
+  "$BODY_ONLY_AUDITOR_A" \
+  "$BODY_ONLY_AUDITOR_B" \
+  "$BODY_COMMENTED_DUAL" \
+  "$BODY_FENCED_DUAL" \
+  "$BODY_WORD_BOUNDARY_TRAP"
+do
+  for gated_risk in p2 p1-manual-qa; do
+    for dry_flag in "" "--dry-run"; do
+      : >"$LOG_FILE"
+      set +e
+      if [[ -n "$dry_flag" ]]; then
+        ERR_DUAL="$(
+          PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+            bash "$POST_REVIEW_SRC" --pr 202 --sha dualgate0001 --risk "$gated_risk" --body-file "$missing_dual_body" "$dry_flag" 2>&1
+        )"
+      else
+        ERR_DUAL="$(
+          PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+            bash "$POST_REVIEW_SRC" --pr 202 --sha dualgate0001 --risk "$gated_risk" --body-file "$missing_dual_body" 2>&1
+        )"
+      fi
+      RC_DUAL=$?
+      set -e
+      if [[ "$RC_DUAL" -ne 3 ]]; then
+        echo "[FAIL] Case 11 (${missing_dual_body##*/}, ${gated_risk} ${dry_flag}) expected exit 3 on missing dual-review perspective, got rc=${RC_DUAL} out=${ERR_DUAL}" >&2
+        exit 1
+      fi
+      if ! grep -Fq "ERROR:" <<<"$ERR_DUAL" || ! grep -Fq "dual-perspective review gate failed" <<<"$ERR_DUAL"; then
+        echo "[FAIL] Case 11 (${missing_dual_body##*/}, ${gated_risk} ${dry_flag}) expected dual-perspective diagnostic, got: ${ERR_DUAL}" >&2
+        exit 1
+      fi
+      if [[ "$missing_dual_body" == "$BODY_ONLY_AUDITOR_A" ]] && ! grep -Fq "Auditor B" <<<"$ERR_DUAL"; then
+        echo "[FAIL] Case 11 (${missing_dual_body##*/}, ${gated_risk}) expected missing Auditor B in diagnostic, got: ${ERR_DUAL}" >&2
+        exit 1
+      fi
+      if [[ "$missing_dual_body" == "$BODY_ONLY_AUDITOR_B" ]] && ! grep -Fq "Auditor A" <<<"$ERR_DUAL"; then
+        echo "[FAIL] Case 11 (${missing_dual_body##*/}, ${gated_risk}) expected missing Auditor A in diagnostic, got: ${ERR_DUAL}" >&2
+        exit 1
+      fi
+      if [[ -s "$LOG_FILE" ]]; then
+        echo "[FAIL] Case 11 (${missing_dual_body##*/}, ${gated_risk} ${dry_flag}) invoked gh despite missing dual-review perspective! Calls:" >&2
+        cat "$LOG_FILE" >&2
+        exit 1
+      fi
+    done
+  done
+done
+
+# Case 12: Chinese-only dual-review headings (规格与契约审计 + 红队安全与跨层审计 / 红队安全与跨层断链审计)
+# pass on p2 and p1-manual-qa and inject both SHA markers cleanly (and remain idempotent on re-post).
+for cn_body in "$BODY_CN_DUAL_STD" "$BODY_CN_DUAL_VARIANT"; do
+  for gated_risk in p2 p1-manual-qa; do
+    : >"$LOG_FILE"
+    CAP_CN="${TMP_ROOT}/captured-${cn_body##*/}-${gated_risk}.md"
+    PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_CAPTURED_BODY="$CAP_CN" \
+      bash "$POST_REVIEW_SRC" --pr 202 --sha cnsha0012 --risk "$gated_risk" --body-file "$cn_body" >/dev/null
+    if [[ "$(grep -Fc "<!-- lexweir-nightly-review: cnsha0012 -->" "$CAP_CN")" -ne 1 ]]; then
+      echo "[FAIL] Case 12 (${cn_body##*/}, ${gated_risk}) expected nightly marker count=1" >&2
+      exit 1
+    fi
+    if [[ "$(grep -Fc "<!-- lexweir-dual-review: cnsha0012 -->" "$CAP_CN")" -ne 1 ]]; then
+      echo "[FAIL] Case 12 (${cn_body##*/}, ${gated_risk}) expected dual marker count=1" >&2
+      exit 1
+    fi
+  done
+done
+
+# Case 13: Stale or empty `<!-- lexweir-dual-review: ... -->` marker MUST fail closed (exit 3, zero gh calls)
+# across ALL risks (p0, p1-defect, p1-manual-qa, p2), including with --allow-single-review and --dry-run.
+for stale_dual_body in "$BODY_STALE_DUAL_MARKER" "$BODY_EMPTY_DUAL_MARKER"; do
+  for risk_case in p0 p1-defect p1-manual-qa p2; do
+    for extra_flag in "" "--dry-run" "--allow-single-review"; do
+      : >"$LOG_FILE"
+      set +e
+      if [[ -n "$extra_flag" ]]; then
+        ERR_STALE_DUAL="$(
+          PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+            bash "$POST_REVIEW_SRC" --pr 202 --sha freshdual999 --risk "$risk_case" --body-file "$stale_dual_body" "$extra_flag" 2>&1
+        )"
+      else
+        ERR_STALE_DUAL="$(
+          PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+            bash "$POST_REVIEW_SRC" --pr 202 --sha freshdual999 --risk "$risk_case" --body-file "$stale_dual_body" 2>&1
+        )"
+      fi
+      RC_STALE_DUAL=$?
+      set -e
+      if [[ "$RC_STALE_DUAL" -ne 3 ]]; then
+        echo "[FAIL] Case 13 (${stale_dual_body##*/}, ${risk_case} ${extra_flag}) expected exit 3 on stale/empty dual-review marker, got rc=${RC_STALE_DUAL} out=${ERR_STALE_DUAL}" >&2
+        exit 1
+      fi
+      if ! grep -Fq "lexweir-dual-review" <<<"$ERR_STALE_DUAL" || ! grep -Fq "freshdual999" <<<"$ERR_STALE_DUAL"; then
+        echo "[FAIL] Case 13 (${stale_dual_body##*/}, ${risk_case} ${extra_flag}) diagnostic missing dual-review/expected SHA: ${ERR_STALE_DUAL}" >&2
+        exit 1
+      fi
+      if [[ "$stale_dual_body" == "$BODY_STALE_DUAL_MARKER" ]] && ! grep -Fq "olddead0001" <<<"$ERR_STALE_DUAL"; then
+        echo "[FAIL] Case 13 (${risk_case} ${extra_flag}) diagnostic missing stale SHA olddead0001: ${ERR_STALE_DUAL}" >&2
+        exit 1
+      fi
+      if [[ -s "$LOG_FILE" ]]; then
+        echo "[FAIL] Case 13 (${stale_dual_body##*/}, ${risk_case} ${extra_flag}) invoked gh despite stale dual-review marker! Calls:" >&2
+        cat "$LOG_FILE" >&2
+        exit 1
+      fi
+    done
+  done
+done
+
+# Case 14: Single-perspective fast blocking/rework on --risk p0 and --risk p1-defect passes cleanly without
+# injecting `lexweir-dual-review`, whereas dual-perspective p0/p1-defect bodies inject both markers.
+for fast_risk in p0 p1-defect; do
+  : >"$LOG_FILE"
+  CAP_SINGLE="${TMP_ROOT}/captured-single-${fast_risk}.md"
+  PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_CAPTURED_BODY="$CAP_SINGLE" \
+    bash "$POST_REVIEW_SRC" --pr 202 --sha fastsha0014 --risk "$fast_risk" --body-file "$BODY_SINGLE_FAST" >/dev/null
+  if [[ "$(grep -Fc "<!-- lexweir-nightly-review: fastsha0014 -->" "$CAP_SINGLE")" -ne 1 ]]; then
+    echo "[FAIL] Case 14 (${fast_risk} single) expected nightly marker count=1" >&2
+    exit 1
+  fi
+  if grep -Fq "lexweir-dual-review" "$CAP_SINGLE"; then
+    echo "[FAIL] Case 14 (${fast_risk} single) must NOT inject lexweir-dual-review on single-perspective body" >&2
+    exit 1
+  fi
+
+  : >"$LOG_FILE"
+  CAP_DUAL_FAST="${TMP_ROOT}/captured-dual-${fast_risk}.md"
+  PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_CAPTURED_BODY="$CAP_DUAL_FAST" \
+    bash "$POST_REVIEW_SRC" --pr 202 --sha dualfast0014 --risk "$fast_risk" --body-file "$BODY_FILE" >/dev/null
+  if [[ "$(grep -Fc "<!-- lexweir-nightly-review: dualfast0014 -->" "$CAP_DUAL_FAST")" -ne 1 || "$(grep -Fc "<!-- lexweir-dual-review: dualfast0014 -->" "$CAP_DUAL_FAST")" -ne 1 ]]; then
+    echo "[FAIL] Case 14 (${fast_risk} dual) expected both nightly and dual SHA markers" >&2
+    exit 1
+  fi
+done
+
+# Case 15: Emergency compatibility switch `--allow-single-review` permits single-perspective p2 / p1-manual-qa
+# while NEVER forging `<!-- lexweir-dual-review: <sha> -->`.
+for override_risk in p2 p1-manual-qa; do
+  : >"$LOG_FILE"
+  CAP_OVR="${TMP_ROOT}/captured-override-${override_risk}.md"
+  PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" STUB_CAPTURED_BODY="$CAP_OVR" \
+    bash "$POST_REVIEW_SRC" --pr 202 --sha ovrsha0015 --risk "$override_risk" --body-file "$BODY_SINGLE_FAST" --allow-single-review >/dev/null
+  if [[ "$(grep -Fc "<!-- lexweir-nightly-review: ovrsha0015 -->" "$CAP_OVR")" -ne 1 ]]; then
+    echo "[FAIL] Case 15 (${override_risk} --allow-single-review) expected nightly marker count=1" >&2
+    exit 1
+  fi
+  if grep -Fq "lexweir-dual-review" "$CAP_OVR"; then
+    echo "[FAIL] Case 15 (${override_risk} --allow-single-review) must NOT forge lexweir-dual-review marker" >&2
+    exit 1
+  fi
+done
+
+# Case 16: Forging a matching `<!-- lexweir-dual-review: <same_sha> -->` marker inside a single-perspective draft
+# MUST fail closed (exit 3, zero gh calls) across p0, p1-defect, and p2 --allow-single-review.
+for forged_case in "p0:" "p1-defect:" "p2:--allow-single-review"; do
+  f_risk="${forged_case%%:*}"
+  f_flag="${forged_case#*:}"
+  : >"$LOG_FILE"
+  set +e
+  if [[ -n "$f_flag" ]]; then
+    ERR_FORGED="$(
+      PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+        bash "$POST_REVIEW_SRC" --pr 202 --sha forgedsha01 --risk "$f_risk" --body-file "$BODY_FORGED_DUAL_MARKER" "$f_flag" 2>&1
+    )"
+  else
+    ERR_FORGED="$(
+      PATH="${STUB_BIN}:${PATH}" STUB_GH_LOG="$LOG_FILE" \
+        bash "$POST_REVIEW_SRC" --pr 202 --sha forgedsha01 --risk "$f_risk" --body-file "$BODY_FORGED_DUAL_MARKER" 2>&1
+    )"
+  fi
+  RC_FORGED=$?
+  set -e
+  if [[ "$RC_FORGED" -ne 3 ]]; then
+    echo "[FAIL] Case 16 (${f_risk} ${f_flag}) expected exit 3 on forged dual-review marker, got rc=${RC_FORGED} out=${ERR_FORGED}" >&2
+    exit 1
+  fi
+  if ! grep -Fq "lexweir-dual-review" <<<"$ERR_FORGED"; then
+    echo "[FAIL] Case 16 (${f_risk} ${f_flag}) expected lexweir-dual-review diagnostic, got: ${ERR_FORGED}" >&2
+    exit 1
+  fi
+  if [[ -s "$LOG_FILE" ]]; then
+    echo "[FAIL] Case 16 (${f_risk} ${f_flag}) invoked gh despite forged dual-review marker! Calls:" >&2
+    cat "$LOG_FILE" >&2
+    exit 1
+  fi
+done
+
+echo "[PASS] post_review_test.sh verified 4-state triage labels (p0/p1-defect/p1-manual-qa/p2 + legacy p1), dual-perspective review gate (Auditor A + Auditor B, Chinese/English headings, comment/fence/boundary defenses, --allow-single-review, stale/forged lexweir-dual-review blocking, dual marker idempotency), mandatory Chinese prose & LESSONS.md guards, stderr-isolated gh JSON parsing, and fail-closed stop-line-hit/API/stale-SHA protections."
