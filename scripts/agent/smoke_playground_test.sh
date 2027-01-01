@@ -23,6 +23,10 @@ set -euo pipefail
 #    - Stub `lexweir-studio` exits `2` -> `smoke_playground.sh` fails closed with exit `2`
 #      and still terminates all background processes cleanly.
 # 6. `--keep-sandbox` preservation + `--skip-studio-launch` + invalid CLI fail-closed (`exit 2`).
+# 7. Zero `socket.getfqdn()` guard (Case 6):
+#    - Injects a `sitecustomize.py` trap via `PYTHONPATH` that fails immediately if any
+#      loopback HTTP server invokes `socket.getfqdn()` (preventing macOS CI mDNS stalls),
+#      and asserts the trap actually loaded in `>= 2` subprocesses (preventing false-green).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SMOKE_SRC="${SCRIPT_DIR}/smoke_playground.sh"
@@ -46,6 +50,10 @@ if ! grep -Fq 'trap cleanup EXIT' "$SMOKE_SRC"; then
   echo "[FAIL] smoke_playground.sh must install EXIT cleanup trap!" >&2
   exit 1
 fi
+if grep -Eq '=[[:space:]]*(Threading)?HTTPServer\(' "$SMOKE_SRC"; then
+  echo "[FAIL] smoke_playground.sh must subclass ThreadingHTTPServer and override server_bind() to skip socket.getfqdn()!" >&2
+  exit 1
+fi
 
 RAW_TMP="$(mktemp -d /tmp/lw-smoke-test.XXXXXX)"
 TMP_ROOT="$(cd "$RAW_TMP" && pwd -P)"
@@ -67,6 +75,8 @@ mkdir -p "$STUB_BIN"
 # ---------------------------------------------------------------------------
 cat >"${STUB_BIN}/lexweird" <<'PY'
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import http.client
 import json
 import os
@@ -369,6 +379,18 @@ class StubUdsHandler(socketserver.StreamRequestHandler):
         self.wfile.flush()
 
 
+class LoopbackThreadingHTTPServer(ThreadingHTTPServer):
+    """Skip HTTPServer.server_bind()'s socket.getfqdn() mDNS reverse lookup."""
+
+    daemon_threads = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host or "127.0.0.1"
+        self.server_port = port
+
+
 class ThreadingUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
@@ -376,8 +398,7 @@ class ThreadingUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSe
 if os.path.exists(sock_path):
     os.unlink(sock_path)
 
-gw_srv = ThreadingHTTPServer(("127.0.0.1", gw_port), StubGatewayHandler)
-gw_srv.daemon_threads = True
+gw_srv = LoopbackThreadingHTTPServer(("127.0.0.1", gw_port), StubGatewayHandler)
 uds_srv = ThreadingUnixServer(sock_path, StubUdsHandler)
 os.chmod(sock_path, 0o600)
 
@@ -411,6 +432,8 @@ chmod +x "${STUB_BIN}/lexweird"
 # ---------------------------------------------------------------------------
 cat >"${STUB_BIN}/lexweir" <<'PY'
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import hashlib
 import hmac
 import json
@@ -471,6 +494,8 @@ chmod +x "${STUB_BIN}/lexweir"
 # ---------------------------------------------------------------------------
 cat >"${STUB_BIN}/lexweir-studio" <<'PY'
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import json
 import os
 import socket
@@ -644,4 +669,50 @@ if [[ "$RC_UNK" -ne 2 || "$RC_SKIP_NO_HEADLESS" -ne 2 || "$RC_MISSING_BIN" -eq 0
   exit 1
 fi
 echo "[PASS] Case 5: --keep-sandbox, --skip-studio-launch, and fail-closed CLI guards passed"
+
+# ---------------------------------------------------------------------------
+# 7. Case 6: Enforce zero `socket.getfqdn()` calls in loopback Python servers
+# ---------------------------------------------------------------------------
+NO_FQDN_DIR="${TMP_ROOT}/no_getfqdn_site"
+mkdir -p "$NO_FQDN_DIR"
+FQDN_MARKER="${TMP_ROOT}/getfqdn_guard_pids.txt"
+cat >"${NO_FQDN_DIR}/sitecustomize.py" <<'PY'
+import os
+import socket
+
+_marker = os.environ.get("SMOKE_TEST_GETFQDN_GUARD_MARKER", "")
+if _marker:
+    with open(_marker, "a", encoding="utf-8") as _fh:
+        _fh.write(f"{os.getpid()}\n")
+
+
+def _banned_getfqdn(*args, **kwargs):
+    raise AssertionError(
+        "FORBIDDEN: socket.getfqdn() must not be called in loopback smoke servers "
+        "(stalls on macOS CI mDNS reverse lookups)"
+    )
+
+
+socket.getfqdn = _banned_getfqdn
+PY
+
+OUT6="$(
+  PYTHONPATH="${NO_FQDN_DIR}${PYTHONPATH:+:$PYTHONPATH}" \
+  SMOKE_TEST_GETFQDN_GUARD_MARKER="$FQDN_MARKER" \
+  bash "$SMOKE_SRC" \
+    --headless-check \
+    --lexweird-bin "${STUB_BIN}/lexweird" \
+    --lexweir-bin "${STUB_BIN}/lexweir" \
+    --studio-bin "${STUB_BIN}/lexweir-studio"
+)"
+if ! printf '%s\n' "$OUT6" | grep -Fq "SMOKE_PLAYGROUND_OK=1"; then
+  echo "[FAIL] Case 6: --headless-check under banned socket.getfqdn() failed: $OUT6" >&2
+  exit 1
+fi
+GUARDED_PIDS="$(sort -u "$FQDN_MARKER" 2>/dev/null | wc -l | tr -d '[:space:]')"
+if [[ -z "$GUARDED_PIDS" || "$GUARDED_PIDS" -lt 2 ]]; then
+  echo "[FAIL] Case 6: sitecustomize getfqdn trap loaded in only ${GUARDED_PIDS:-0} subprocess(es) (expected >= 2; refusing false-green)" >&2
+  exit 1
+fi
+echo "[PASS] Case 6: zero socket.getfqdn() calls verified across loopback servers (${GUARDED_PIDS} guarded python subprocesses)"
 echo "ALL smoke_playground_test.sh CHECKS PASSED"

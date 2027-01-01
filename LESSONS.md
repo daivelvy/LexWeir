@@ -158,6 +158,14 @@ Each entry records what had to be fixed during implementation, cross-platform ve
   - Assert both `EXPECT_EQ(session_arena.spillover_count(), 0u)` and `ASSERT_TRUE(raw_span_contains(session_arena.raw_inline_view(), secret))` on normal single- and multi-secret sessions in `tests/pipeline/secret_vault_test.cpp`.
 - `Seen 1×` (2026-12-31)
 
+### Override `HTTPServer.server_bind()` to skip `socket.getfqdn()` in Python loopback test servers so macOS CI runners never stall on mDNS reverse lookups
+
+- **Why & Evidence**: In PR #87 (`scripts/agent/smoke_playground.sh` and `scripts/agent/smoke_playground_test.sh`), directly instantiating `http.server.ThreadingHTTPServer(("127.0.0.1", ...), ...)` passed quickly on local macOS workstations (false green), but on GitHub Actions `macos-latest` virtualized runners `HTTPServer.server_bind()` unconditionally called `socket.getfqdn("127.0.0.1")`, stalling 5–30 seconds per server bind on `.local` mDNS reverse/forward lookups. Because stub `lexweird` constructed `ThreadingHTTPServer` before creating `ctl.sock`, `smoke_playground_test.sh` Case 1 timed out after 21 seconds waiting for readiness. Additionally, using Python 3.10+ PEP 604 `dict | None` annotations without `from __future__ import annotations` breaks on macOS stock `/usr/bin/python3` (3.9.6).
+- **How to Test**:
+  - Subclass `ThreadingHTTPServer` (`LoopbackThreadingHTTPServer`) in every Python loopback test server and override `server_bind(self)` to call only `socketserver.TCPServer.server_bind(self)` and set `self.server_name = host or "127.0.0.1"` and `self.server_port = port`, plus include `from __future__ import annotations` and Python 3.9-compatible type annotations.
+  - Inject a `PYTHONPATH` `sitecustomize.py` trap in `scripts/agent/smoke_playground_test.sh` (Case 6) that replaces `socket.getfqdn` with an immediate `AssertionError` while recording loaded subprocess PIDs (`>= 2`) to prevent false-green skipping, and run the suite against Python 3.9 when available.
+- `Seen 1×` (2027-01-01)
+
 ## Moved to `docs/code-standards.md`
 
 *(Lessons promoted after reaching `Seen 3×` are archived here with promotion date and target guard test name.)*

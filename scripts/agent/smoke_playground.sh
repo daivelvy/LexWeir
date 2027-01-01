@@ -241,10 +241,13 @@ export SMOKE_CANARY_SECRET
 # 1. 启动 100% 绑定 127.0.0.1 的本地回环仿真上游（零公网连接、零三方依赖）
 # ---------------------------------------------------------------------------
 cat >"$MOCK_UPSTREAM_PY" <<'PY'
+from __future__ import annotations
+
 import json
 import os
 import re
 import signal
+import socketserver
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -377,8 +380,19 @@ class SmokeUpstreamHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "unknown_smoke_route"})
 
 
-server = ThreadingHTTPServer(("127.0.0.1", 0), SmokeUpstreamHandler)
-server.daemon_threads = True
+class LoopbackThreadingHTTPServer(ThreadingHTTPServer):
+    """Skip HTTPServer.server_bind()'s socket.getfqdn() mDNS reverse lookup."""
+
+    daemon_threads = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host or "127.0.0.1"
+        self.server_port = port
+
+
+server = LoopbackThreadingHTTPServer(("127.0.0.1", 0), SmokeUpstreamHandler)
 
 
 def _handle_term(signum, frame):
@@ -597,6 +611,8 @@ python3 - \
   "$POLICY_YAML" \
   "$LEXWEIRD_LOG" \
   "$LEXWEIR_BIN" <<'PY'
+from __future__ import annotations
+
 import hashlib
 import hmac
 import http.client
@@ -609,6 +625,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 (
     gw_port_s,
@@ -656,7 +673,13 @@ def uds_call(payload: dict) -> dict:
     return json.loads(text)
 
 
-def http_req(port: int, method: str, target: str, body: dict | None = None, headers: dict | None = None):
+def http_req(
+    port: int,
+    method: str,
+    target: str,
+    body: Optional[dict] = None,
+    headers: Optional[dict] = None,
+):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
     hdrs = {"Host": f"127.0.0.1:{port}", "Connection": "close"}
     if headers:
