@@ -6,17 +6,19 @@ set -euo pipefail
 # 2. Multi-PR loop must isolate FD stdin so child scripts reading stdin cannot swallow subsequent PR rows.
 # 3. Draft PRs and already-reviewed headRefOid SHAs are skipped by default, and --force re-runs reviewed SHAs.
 # 4. stop_lines.json SSOT & workflow fallback parity:
-#    - Root CMakeLists.txt, vcpkg.json, AGENTS.md, .agents/skills/*, scripts/agent/* trigger Stop-Line.
-#    - Normal test additions in tests/<layer>/CMakeLists.txt (add_executable, target_link_libraries, add_test) do NOT trigger Stop-Line.
+#    - Root CMakeLists.txt, non-exempt sub-CMakeLists.txt, vcpkg.json, AGENTS.md, .agents/skills/*, scripts/agent/* trigger Stop-Line.
+#    - Normal additions in tests/<layer>/CMakeLists.txt & apps/studio/CMakeLists.txt (.qml/.cpp/add_test) do NOT trigger Stop-Line.
 #    - Compiler/linker/sanitizer/optimization/warning flags, compile definitions, and external dependency resolution
-#      in tests/<layer>/CMakeLists.txt DO trigger Stop-Line (patch_rules).
+#      in tests/<layer>/CMakeLists.txt & apps/studio/CMakeLists.txt DO trigger Stop-Line (patch_rules),
+#      plus commercial/GPL Qt & direct DB modules (Charts/DataVisualization/Quick3D/WebEngine/WebView/Sql/rocksdb/mongocxx/bsoncxx) in apps/studio/CMakeLists.txt.
 #    - Python `re` and Node.js `RegExp` parity and exact sync with `.github/workflows/pr-stop-lines.yml` fallbackConfig.
 # 5. --min-tests floor fails closed (CTEST_RC=97) when ctest discovers fewer than MIN_TESTS suites.
-# 6. Merge-conflict probe against origin/main fails closed (merge_conflict=true, rc=96) without running stale guards.
+# 6. Merge-conflict probe against origin/main fails closed (merge_conflict=true, rc=96) with exact conflict_files[] without running stale guards.
 # 7. Clean merge with diverged origin/main runs guards on the merged tree (seeing both PR and main changes) and passes.
 # 8. Strict SHA verification fails closed (sha_mismatch=true, rc=98) when FETCH_HEAD != headRefOid.
 # 9. --skip-pending-ci skips PRs with QUEUED/IN_PROGRESS statusCheckRollup while default mode prepares them with ci_status="pending".
 # 10. Per-PR `git worktree add --detach` failure fails closed (worktree_add_failed=true, rc=94) and continues processing remaining PRs.
+# 11. Single-shot idempotent CI auto-rerun on failed==0 + CANCELLED/TIMED_OUT (deduplicated run_ids, marker comment, anti-loop on repeat same-SHA cancel, --no-auto-rerun, FAILURE+CANCELLED refusal) + gh stderr isolation.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_SRC_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -41,7 +43,7 @@ git init "$WORK_REPO" >/dev/null 2>&1
   git config user.email "test@lexweir.local"
   git config user.name "LexWeir Test"
   git remote add origin "$BARE_ORIGIN"
-  mkdir -p scripts/agent tests/guards tests/net .agents/skills/lexweir-pr-reviewer
+  mkdir -p scripts/agent tests/guards tests/net apps/studio nested .agents/skills/lexweir-pr-reviewer
   cp "$REVIEW_PREP_SRC" scripts/agent/review_prep.sh
   cp "$STOP_LINES_SRC" scripts/agent/stop_lines.json
   chmod +x scripts/agent/review_prep.sh
@@ -49,11 +51,23 @@ git init "$WORK_REPO" >/dev/null 2>&1
   cat >tests/net/CMakeLists.txt <<'EOF'
 add_test(NAME lexweir.net.base COMMAND true)
 EOF
+  cat >apps/studio/CMakeLists.txt <<'EOF'
+set(STUDIO_QML_FILES
+  qml/Main.qml
+)
+add_library(lexweir_studio_core STATIC
+  src/studio_controller.cpp
+)
+add_test(NAME lexweir.studio.viewmodel COMMAND true)
+EOF
   cat >AGENTS.md <<'EOF'
 # Baseline
 EOF
   cat >shared_conflict.txt <<'EOF'
 line-1=base
+EOF
+  cat >nested/conflict_two.txt <<'EOF'
+nested-1=base
 EOF
 
   # Child guard script intentionally drains stdin to catch unisolated `while read` loops,
@@ -80,8 +94,9 @@ EOF
   # both clean merges (seeing main_diverged_marker.txt) and conflicts (shared_conflict.txt).
   git checkout -q -b main "$BASE_COMMIT"
   echo "line-1=from-main" >shared_conflict.txt
+  echo "nested-1=from-main" >nested/conflict_two.txt
   echo "main-marker" >main_diverged_marker.txt
-  git add shared_conflict.txt main_diverged_marker.txt
+  git add shared_conflict.txt nested/conflict_two.txt main_diverged_marker.txt
   git commit -m "main: advance base branch" >/dev/null 2>&1
   MAIN_COMMIT="$(git rev-parse HEAD)"
   git push origin "HEAD:refs/heads/main" >/dev/null 2>&1
@@ -218,6 +233,73 @@ EOF
   git push origin "${MAIN_COMMIT}:refs/pull/122/head" >/dev/null 2>&1
   echo "SHA_122=${MAIN_COMMIT}" >>"$SHA_MAP_FILE"
 
+  # PR #123: Routine QML/CPP/add_test additions in apps/studio/CMakeLists.txt (must NOT trigger Stop-Line)
+  git checkout -q -b pr-123 "$MAIN_COMMIT"
+  cat >>apps/studio/CMakeLists.txt <<'EOF'
+list(APPEND STUDIO_QML_FILES qml/NewPage.qml)
+target_sources(lexweir_studio_core PRIVATE src/new_vm.cpp)
+add_test(NAME lexweir.studio.extra COMMAND lexweir_studio_extra_test)
+EOF
+  git commit -am "feat(studio): register NewPage.qml, new_vm.cpp and extra test" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/123/head" >/dev/null 2>&1
+  record_sha 123
+
+  # PR #124: Quick3D in apps/studio/CMakeLists.txt (MUST trigger Stop-Line)
+  git checkout -q -b pr-124 "$MAIN_COMMIT"
+  echo 'target_link_libraries(lexweir_studio_ui PUBLIC Qt6::Quick3D)' >>apps/studio/CMakeLists.txt
+  git commit -am "bad(studio): add Qt6::Quick3D" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/124/head" >/dev/null 2>&1
+  record_sha 124
+
+  # PR #125: WebEngine in apps/studio/CMakeLists.txt (MUST trigger Stop-Line)
+  git checkout -q -b pr-125 "$MAIN_COMMIT"
+  echo 'target_link_libraries(lexweir_studio_ui PUBLIC Qt6::WebEngineQuick)' >>apps/studio/CMakeLists.txt
+  git commit -am "bad(studio): add Qt6::WebEngineQuick" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/125/head" >/dev/null 2>&1
+  record_sha 125
+
+  # PR #126: Charts in apps/studio/CMakeLists.txt (MUST trigger Stop-Line)
+  git checkout -q -b pr-126 "$MAIN_COMMIT"
+  echo 'target_link_libraries(lexweir_studio_ui PUBLIC Qt6::Charts)' >>apps/studio/CMakeLists.txt
+  git commit -am "bad(studio): add Qt6::Charts" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/126/head" >/dev/null 2>&1
+  record_sha 126
+
+  # PR #127: rocksdb direct link in apps/studio/CMakeLists.txt (MUST trigger Stop-Line)
+  git checkout -q -b pr-127 "$MAIN_COMMIT"
+  echo 'target_link_libraries(lexweir_studio_core PRIVATE rocksdb)' >>apps/studio/CMakeLists.txt
+  git commit -am "bad(studio): link rocksdb directly" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/127/head" >/dev/null 2>&1
+  record_sha 127
+
+  # PR #128: find_package in apps/studio/CMakeLists.txt (MUST trigger Stop-Line)
+  git checkout -q -b pr-128 "$MAIN_COMMIT"
+  echo 'find_package(OpenSSL REQUIRED)' >>apps/studio/CMakeLists.txt
+  git commit -am "bad(studio): add find_package" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/128/head" >/dev/null 2>&1
+  record_sha 128
+
+  # PR #129: target_compile_options / -Wno- in apps/studio/CMakeLists.txt (MUST trigger Stop-Line)
+  git checkout -q -b pr-129 "$MAIN_COMMIT"
+  echo 'target_compile_options(lexweir_studio_core PRIVATE -Wno-shadow)' >>apps/studio/CMakeLists.txt
+  git commit -am "bad(studio): weaken compiler flags with -Wno-" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/129/head" >/dev/null 2>&1
+  record_sha 129
+
+  # PR #130: Multi-file merge conflict against origin/main (shared_conflict.txt + nested/conflict_two.txt)
+  git checkout -q -b pr-130 "$BASE_COMMIT"
+  echo "line-1=from-pr-130" >shared_conflict.txt
+  echo "nested-1=from-pr-130" >nested/conflict_two.txt
+  git commit -am "conflict: two files against main" >/dev/null 2>&1
+  git push origin "HEAD:refs/pull/130/head" >/dev/null 2>&1
+  record_sha 130
+
+  # PR #131..#134: CI auto-rerun & anti-loop scenarios
+  for pr_n in 131 132 133 134; do
+    git push origin "${MAIN_COMMIT}:refs/pull/${pr_n}/head" >/dev/null 2>&1
+    echo "SHA_${pr_n}=${MAIN_COMMIT}" >>"$SHA_MAP_FILE"
+  done
+
   git checkout -q main
 )
 
@@ -247,9 +329,50 @@ exit 0
 EOF
 chmod +x "${STUB_BIN}/ctest"
 
+GH_ACTION_LOG="${TMP_ROOT}/gh-actions.log"
+GH_COMMENTS_DIR="${TMP_ROOT}/gh-comments"
+mkdir -p "$GH_COMMENTS_DIR"
+: >"$GH_ACTION_LOG"
+
 cat >"${STUB_BIN}/gh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+# Emit informational stderr noise on exit 0 to verify review_prep.sh isolates gh --json stderr cleanly.
+if [[ "\${STUB_GH_STDERR_NOISE:-1}" == "1" && ( "\${1:-}" == "pr" && ( "\${2:-}" == "list" || "\${2:-}" == "view" ) ) ]]; then
+  echo "hint: if you need to wait for this pull request, try gh pr checks --watch" >&2
+fi
+if [[ "\${1:-}" == "run" && "\${2:-}" == "rerun" ]]; then
+  echo "run rerun \$3 \$4" >>"${GH_ACTION_LOG}"
+  if [[ "\${STUB_GH_RERUN_FAIL:-0}" == "1" ]]; then
+    echo "HTTP 403: simulated rerun failure" >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [[ "\${1:-}" == "pr" && "\${2:-}" == "comment" ]]; then
+  PR_ID="\$3"
+  BODY_PATH=""
+  BODY_TEXT=""
+  shift 3
+  while [[ \$# -gt 0 ]]; do
+    if [[ "\$1" == "--body-file" ]]; then
+      BODY_PATH="\${2:-}"
+      shift 2
+    elif [[ "\$1" == "--body" ]]; then
+      BODY_TEXT="\${2:-}"
+      shift 2
+    else
+      shift
+    fi
+  done
+  echo "pr comment \${PR_ID}" >>"${GH_ACTION_LOG}"
+  if [[ -n "\$BODY_PATH" && -f "\$BODY_PATH" ]]; then
+    cp "\$BODY_PATH" "${GH_COMMENTS_DIR}/pr-\${PR_ID}-comment.md"
+  elif [[ -n "\$BODY_TEXT" ]]; then
+    printf '%s\n' "\$BODY_TEXT" >"${GH_COMMENTS_DIR}/pr-\${PR_ID}-comment.md"
+  fi
+  exit 0
+fi
 if [[ "\${1:-}" == "pr" && "\${2:-}" == "list" ]]; then
   if [[ "\${STUB_GH_LIST_MODE:-default}" == "wt-fail" ]]; then
     cat <<'JSON'
@@ -573,6 +696,131 @@ JSON
     "files": [
       {"path": "pr_118.txt"}
     ]
+  },
+  {
+    "number": 123,
+    "title": "feat(studio): add routine QML, C++ VM and QtTest in apps/studio/CMakeLists.txt",
+    "isDraft": false,
+    "headRefOid": "${SHA_123}",
+    "headRefName": "feat/pr-123-studio-routine",
+    "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [
+      {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "SUCCESS"}
+    ],
+    "comments": [],
+    "files": [
+      {"path": "apps/studio/CMakeLists.txt"}
+    ]
+  },
+  {
+    "number": 124,
+    "title": "bad(studio): add Quick3D in apps/studio/CMakeLists.txt",
+    "isDraft": false,
+    "headRefOid": "${SHA_124}",
+    "headRefName": "bad/pr-124-studio-quick3d",
+    "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
+    "comments": [],
+    "files": [
+      {"path": "apps/studio/CMakeLists.txt"}
+    ]
+  },
+  {
+    "number": 125,
+    "title": "bad(studio): add WebEngine in apps/studio/CMakeLists.txt",
+    "isDraft": false,
+    "headRefOid": "${SHA_125}",
+    "headRefName": "bad/pr-125-studio-webengine",
+    "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
+    "comments": [],
+    "files": [
+      {"path": "apps/studio/CMakeLists.txt"}
+    ]
+  },
+  {
+    "number": 126,
+    "title": "bad(studio): add Charts in apps/studio/CMakeLists.txt",
+    "isDraft": false,
+    "headRefOid": "${SHA_126}",
+    "headRefName": "bad/pr-126-studio-charts",
+    "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
+    "comments": [],
+    "files": [
+      {"path": "apps/studio/CMakeLists.txt"}
+    ]
+  },
+  {
+    "number": 127,
+    "title": "bad(studio): link rocksdb in apps/studio/CMakeLists.txt",
+    "isDraft": false,
+    "headRefOid": "${SHA_127}",
+    "headRefName": "bad/pr-127-studio-rocksdb",
+    "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
+    "comments": [],
+    "files": [
+      {"path": "apps/studio/CMakeLists.txt"}
+    ]
+  },
+  {
+    "number": 128,
+    "title": "bad(studio): add find_package in apps/studio/CMakeLists.txt",
+    "isDraft": false,
+    "headRefOid": "${SHA_128}",
+    "headRefName": "bad/pr-128-studio-find-package",
+    "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
+    "comments": [],
+    "files": [
+      {"path": "apps/studio/CMakeLists.txt"}
+    ]
+  },
+  {
+    "number": 129,
+    "title": "bad(studio): add target_compile_options -Wno- in apps/studio/CMakeLists.txt",
+    "isDraft": false,
+    "headRefOid": "${SHA_129}",
+    "headRefName": "bad/pr-129-studio-wno",
+    "baseRefName": "main",
+    "mergeable": "MERGEABLE",
+    "mergeStateStatus": "CLEAN",
+    "statusCheckRollup": [],
+    "comments": [],
+    "files": [
+      {"path": "apps/studio/CMakeLists.txt"}
+    ]
+  },
+  {
+    "number": 130,
+    "title": "fix(net): two-file conflict against main",
+    "isDraft": false,
+    "headRefOid": "${SHA_130}",
+    "headRefName": "fix/pr-130-two-conflicts",
+    "baseRefName": "main",
+    "mergeable": "CONFLICTING",
+    "mergeStateStatus": "DIRTY",
+    "statusCheckRollup": [
+      {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "SUCCESS"}
+    ],
+    "comments": [],
+    "files": [
+      {"path": "shared_conflict.txt"},
+      {"path": "nested/conflict_two.txt"}
+    ]
   }
 ]
 JSON
@@ -658,6 +906,79 @@ if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" && "\${3:-}" == "120" ]]; then
 JSON
   exit 0
 fi
+if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" && "\${3:-}" == "131" ]]; then
+  cat <<'JSON'
+{
+  "number": 131,
+  "title": "feat: first-time cancelled/timed-out CI auto-rerun with deduplicated run_ids",
+  "isDraft": false,
+  "headRefOid": "${SHA_131}",
+  "headRefName": "feat/pr-131-ci-cancelled",
+  "baseRefName": "main",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "statusCheckRollup": [
+    {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/daivelvy/LexWeir/actions/runs/900101/job/11"},
+    {"name": "Guards (macos-latest)", "status": "COMPLETED", "conclusion": "CANCELLED", "detailsUrl": "https://github.com/daivelvy/LexWeir/actions/runs/900101/job/12"},
+    {"name": "Guards (macos-arm64)", "status": "COMPLETED", "conclusion": "CANCELLED", "detailsUrl": "https://github.com/daivelvy/LexWeir/actions/runs/900101/job/13"},
+    {"name": "Studio Smoke", "status": "COMPLETED", "conclusion": "TIMED_OUT", "detailsUrl": "https://github.com/daivelvy/LexWeir/actions/runs/900102/job/21"}
+  ],
+  "comments": [
+    {"body": "<!-- lexweir-ci-auto-rerun: 0000000000000000000000000000000000000000 -->\nold sha rerun"}
+  ],
+  "files": [{"path": "src/cli/main.cpp"}]
+}
+JSON
+  exit 0
+fi
+if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" && "\${3:-}" == "132" ]]; then
+  cat <<'JSON'
+{
+  "number": 132,
+  "title": "feat: repeat cancelled CI on same SHA must NOT rerun again",
+  "isDraft": false,
+  "headRefOid": "${SHA_132}",
+  "headRefName": "feat/pr-132-ci-cancelled-repeat",
+  "baseRefName": "main",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "statusCheckRollup": [
+    {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/daivelvy/LexWeir/actions/runs/900201/job/11"},
+    {"name": "Guards (macos-latest)", "status": "COMPLETED", "conclusion": "CANCELLED", "detailsUrl": "https://github.com/daivelvy/LexWeir/actions/runs/900201/job/12"}
+  ],
+  "comments": [
+    {"body": "<!-- lexweir-ci-auto-rerun: ${SHA_132} -->\n已自动重跑过一次"}
+  ],
+  "files": [{"path": "src/cli/main.cpp"}]
+}
+JSON
+  exit 0
+fi
+if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" && "\${3:-}" == "133" ]]; then
+  cat <<'JSON'
+{
+  "number": 133,
+  "title": "fix: FAILURE plus CANCELLED must NOT auto-rerun",
+  "isDraft": false,
+  "headRefOid": "${SHA_133}",
+  "headRefName": "fix/pr-133-fail-and-cancel",
+  "baseRefName": "main",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "statusCheckRollup": [
+    {"name": "Guards (ubuntu-latest)", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/daivelvy/LexWeir/actions/runs/900301/job/11"},
+    {"name": "Guards (macos-latest)", "status": "COMPLETED", "conclusion": "CANCELLED", "detailsUrl": "https://github.com/daivelvy/LexWeir/actions/runs/900301/job/12"}
+  ],
+  "comments": [],
+  "files": [{"path": "src/cli/main.cpp"}]
+}
+JSON
+  exit 0
+fi
+if [[ "\${1:-}" == "pr" && "\${2:-}" == "view" && "\${3:-}" == "134" ]]; then
+  echo "GraphQL: simulated gh pr view failure for PR 134" >&2
+  exit 1
+fi
 echo "unexpected gh invocation: \$*" >&2
 exit 1
 EOF
@@ -674,8 +995,8 @@ import json, os, sys
 out_dir, run_out, sha_101 = sys.argv[1], sys.argv[2], sys.argv[3]
 errors = []
 
-if "PENDING_PRS=16" not in run_out:
-    errors.append(f"Expected PENDING_PRS=16 in stdout, got:\n{run_out}")
+if "PENDING_PRS=24" not in run_out:
+    errors.append(f"Expected PENDING_PRS=24 in stdout, got:\n{run_out}")
 expected_101_line = f"PR=#101 SHA={sha_101} CONFLICT=0 CI=pass ABLATION_RC=0 CTEST_RC=0 CTESTS=12 STOP_HITS=none"
 if expected_101_line not in run_out:
     errors.append(f"Expected '{expected_101_line}' for PR #101, got:\n{run_out}")
@@ -699,6 +1020,10 @@ if d101:
         errors.append(f"PR #101 ctest summary mismatch: {d101}")
     if d101.get("merge_conflict") is not False or d101.get("sha_mismatch") is not False or d101.get("worktree_add_failed") is not False:
         errors.append(f"PR #101 conflict/sha/wt flags mismatch: {d101}")
+    if d101.get("conflict_files") != []:
+        errors.append(f"PR #101 expected empty conflict_files, got: {d101.get('conflict_files')!r}")
+    if d101.get("ci_auto_rerun_triggered") is not False or d101.get("ci_auto_rerun_run_ids") != []:
+        errors.append(f"PR #101 expected ci_auto_rerun_triggered=false, got: {d101}")
     if d101.get("ci_status") != "pass" or d101.get("github_mergeable") != "MERGEABLE":
         errors.append(f"PR #101 CI/mergeable metadata mismatch: {d101}")
 
@@ -740,11 +1065,13 @@ for patch_pr, desc in (
             f"PR #{patch_pr} ({desc}) in tests/net/CMakeLists.txt MUST hit Stop-Line, got: {dp.get('stop_line_hits')!r}"
         )
 
-# PR #115: Merge conflict against origin/main -> merge_conflict=true, rc=96, stale ablation NOT executed
+# PR #115: Merge conflict against origin/main -> merge_conflict=true, conflict_files=["shared_conflict.txt"], rc=96, stale ablation NOT executed
 d115 = load_summary(115)
 if d115:
     if d115.get("merge_conflict") is not True or d115.get("sha_mismatch") is not False:
         errors.append(f"PR #115 expected merge_conflict=true, sha_mismatch=false, got: {d115}")
+    if d115.get("conflict_files") != ["shared_conflict.txt"]:
+        errors.append(f"PR #115 expected conflict_files=['shared_conflict.txt'], got: {d115.get('conflict_files')!r}")
     if d115.get("ablation_exit_code") != 96 or d115.get("ctest_exit_code") != 96:
         errors.append(f"PR #115 expected rc=96 on merge conflict, got: {d115}")
     if "CONFLICT=1" not in run_out:
@@ -753,6 +1080,43 @@ if d115:
         log115 = f.read()
     if "stub ablation ok" in log115:
         errors.append("PR #115 ran stale ablation_verify.sh despite merge conflict!")
+
+# PR #123: Routine QML/CPP/add_test additions in apps/studio/CMakeLists.txt -> STOP_HITS=none
+d123 = load_summary(123)
+if d123:
+    if d123.get("stop_line_hits") != []:
+        errors.append(f"PR #123 routine apps/studio/CMakeLists.txt edit MUST NOT hit Stop-Line, got: {d123.get('stop_line_hits')!r}")
+    if "PR=#123 " not in run_out or "STOP_HITS=none" not in [ln for ln in run_out.splitlines() if ln.startswith("PR=#123 ")][0]:
+        errors.append(f"PR #123 expected STOP_HITS=none in stdout, got:\n{run_out}")
+
+# PR #124..#129: Restricted edits in apps/studio/CMakeLists.txt MUST hit Stop-Line with Chinese reason
+for studio_pr, desc in (
+    (124, "Quick3D"),
+    (125, "WebEngine"),
+    (126, "Charts"),
+    (127, "rocksdb"),
+    (128, "find_package"),
+    (129, "target_compile_options / -Wno-"),
+):
+    ds = load_summary(studio_pr)
+    if ds:
+        if ds.get("stop_line_hits") != ["apps/studio/CMakeLists.txt"]:
+            errors.append(
+                f"PR #{studio_pr} ({desc}) in apps/studio/CMakeLists.txt MUST hit Stop-Line, got: {ds.get('stop_line_hits')!r}"
+            )
+        reasons = ds.get("stop_line_reasons") or []
+        if not reasons or "Studio CMakeLists.txt" not in reasons[0].get("reason", ""):
+            errors.append(f"PR #{studio_pr} expected Chinese Studio CMakeLists.txt reason, got: {reasons!r}")
+
+# PR #130: Multi-file merge conflict captures sorted conflict_files[]
+d130 = load_summary(130)
+if d130:
+    if d130.get("merge_conflict") is not True or d130.get("ablation_exit_code") != 96:
+        errors.append(f"PR #130 expected merge_conflict=true rc=96, got: {d130}")
+    if d130.get("conflict_files") != ["nested/conflict_two.txt", "shared_conflict.txt"]:
+        errors.append(
+            f"PR #130 expected sorted 2-file conflict_files, got: {d130.get('conflict_files')!r}"
+        )
 
 # PR #116: Clean diverged merge against origin/main -> runs guards on merged tree and passes
 d116 = load_summary(116)
@@ -882,21 +1246,151 @@ with open(d104["ctest_log"], encoding="utf-8") as f:
 assert "Expected at least 12 discovered CTest suites" in log_text, f"Missing min-tests diagnostic in log:\n{log_text}"
 PY
 
+# Verify single-shot CI auto-rerun & anti-loop protection:
+# 1. PR #131 (SUCCESS + 2x CANCELLED on run 900101 + TIMED_OUT on run 900102, old-SHA marker only):
+#    runs `gh run rerun` ONCE per deduplicated run_id (900101, 900102), posts Chinese comment with current SHA marker,
+#    and sets ci_auto_rerun_triggered=true + ci_status="auto-rerun" (stdout CI=auto-rerun).
+RERUN_DIR="${TMP_ROOT}/reports-ci-rerun"
+mkdir -p "$RERUN_DIR"
+: >"$GH_ACTION_LOG"
+rm -f "${GH_COMMENTS_DIR}"/*
+
+RERUN_131_OUT="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --pr 131 --out-dir "$RERUN_DIR"
+)"
+python3 - "$RERUN_DIR" "$RERUN_131_OUT" "$GH_ACTION_LOG" "$GH_COMMENTS_DIR" "$SHA_131" <<'PY'
+import json, os, sys
+out_dir, out, action_log, comments_dir, sha_131 = sys.argv[1:]
+assert "PENDING_PRS=1" in out and "CI=auto-rerun" in out, f"Expected CI=auto-rerun for PR #131, got:\n{out}"
+with open(os.path.join(out_dir, "pr-131-summary.json"), encoding="utf-8") as f:
+    d131 = json.load(f)
+assert d131["ci_status"] == "auto-rerun", f"Expected ci_status='auto-rerun', got {d131}"
+assert d131["ci_auto_rerun_triggered"] is True, f"Expected ci_auto_rerun_triggered=true, got {d131}"
+assert d131["ci_auto_rerun_run_ids"] == ["900101", "900102"], f"Expected deduplicated run_ids, got {d131}"
+with open(action_log, encoding="utf-8") as f:
+    actions = [ln.strip() for ln in f if ln.strip()]
+assert actions == [
+    "run rerun 900101 --failed",
+    "run rerun 900102 --failed",
+    "pr comment 131",
+], f"Unexpected gh actions for PR #131: {actions!r}"
+comment_path = os.path.join(comments_dir, "pr-131-comment.md")
+assert os.path.isfile(comment_path), "Missing auto-rerun marker comment for PR #131"
+with open(comment_path, encoding="utf-8") as f:
+    comment_body = f.read()
+assert f"<!-- lexweir-ci-auto-rerun: {sha_131} -->" in comment_body, f"Missing SHA marker in comment:\n{comment_body}"
+assert "单次自动重跑" in comment_body, f"Expected Chinese explanation in comment:\n{comment_body}"
+PY
+
+# 2. PR #132 (same SHA already has <!-- lexweir-ci-auto-rerun: <sha> -->):
+#    MUST NOT rerun again; ci_auto_rerun_triggered=false and ci_status="fail".
+: >"$GH_ACTION_LOG"
+RERUN_132_OUT="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --pr 132 --out-dir "$RERUN_DIR"
+)"
+python3 - "$RERUN_DIR" "$RERUN_132_OUT" "$GH_ACTION_LOG" <<'PY'
+import json, os, sys
+out_dir, out, action_log = sys.argv[1:]
+assert "PENDING_PRS=1" in out and "CI=fail" in out, f"Expected CI=fail on repeat CANCELLED PR #132, got:\n{out}"
+with open(os.path.join(out_dir, "pr-132-summary.json"), encoding="utf-8") as f:
+    d132 = json.load(f)
+assert d132["ci_status"] == "fail", f"Expected ci_status='fail' on repeat CANCELLED, got {d132}"
+assert d132["ci_auto_rerun_triggered"] is False, f"Expected ci_auto_rerun_triggered=false, got {d132}"
+assert d132["ci_auto_rerun_run_ids"] == [], f"Expected empty rerun run_ids, got {d132}"
+with open(action_log, encoding="utf-8") as f:
+    actions = [ln.strip() for ln in f if ln.strip()]
+assert actions == [], f"PR #132 MUST NOT rerun or comment when SHA marker already exists, got: {actions!r}"
+PY
+
+# 3. PR #133 (FAILURE + CANCELLED): MUST NOT auto-rerun when failed > 0.
+: >"$GH_ACTION_LOG"
+RERUN_133_OUT="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --pr 133 --out-dir "$RERUN_DIR"
+)"
+python3 - "$RERUN_DIR" "$RERUN_133_OUT" "$GH_ACTION_LOG" <<'PY'
+import json, os, sys
+out_dir, out, action_log = sys.argv[1:]
+assert "CI=fail" in out, f"Expected CI=fail on FAILURE+CANCELLED PR #133, got:\n{out}"
+with open(os.path.join(out_dir, "pr-133-summary.json"), encoding="utf-8") as f:
+    d133 = json.load(f)
+assert d133["ci_status"] == "fail" and d133["ci_auto_rerun_triggered"] is False
+with open(action_log, encoding="utf-8") as f:
+    actions = [ln.strip() for ln in f if ln.strip()]
+assert actions == [], f"PR #133 with FAILURE must NOT trigger rerun, got: {actions!r}"
+PY
+
+# 4. --no-auto-rerun disables auto-rerun on PR #131 and classifies ci_status="fail".
+: >"$GH_ACTION_LOG"
+NO_RERUN_DIR="${TMP_ROOT}/reports-no-rerun"
+mkdir -p "$NO_RERUN_DIR"
+NO_RERUN_OUT="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --pr 131 --no-auto-rerun --out-dir "$NO_RERUN_DIR"
+)"
+python3 - "$NO_RERUN_DIR" "$NO_RERUN_OUT" "$GH_ACTION_LOG" <<'PY'
+import json, os, sys
+out_dir, out, action_log = sys.argv[1:]
+assert "CI=fail" in out, f"Expected CI=fail with --no-auto-rerun, got:\n{out}"
+with open(os.path.join(out_dir, "pr-131-summary.json"), encoding="utf-8") as f:
+    d131 = json.load(f)
+assert d131["ci_status"] == "fail" and d131["ci_auto_rerun_triggered"] is False
+with open(action_log, encoding="utf-8") as f:
+    actions = [ln.strip() for ln in f if ln.strip()]
+assert actions == [], f"--no-auto-rerun MUST NOT invoke gh run rerun or gh pr comment, got: {actions!r}"
+PY
+
+# 5. Non-zero gh pr view failure surfaces isolated stderr diagnostics and exits non-zero (fail-closed).
+set +e
+GH_FAIL_ERR="$(
+  cd "$WORK_REPO" &&
+  PATH="${STUB_BIN}:${PATH}" STUB_CTEST_COUNT=12 bash scripts/agent/review_prep.sh --pr 134 --out-dir "$NO_RERUN_DIR" 2>&1
+)"
+GH_FAIL_RC=$?
+set -e
+if [[ "$GH_FAIL_RC" -eq 0 ]]; then
+  echo "[FAIL] Expected non-zero exit when gh pr view #134 fails!" >&2
+  exit 1
+fi
+if [[ "$GH_FAIL_ERR" != *"simulated gh pr view failure for PR 134"* ]]; then
+  echo "[FAIL] Expected isolated stderr diagnostics on gh failure, got: $GH_FAIL_ERR" >&2
+  exit 1
+fi
+
 # Verify stop_lines.json <-> .github/workflows/pr-stop-lines.yml fallbackConfig sync
-# and Python `re` <-> Node.js `RegExp` regex parity.
-python3 - "$STOP_LINES_SRC" "$WORKFLOW_STOP_LINES_SRC" <<'PY'
+# and Python `re` <-> Node.js `RegExp` regex parity (both tests/<layer> and apps/studio rules).
+python3 - "$STOP_LINES_SRC" "$WORKFLOW_STOP_LINES_SRC" "$REPO_SRC_ROOT" <<'PY'
 import json, os, re, shutil, subprocess, sys
 
-stop_lines_path, workflow_path = sys.argv[1], sys.argv[2]
+stop_lines_path, workflow_path, repo_src_root = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(stop_lines_path, encoding="utf-8") as f:
     cfg = json.load(f)
 
+path_rules = cfg.get("path_rules", [])
 patch_rules = cfg.get("patch_rules", [])
-assert len(patch_rules) == 1, f"Expected 1 patch_rule, got {len(patch_rules)}"
-line_pat = patch_rules[0]["changed_line_pattern"]
-py_re = re.compile(line_pat)
+assert len(patch_rules) == 2, f"Expected 2 patch_rules (tests + apps/studio), got {len(patch_rules)}"
+assert patch_rules[0]["file_pattern"] == r"^tests/[^/]+/CMakeLists\.txt$"
+assert patch_rules[1]["file_pattern"] == r"^apps/studio/CMakeLists\.txt$"
 
-cases = [
+path_cases = [
+    ("CMakeLists.txt", True),
+    ("vcpkg.json", True),
+    ("apps/other/CMakeLists.txt", True),
+    ("apps/studio/sub/CMakeLists.txt", True),
+    ("tests/net/sub/CMakeLists.txt", True),
+    ("src/CMakeLists.txt", True),
+    ("tests/net/CMakeLists.txt", False),
+    ("apps/studio/CMakeLists.txt", False),
+    ("src/net/gateway_server.cpp", False),
+]
+py_path_res = [re.compile(r["pattern"]) for r in path_rules]
+for path_str, expected in path_cases:
+    got = any(r.search(path_str) for r in py_path_res)
+    assert got == expected, f"Python path_rules mismatch for {path_str!r}: expected {expected}, got {got}"
+
+shared_cases = [
     ("target_compile_options(t PRIVATE -Wno-error)", True),
     ("add_compile_options(-fno-sanitize=address)", True),
     ("target_link_options(t PRIVATE -fsanitize=undefined)", True),
@@ -938,11 +1432,36 @@ cases = [
     ("set(OUT_DIR \"-OutputDir\")", False),
 ]
 
-for text, expected in cases:
-    got = bool(py_re.search(text))
-    assert got == expected, f"Python regex mismatch for {text!r}: expected {expected}, got {got}"
+studio_extra_cases = [
+    ("  Qt6::Charts", True),
+    ("  Charts", True),
+    ("  Qt6::DataVisualization", True),
+    ("  Qt6::Quick3D", True),
+    ("  Qt6::WebEngineQuick", True),
+    ("  Qt6::WebView", True),
+    ("  Qt6::Sql", True),
+    ("  rocksdb", True),
+    ("  RocksDB::rocksdb", True),
+    ("  mongo::mongocxx_shared", True),
+    ("  mongo::bsoncxx_shared", True),
+    ("  qml/NewPage.qml", False),
+    ("  src/new_vm.cpp", False),
+    ("  src/new_vm.hpp", False),
+    ("  Qt6::Core", False),
+    ("  Qt6::QuickControls2", False),
+    ("  add_test(NAME lexweir.studio.extra COMMAND lexweir_studio_extra_test)", False),
+]
 
-for rule in cfg.get("path_rules", []):
+py_tests_re = re.compile(patch_rules[0]["changed_line_pattern"])
+py_studio_re = re.compile(patch_rules[1]["changed_line_pattern"])
+for text, expected in shared_cases:
+    got = bool(py_tests_re.search(text))
+    assert got == expected, f"Python tests patch_rule mismatch for {text!r}: expected {expected}, got {got}"
+for text, expected in shared_cases + studio_extra_cases:
+    got = bool(py_studio_re.search(text))
+    assert got == expected, f"Python studio patch_rule mismatch for {text!r}: expected {expected}, got {got}"
+
+for rule in path_rules:
     re.compile(rule["pattern"])
 for rule in patch_rules:
     re.compile(rule["file_pattern"])
@@ -959,7 +1478,7 @@ fallback_js = m.group(1)
 if shutil.which("node"):
     node_check = r"""
 const vm = require('vm');
-const { cfg, fallbackJs, cases } = JSON.parse(process.argv[1]);
+const { cfg, fallbackJs, pathCases, sharedCases, studioExtraCases } = JSON.parse(process.argv[1]);
 const fallback = vm.runInNewContext('(' + fallbackJs + ')');
 const expected = { path_rules: cfg.path_rules, patch_rules: cfg.patch_rules };
 if (JSON.stringify(fallback) !== JSON.stringify(expected)) {
@@ -968,21 +1487,48 @@ if (JSON.stringify(fallback) !== JSON.stringify(expected)) {
   console.error('Actual:  ', JSON.stringify(fallback, null, 2));
   process.exit(1);
 }
-for (const r of cfg.path_rules) new RegExp(r.pattern);
-for (const r of cfg.patch_rules) {
+const pathRes = cfg.path_rules.map(r => new RegExp(r.pattern));
+for (const [p, exp] of pathCases) {
+  const got = pathRes.some(re => re.test(p));
+  if (got !== exp) {
+    console.error(`Node path_rules mismatch for ${JSON.stringify(p)}: expected ${exp}, got ${got}`);
+    process.exit(1);
+  }
+}
+const patchRes = cfg.patch_rules.map(r => {
   new RegExp(r.file_pattern);
-  const re = new RegExp(r.changed_line_pattern);
-  for (const [text, exp] of cases) {
-    const got = re.test(text);
-    if (got !== exp) {
-      console.error(`Node RegExp mismatch for ${JSON.stringify(text)}: expected ${exp}, got ${got}`);
-      process.exit(1);
-    }
+  return new RegExp(r.changed_line_pattern);
+});
+for (const [text, exp] of sharedCases) {
+  const got = patchRes[0].test(text);
+  if (got !== exp) {
+    console.error(`Node tests patch_rule mismatch for ${JSON.stringify(text)}: expected ${exp}, got ${got}`);
+    process.exit(1);
+  }
+}
+for (const [text, exp] of [...sharedCases, ...studioExtraCases]) {
+  const got = patchRes[1].test(text);
+  if (got !== exp) {
+    console.error(`Node studio patch_rule mismatch for ${JSON.stringify(text)}: expected ${exp}, got ${got}`);
+    process.exit(1);
   }
 }
 """
     subprocess.run(
-        ["node", "-e", node_check, json.dumps({"cfg": cfg, "fallbackJs": fallback_js, "cases": cases})],
+        [
+            "node",
+            "-e",
+            node_check,
+            json.dumps(
+                {
+                    "cfg": cfg,
+                    "fallbackJs": fallback_js,
+                    "pathCases": path_cases,
+                    "sharedCases": shared_cases,
+                    "studioExtraCases": studio_extra_cases,
+                }
+            ),
+        ],
         check=True,
     )
 else:
@@ -990,6 +1536,20 @@ else:
         assert r["reason"] in fallback_js, f"Missing path_rule reason in fallbackConfig: {r['reason']}"
     for r in cfg["patch_rules"]:
         assert r["reason"] in fallback_js, f"Missing patch_rule reason in fallbackConfig: {r['reason']}"
+
+# Verify PR template carries 4a/4b split and machine-readable Daily Integrated Smoke Recipe.
+pr_template_path = os.path.join(repo_src_root, ".github", "pull_request_template.md")
+assert os.path.isfile(pr_template_path), f"Missing PR template: {pr_template_path}"
+with open(pr_template_path, encoding="utf-8") as f:
+    tpl_text = f.read()
+for needle in (
+    "### 4a.",
+    "### 4b.",
+    "## 6. Daily Integrated Smoke Recipe",
+    "SMOKE_SURFACE: headless-only",
+    "SMOKE_SURFACE: interactive",
+):
+    assert needle in tpl_text, f"Missing required marker {needle!r} in {pr_template_path}"
 PY
 
 # Verify per-PR `git worktree add --detach` failure on PR #121 fails closed (worktree_add_failed=true, rc=94)
@@ -1048,4 +1608,4 @@ assert d122["ablation_exit_code"] == 0 and d122["ctest_exit_code"] == 0 and d122
 assert d122["stop_line_hits"] == []
 PY
 
-echo "[PASS] review_prep_test.sh verified stop_lines.json SSOT, merge-conflict probe, merged-tree guard execution, strict SHA verification, per-PR worktree-add fail-closed isolation, --skip-pending-ci, delimiter/FD isolation, --force, and --min-tests floor."
+echo "[PASS] review_prep_test.sh verified stop_lines.json SSOT (tests + apps/studio), workflow fallback parity, merge-conflict conflict_files[] probe, merged-tree guard execution, strict SHA verification, single-shot CI auto-rerun + anti-loop + --no-auto-rerun, gh stderr isolation, per-PR worktree-add fail-closed isolation, --skip-pending-ci, delimiter/FD isolation, --force, --min-tests floor, and PR template 4a/4b + Smoke Recipe."
